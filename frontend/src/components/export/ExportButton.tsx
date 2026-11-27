@@ -55,6 +55,7 @@ export function ExportButton({
           className={`p-1.5 text-fg hover:text-mark hover:bg-fill-strong
  transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${className}`}
           title="Export figure"
+          data-assist="generate.export_button"
         >
           <Download className="w-4 h-4" />
         </button>

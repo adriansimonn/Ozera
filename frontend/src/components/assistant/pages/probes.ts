@@ -41,6 +41,7 @@ export const PROBE_CONTROLS: ControlSpec[] = [
   { id: 'method' },
   { id: 'layer' },
   { id: 'train_button' },
+  { id: 'save_button' },
   { id: 'probe' },
   { id: 'direction' },
 ]
@@ -98,21 +99,45 @@ function labelPair(value: unknown): [string, string] | null {
   return Array.isArray(value) && value.length === 2 ? [String(value[0]), String(value[1])] : null
 }
 
+/** About two standard errors of an AUROC on a test split of this many examples of each label (Hanley & McNeil), as the tools report it. */
+function aurocPm(auroc: number | null, positives: number, negatives: number): number | null {
+  if (auroc == null || !positives || !negatives) return null
+  const a = Math.min(Math.max(auroc, 0), 1)
+  const q1 = a / (2 - a)
+  const q2 = (2 * a * a) / (1 + a)
+  const variance = (a * (1 - a) + (positives - 1) * (q1 - a * a) + (negatives - 1) * (q2 - a * a)) / (positives * negatives)
+  return round(2 * Math.sqrt(Math.max(variance, 0)))
+}
+
 function sweepSummary(run: ProbeRunResult, pooling: Pooling, method: ProbeMethod, position: number) {
+  // The test split's labels (every test example comes with the run)
+  const labelled = run.test_examples.length === run.dataset.n_test
+  const positives = labelled ? run.test_examples.filter((e) => e.label === 1).length : Math.floor(run.dataset.n_test / 2)
+  const negatives = run.dataset.n_test - positives
   const best = POOLINGS.flatMap((p) =>
     METHODS.map((m) => {
       const metrics = run.poolings[p]?.methods[m]?.metrics
       const auroc = metrics?.test_auroc ?? []
       let layer = 1
       for (let i = 1; i < auroc.length; i++) if ((auroc[i] ?? -1) > (auroc[layer] ?? -1)) layer = i
+      const test = at(auroc, layer)
+      const control = at(metrics?.control_test_auroc, layer)
       return {
-        pooling: p, method: m, best_layer: layer, test_auroc: at(auroc, layer),
-        control_auroc: at(metrics?.control_test_auroc, layer), embeddings_auroc: at(auroc, 0),
-        ood_auroc: at(metrics?.ood_auroc, layer),
+        pooling: p, method: m, best_position: layer, test_auroc: test, test_auroc_pm: aurocPm(test, positives, negatives),
+        control_auroc: control, auroc_over_control: test != null && control != null ? round(test - control) : null,
+        embeddings_auroc: at(auroc, 0), ood_auroc: at(metrics?.ood_auroc, layer),
       }
     }),
   )
   const metrics = run.poolings[pooling]?.methods[method]?.metrics
+  // The probe to keep, by the Probe Lab's rule (as the tools compute it): difference in means, furthest over its control,
+  // from a pooling the embeddings don't already solve
+  const chance = aurocPm(0.5, positives, negatives) ?? 0
+  const readable = best.filter((b) => b.test_auroc != null && b.test_auroc - 0.5 > chance && (b.auroc_over_control ?? 0) > chance)
+  const ranked = [...readable].sort((a, b) => (b.auroc_over_control ?? 0) - (a.auroc_over_control ?? 0))
+  const clean = ranked.filter((b) => b.embeddings_auroc != null && b.embeddings_auroc - 0.5 <= Math.max(chance, 0.1))
+  const keep =
+    clean.find((b) => b.method === 'diff_means') ?? ranked.find((b) => b.method === 'diff_means') ?? clean[0] ?? ranked[0] ?? null
   return {
     run_id: run.run_id ?? null,
     model: run.model,
@@ -120,13 +145,20 @@ function sweepSummary(run: ProbeRunResult, pooling: Pooling, method: ProbeMethod
     labels: run.dataset.label_names,
     examples: { train: run.dataset.n_train, test: run.dataset.n_test, ood: run.dataset.n_ood },
     majority_test_acc: round(run.majority.test_acc),
+    // AUROCs within test_auroc_pm of each other are a tie; within chance_auroc_pm of 0.5, at chance
+    chance_auroc_pm: aurocPm(0.5, positives, negatives),
     layers: run.num_layers,
+    positions: 'residual stream positions: 0 the embeddings, i layer i-1\'s output',
+    probe_to_keep: keep ? { pooling: keep.pooling, method: keep.method, position: keep.best_position, auroc_over_control: keep.auroc_over_control } : null,
     best,
     shown: {
-      pooling, method, layer: position,
+      pooling, method, position,
       test_auroc: at(metrics?.test_auroc, position), control_auroc: at(metrics?.control_test_auroc, position),
       test_acc: at(metrics?.test_acc, position), selectivity: at(metrics?.selectivity, position),
       ood_auroc: at(metrics?.ood_auroc, position),
+      // The chart on screen: this pooling and method at every position, from 0
+      test_auroc_by_position: (metrics?.test_auroc ?? []).map((v) => round(v ?? null)),
+      control_auroc_by_position: (metrics?.control_test_auroc ?? []).map((v) => round(v ?? null)),
     },
   }
 }

@@ -12,7 +12,8 @@ credits: its service charges it, free messages or not.
 """
 
 import logging
-from typing import Awaitable, Callable, Optional
+import math
+from typing import Awaitable, Callable, Optional, Sequence
 
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
@@ -36,6 +37,13 @@ CARD_CHARS = 240
 SUMMARY_TEXT_CHARS = 1500
 # Items a summary lists at most
 STRONGEST_FEATURES = 15
+# An SAE analysis: the strongest features listed at each token, the tokens listed, and the
+# features a call may ask about at every token
+TOKEN_FEATURES = 4
+ANALYSIS_TOKENS = 80
+ASKED_FEATURES = 8
+# Above this share of an SAE's features active per token its features say little (autointerp's own limit)
+DENSE_SHARE = 0.05
 
 
 def _bad(detail: str):
@@ -180,6 +188,7 @@ async def quote_analyze_sae(db: Session, user: User, ctx: ToolContext, args: dic
 
     key, ref, name, _ = _sae_target(db, user, args)
     text = _text(args, "text", "text")
+    _asked_features(args)
     estimate = estimate_sae_cost(len(text), ref["model"] if ref["kind"] == "ozera" else "external", "analyze")
     return RunQuote(
         title="Analyze text through an SAE", details=[["SAE", name], ["Text", _cut(text)]],
@@ -188,33 +197,134 @@ async def quote_analyze_sae(db: Session, user: User, ctx: ToolContext, args: dic
     )
 
 
-def _analysis_summary(response: dict, key: str, model: Optional[str]) -> dict:
+def _asked_features(args: dict) -> list[int]:
+    """The features a call wants reported at every token."""
+    asked = args.get("features") or []
+    if not isinstance(asked, list) or any(isinstance(f, bool) or not isinstance(f, int) or f < 0 for f in asked):
+        _bad("features is a list of feature indices ([] for none)")
+    if len(asked) > ASKED_FEATURES:
+        _bad(f"At most {ASKED_FEATURES} features")
+    return list(dict.fromkeys(asked))
+
+
+def _dense_note(density: Optional[float]) -> Optional[str]:
+    if density is None or density <= DENSE_SHARE:
+        return None
+    return (
+        f"Dense: {density:.0%} of this SAE's features are active on a token, so single features say little about the text "
+        "(a sparse SAE has a few percent or less). Don't read these features as concepts"
+    )
+
+
+def _analysis_summary(response: dict, key: str, model: Optional[str], asked: Sequence[int] = (), labels: Optional[dict] = None) -> dict:
+    """
+    An SAE analysis for Claude: the SAE's fit on the text, the strongest features at every token,
+    the strongest (feature, token) pairs overall, and the features the call asked about at every
+    token. labels: stored explanations by feature (FeatureExplanation rows), attached where there are any.
+    """
     metrics = response.get("metrics") or {}
     width = metrics.get("total_features")
     l0 = metrics.get("avg_l0")
     sparse = (response.get("features") or {}).get("sparse_activations") or []
-    counts: dict[int, int] = {}
-    for token in sparse:
-        for feature in token:
-            counts[int(feature)] = counts.get(int(feature), 0) + 1
     tokens = response.get("tokens") or []
+    labels = labels or {}
+    link_model = _links_model(model)
+
+    def explained(feature: int) -> dict:
+        return labels.get(feature) or {}
+
+    def token(position: int) -> Optional[str]:
+        return tokens[position] if position < len(tokens) else None
+
+    counts: dict[int, int] = {}
+    by_token = []
+    for position, active in enumerate(sparse):
+        ranked = sorted(((int(f), float(v)) for f, v in active.items()), key=lambda fv: -fv[1])
+        for feature, _ in ranked:
+            counts[feature] = counts.get(feature, 0) + 1
+        if position < ANALYSIS_TOKENS:
+            by_token.append({"position": position, "token": token(position), "active": len(ranked),
+                             "top": [[feature, _round(value)] for feature, value in ranked[:TOKEN_FEATURES]]})
     strongest = sorted(response.get("top_features") or [], key=lambda f: -(f.get("activation") or 0))[:STRONGEST_FEATURES]
-    common = sorted(counts.items(), key=lambda kv: -kv[1])[:10]
-    return {
-        "sae": key, "tokens": response.get("num_tokens"), "text_tokens": tokens[:80],
-        "avg_l0": _round(l0, 1), "width": width,
-        "density": _round(l0 / width, 4) if l0 is not None and width else None,
+    density = l0 / width if l0 is not None and width else None
+    out = {
+        "sae": key, "tokens": response.get("num_tokens"),
+        "avg_l0": _round(l0, 1), "width": width, "density": _round(density, 4),
         "active_features": metrics.get("num_active_features"), "max_activation": _round(metrics.get("max_activation")),
-        "strongest": [
-            {"feature": f["feature_id"], "link": feature_link(key, f["feature_id"], _links_model(model)),
-             "token": f.get("token"), "position": f.get("token_idx"), "activation": _round(f.get("activation"))}
+        "by_token": by_token,
+        "strongest_pairs": [
+            {"feature": f["feature_id"], "link": feature_link(key, f["feature_id"], link_model),
+             "token": f.get("token"), "position": f.get("token_idx"), "activation": _round(f.get("activation")),
+             **explained(f["feature_id"])}
             for f in strongest
         ],
-        "most_frequent": [
-            {"feature": f, "link": feature_link(key, f, _links_model(model)), "tokens_active": n} for f, n in common
-        ],
-        "note": "Opened in the SAE page's Analyze view. Activations are in this SAE's units; get_feature reads a feature's stored explanation",
+        "feature_link_format": feature_link(key, 0, link_model).replace("&n=0", "&n={feature}"),
     }
+    if len(sparse) > ANALYSIS_TOKENS:
+        out["by_token_cut"] = f"the first {ANALYSIS_TOKENS} of {len(sparse)} tokens"
+    if asked:
+        out["asked"] = []
+        for feature in asked:
+            fires = [[position, token(position), _round(float(active[k]))]
+                     for position, active in enumerate(sparse) for k in (feature, str(feature)) if k in active]
+            out["asked"].append({
+                "feature": feature, "link": feature_link(key, feature, link_model), "active_on_tokens": len(fires),
+                "fires": fires[:ANALYSIS_TOKENS], **explained(feature),
+            })
+    # Features on several tokens only say something when the text is long enough to have several
+    repeated = [(f, n) for f, n in sorted(counts.items(), key=lambda kv: -kv[1]) if n > 1][:8]
+    if repeated and len(sparse) >= 12 and not _dense_note(density):
+        out["on_most_tokens"] = [{"feature": f, "tokens_active": n} for f, n in repeated]
+    dense = _dense_note(density)
+    if dense:
+        out["warning"] = dense
+    out["note"] = (
+        "by_token: every token with how many features are active on it and its strongest [feature, activation] pairs. "
+        "strongest_pairs: the largest (feature, token) activations in the text (a feature can appear at several tokens). "
+        "asked: each feature you named, at every token it's active on as [position, token, activation] (active_on_tokens 0: "
+        "it didn't fire on this text). A feature missing from by_token or strongest_pairs may still be active: name it in "
+        "features to see. Activations are in this SAE's units, not comparable across SAEs or features. An explanation here is "
+        "the feature's stored one with its scores (score ± score_pm; reading: what the scores say of it). stored says whether "
+        "get_feature (free) has more on these features: their top tokens, contexts and, for one with no explanation, what "
+        "it fires on. Opened in the SAE page's Analyze view"
+    )
+    return out
+
+
+async def _analysis_labels(db: Session, user: User, model: Optional[str], key: str, features: Sequence[int]) -> tuple[dict, Optional[str]]:
+    """
+    (the stored explanations of an analysis's features with their scores, by feature; the corpus
+    of the atlas they come from, None without one), when the SAE has an atlas on its model (free).
+    """
+    from core.autointerp import scoring
+    from core.autointerp.budget import SCORE_PM
+    from services import autointerp
+    from services.assistant_tools import _explanation_brief
+
+    if not model:
+        return {}, None
+    try:
+        _, atlas = await _atlas(db, user, model, key)
+    except HTTPException:
+        return {}, None
+    if atlas is None:
+        return {}, None
+    out = {}
+    for row in autointerp.labels(db, atlas.directory, list(features)):
+        if not row.explanation:
+            continue
+        percentile = (autointerp.control_percentile(db, atlas.directory, row.score, row.explainer_model, row.scorer_model)[0]
+                      if row.score is not None else None)
+        # labels() gives the label columns, not whole rows
+        brief = _explanation_brief({
+            "explanation": row.explanation, "status": row.status, "score": row.score,
+            "score_pm": SCORE_PM if row.score is not None else None, "detection": row.detection, "fuzzing": row.fuzzing,
+            "token_detection": row.token_detection, "token_feature": scoring.token_feature(row.detection, row.token_detection),
+            "control_percentile": percentile,
+        }) or {}
+        out[row.feature] = {k: brief[k] for k in ("explanation", "score", "score_pm", "detection", "token_baseline", "token_feature",
+                                                  "control_percentile", "reading") if brief.get(k) is not None}
+    return out, atlas.corpus
 
 
 async def run_analyze_sae(db: Session, user: User, ctx: ToolContext, args: dict) -> ToolOutcome:
@@ -222,6 +332,7 @@ async def run_analyze_sae(db: Session, user: User, ctx: ToolContext, args: dict)
 
     key, ref, name, model = _sae_target(db, user, args)
     text = _text(args, "text", "text")
+    asked = _asked_features(args)
     if ref["kind"] == "ozera":
         response = await analyze_text(
             request=SAEAnalyzeRequest(model=ref["model"], layer=ref["layer"], activation_type="residual", text=text, top_k=50),
@@ -229,7 +340,21 @@ async def run_analyze_sae(db: Session, user: User, ctx: ToolContext, args: dict)
         )
     else:
         response = await analyze_external_sae(request=ExternalSAEAnalyzeRequest(sae_id=ref["sae_id"], text=text, top_k=50), db=db, user=user)
-    return ToolOutcome(_analysis_summary(response, key, model), chip=f"Analyzed · {_short(name)}", result={
+    width = (response.get("metrics") or {}).get("total_features")
+    if width and any(f >= width for f in asked):
+        asked = [f for f in asked if f < width]
+    strongest = sorted(response.get("top_features") or [], key=lambda f: -(f.get("activation") or 0))[:STRONGEST_FEATURES]
+    labels, corpus = await _analysis_labels(db, user, model, key, list(dict.fromkeys([f["feature_id"] for f in strongest] + list(asked))))
+    summary = _analysis_summary(response, key, model, asked, labels)
+    summary["stored"] = (
+        f"This SAE has an atlas ({corpus}): get_feature reads any feature here for free. Read the ones your answer is about "
+        "before you describe them" if corpus else "No atlas on this model: nothing is stored about these features"
+    )
+    if summary.get("warning"):
+        from services.assistant_tools import sparse_saes
+
+        summary["sparse_saes"] = await sparse_saes(db, user, ctx)
+    return ToolOutcome(summary, chip=f"Analyzed · {_short(name)}", result={
         "page": "sae", "data": {"sae": key, "text": text, "response": response},
     })
 
@@ -254,10 +379,20 @@ async def _feature_atlas(db: Session, user: User, args: dict, explainable: bool 
     return info, atlas, model, key, feature
 
 
-def _models_note() -> str:
+def _explainer(args: dict, allowed: Sequence[str]) -> str:
+    """The explainer model a call names ("" for the default), among those its kind of run allows."""
+    from core.autointerp.budget import DEFAULT_EXPLAINER, MODELS
+
+    explainer = (args.get("explainer") or "").strip() or DEFAULT_EXPLAINER
+    if explainer not in allowed:
+        _bad("explainer is \"\" (the default) or one of: " + ", ".join(f"{m} ({MODELS[m].name})" for m in allowed))
+    return explainer
+
+
+def _models_note(explainer: Optional[str] = None) -> str:
     from core.autointerp.budget import DEFAULT_EXPLAINER, DEFAULT_SCORER, MODELS
 
-    return f"{MODELS[DEFAULT_EXPLAINER].name} explains, {MODELS[DEFAULT_SCORER].name} scores"
+    return f"{MODELS[explainer or DEFAULT_EXPLAINER].name} explains, {MODELS[DEFAULT_SCORER].name} scores"
 
 
 def _feature_details(info, atlas, model: str, feature: int) -> list[list[str]]:
@@ -265,18 +400,18 @@ def _feature_details(info, atlas, model: str, feature: int) -> list[list[str]]:
 
 
 async def quote_explain_feature(db: Session, user: User, ctx: ToolContext, args: dict) -> RunQuote:
-    from api.autointerp import _explain_price
-    from core.autointerp.budget import DEFAULT_EXPLAINER, DEFAULT_SCORER
+    from core.autointerp.budget import DEFAULT_SCORER, SINGLE_FEATURE_MODELS
     from services import autointerp
-    from services.credit_service import MIN_AUTOINTERP_CHARGE
+    from services.credit_service import MIN_AUTOINTERP_CHARGE, estimate_autointerp_cost
 
     info, atlas, model, key, feature = await _feature_atlas(db, user, args)
+    explainer = _explainer(args, SINGLE_FEATURE_MODELS)
     chip = f"Explain {feature} · {_short(info.name)}"
-    details = _feature_details(info, atlas, model, feature) + [["Models", _models_note()]]
-    if autointerp.stored(db, atlas.directory, feature, DEFAULT_EXPLAINER, DEFAULT_SCORER) is not None:
+    details = _feature_details(info, atlas, model, feature) + [["Models", _models_note(explainer)]]
+    if autointerp.stored(db, atlas.directory, feature, explainer, DEFAULT_SCORER) is not None:
         return RunQuote("Explain a feature", details, 0.0, note="Already explained with these models: the stored explanation, free", chip=chip)
     return RunQuote(
-        "Explain a feature", details, _explain_price(),
+        "Explain a feature", details, max(estimate_autointerp_cost(explainer, DEFAULT_SCORER), MIN_AUTOINTERP_CHARGE),
         note=f"Charged its usage, at least {_money(MIN_AUTOINTERP_CHARGE)}; its exact upper bound is held while it runs (10–30 s)", chip=chip,
     )
 
@@ -289,9 +424,13 @@ def _ref(key: str):
 async def run_explain_feature(db: Session, user: User, ctx: ToolContext, args: dict) -> ToolOutcome:
     from api.autointerp import explain_feature_for
     from api.schemas.autointerp import ExplainRequest
+    from core.autointerp.budget import SINGLE_FEATURE_MODELS
 
     info, atlas, model, key, feature = await _feature_atlas(db, user, args)
-    result = await explain_feature_for(db, user, ExplainRequest(model=model, sae=_ref(key), corpus=atlas.corpus, feature=feature))
+    explainer = _explainer(args, SINGLE_FEATURE_MODELS)
+    result = await explain_feature_for(
+        db, user, ExplainRequest(model=model, sae=_ref(key), corpus=atlas.corpus, feature=feature, explainer=explainer),
+    )
     out = {
         "feature": feature, "link": feature_link(key, feature, model), "sae_name": info.name, "corpus": atlas.corpus,
         "explanation": _explanation_brief(result), "already_stored": result.get("cached"),
@@ -331,15 +470,31 @@ async def run_test_hypothesis(db: Session, user: User, ctx: ToolContext, args: d
     text = " ".join(_text(args, "hypothesis", "hypothesis", limit=1000).split())
     result = await score_hypothesis_for(db, user, HypothesisRequest(model=model, sae=_ref(key), corpus=atlas.corpus, feature=feature, text=text))
     h = result["hypothesis"]
+    from services import autointerp
+
+    stored = autointerp.newest(db, atlas.directory, feature)
+    stored_score = stored.score if stored is not None else None
+
+    def at_chance(value) -> Optional[bool]:
+        return None if value is None else abs(value - 0.5) <= SCORE_PM
+
+    versus = None
+    if h.get("score") is not None and stored_score is not None:
+        versus = "a tie" if abs(h["score"] - stored_score) <= SCORE_PM else "higher" if h["score"] > stored_score else "lower"
     out = {
         "feature": feature, "link": feature_link(key, feature, model), "hypothesis_id": h.get("id"), "text": h.get("text"),
-        "status": h.get("status"), "note": h.get("note"),
+        "status": h.get("status"), "status_note": h.get("note"),
         "score": _round(h.get("score")), "score_pm": SCORE_PM if h.get("score") is not None else None,
         "detection": _round(h.get("detection")), "detection_hard": _round(h.get("detection_hard")), "fuzzing": _round(h.get("fuzzing")),
         "token_baseline": _round(h.get("token_detection")),
         "token_feature": scoring.token_feature(h.get("detection"), h.get("token_detection")),
         "control_percentile": _round(h.get("control_percentile"), 1), "already_scored": result.get("cached"),
-        "compare": "get_feature gives the stored explanation's scores on the same held-out set",
+        "score_at_chance": at_chance(h.get("score")), "detection_at_chance": at_chance(h.get("detection")),
+        "stored_explanation_score": _round(stored_score), "versus_stored_explanation": versus,
+        "note": f"Scores are ±{SCORE_PM}: within that of 0.5 is at chance (score_at_chance, detection_at_chance), and within that of "
+                "another score is a tie (versus_stored_explanation compares it with the feature's stored explanation, scored on the "
+                "same held-out set). Detection at chance with fuzzing above it: the hypothesis finds the token inside a context "
+                "that fires but can't tell which contexts fire",
     }
     return ToolOutcome(out, chip=f"Hypothesis scored · {feature}", result={"page": None, "labels": key, "data": None})
 
@@ -410,14 +565,15 @@ async def run_generation_test(db: Session, user: User, ctx: ToolContext, args: d
 
 async def _job_request(db: Session, user: User, args: dict):
     from api.schemas.autointerp import JobRequest, JobSelection
-    from core.autointerp.budget import MAX_JOB_FEATURES
+    from core.autointerp.budget import JOB_MODELS, MAX_JOB_FEATURES
 
     model, key = (args.get("model") or "").strip(), (args.get("sae") or "").strip()
     features = _int(args, "features", 1, MAX_JOB_FEATURES, "features")
     info, atlas = await _atlas(db, user, model, key)
     if atlas is None:
         raise HTTPException(status_code=404, detail="This SAE has no atlas on this model yet (build_atlas builds one)")
-    return info, atlas, JobRequest(model=model, sae=_ref(key), corpus=atlas.corpus, selection=JobSelection(kind="top", n=features))
+    return info, atlas, JobRequest(model=model, sae=_ref(key), corpus=atlas.corpus, selection=JobSelection(kind="top", n=features),
+                                   explainer=_explainer(args, JOB_MODELS))
 
 
 async def quote_start_autointerp_job(db: Session, user: User, ctx: ToolContext, args: dict) -> RunQuote:
@@ -426,18 +582,46 @@ async def quote_start_autointerp_job(db: Session, user: User, ctx: ToolContext, 
 
     if not autointerp.available():
         raise HTTPException(status_code=503, detail="Autointerp isn't configured on this server")
-    info, atlas, body = await _job_request(db, user, args)
+    info_sae, atlas, body = await _job_request(db, user, args)
     plan = await estimate_job_for(db, user, body)
     if not plan["features"] and not plan["controls"]:
         _bad("Every selected feature is already explained with these models")
+    asked = body.selection.n or 0
+    # Only features that fire in the atlas can be explained, so a job may hold fewer than asked for
+    dead = max(0, asked - plan["features"] - plan["skipped"])
+    features = f"{plan['features']} to explain, of the {asked} most frequent asked for"
+    parts = ([f"{plan['skipped']} already explained"] if plan["skipped"] else []) + ([f"{dead} never fire in the atlas"] if dead else [])
+    controls = f"{plan['controls']} random directions" if plan["controls"] else "none new (this atlas's controls are already scored)"
+    info = {"features_to_explain": plan["features"], "asked": asked, "already_explained": plan["skipped"], "never_fire": dead,
+            "per_feature_usd": round(plan["estimated_cost"] / plan["features"], 4) if plan["features"] else None}
+    from services.assistant_tools import _available
+
+    balance = _available(db, user)
+    if plan["hold"] > balance and asked > 1:
+        # The largest job whose hold the balance covers (the hold grows with the features asked for)
+        low, high, fits = 1, asked - 1, None
+        while low <= high:
+            n = (low + high) // 2
+            smaller = await estimate_job_for(db, user, body.model_copy(update={"selection": body.selection.model_copy(update={"n": n})}))
+            if smaller["hold"] <= balance and (smaller["features"] or smaller["controls"]):
+                fits, low = (n, smaller), n + 1
+            else:
+                high = n - 1
+        info["largest_job_the_balance_covers"] = (
+            {"features": fits[0], "features_to_explain": fits[1]["features"], "estimate_usd": fits[1]["estimated_cost"],
+             "hold_usd": fits[1]["hold"], "balance_usd": round(balance, 2),
+             "note": "the job asked for can't start on this balance; to set one up for the user, fill the form with this count"} if fits
+            else {"features": 0, "balance_usd": round(balance, 2), "note": "not even a one-feature job: its controls alone hold more"}
+        )
     return RunQuote(
         "Autointerp job",
-        [["SAE", info.name], ["Model", _model_name(body.model)], ["Corpus", atlas.corpus],
-         ["Features", f"{plan['features']} most frequent" + (f" ({plan['skipped']} already explained, skipped)" if plan["skipped"] else "")],
-         ["Controls", f"{plan['controls']} random directions"], ["Models", _models_note() + " · Batch API"]],
+        [["SAE", info_sae.name], ["Model", _model_name(body.model)], ["Corpus", atlas.corpus],
+         ["Features", features + (f" ({', '.join(parts)})" if parts else "")],
+         ["Controls", controls], ["Models", _models_note(body.explainer) + " · Batch API"]],
         plan["estimated_cost"], plan["hold"],
-        note="Holds about its upper bound when it starts; charged its usage when it ends (most within an hour)",
-        chip=f"Autointerp job · {_short(info.name)}",
+        note="Holds about its upper bound when it starts; charged its usage when it ends (most within an hour) and the rest refunded",
+        chip=f"Autointerp job · {_short(info_sae.name)}",
+        info=info,
     )
 
 
@@ -448,7 +632,9 @@ async def run_start_autointerp_job(db: Session, user: User, ctx: ToolContext, ar
     job = await submit_job_for(db, user, body)
     out = {
         "job": job.get("job_id"), "status": job.get("status"), "sae_name": info.name, "corpus": atlas.corpus,
-        "features": job.get("features"), "note": "Runs in the background; list_jobs shows its progress, and the SAE page's Autointerp view lists it",
+        "features": job.get("features"), "explainer": body.explainer,
+        "note": "Runs in the background (most end within an hour); nothing notifies the user when it ends. The SAE page's Autointerp "
+                "view lists it, and list_jobs reads its progress when the user asks again",
     }
     return ToolOutcome(out, chip=f"Job started · {_short(info.name)}")
 
@@ -495,7 +681,8 @@ async def run_build_atlas(db: Session, user: User, ctx: ToolContext, args: dict)
         "job": job.get("job_id"), "status": job.get("status"), "sae_name": job.get("sae_name"), "tokens": job.get("tokens"),
         "minutes": round((job.get("estimated_seconds") or 0) / 60, 1),
         "corpus": body.corpus,
-        "note": "Runs in the background; list_jobs shows its progress, and the Geometry Lab's atlas view shows it when done",
+        "note": "Runs in the background and can't be cancelled; nothing notifies the user when it ends. The Geometry Lab's atlas "
+                "view shows it when done, and list_jobs reads its progress when the user asks again",
     }
     return ToolOutcome(out, chip=f"Atlas job started · {_short(job.get('sae_name') or '')}", result={
         "page": "geometry", "data": {"model": body.model, "sae": args.get("sae", "").strip(), "corpus": body.corpus, "tokens": body.tokens},
@@ -586,35 +773,132 @@ async def quote_train_probe(db: Session, user: User, ctx: ToolContext, args: dic
     )
 
 
-def _sweep_summary(run: dict) -> dict:
-    def at(values, i):
-        return _round(values[i]) if values and i < len(values) and values[i] is not None else None
+def auroc_pm(auroc: Optional[float], positives: Optional[int], negatives: Optional[int]) -> Optional[float]:
+    """
+    About two standard errors of an AUROC measured on a test split of this many examples of each
+    label (Hanley & McNeil 1982): what "the same within noise" means for it. None without both.
+    """
+    if auroc is None or not positives or not negatives:
+        return None
+    a = min(max(float(auroc), 0.0), 1.0)
+    q1, q2 = a / (2 - a), 2 * a * a / (1 + a)
+    variance = (a * (1 - a) + (positives - 1) * (q1 - a * a) + (negatives - 1) * (q2 - a * a)) / (positives * negatives)
+    return round(2 * math.sqrt(max(variance, 0.0)), 3)
 
-    best = []
+
+def _test_labels(run: dict) -> tuple[Optional[int], Optional[int]]:
+    """(label 1, label 0) examples in a sweep's test split."""
+    dataset = run.get("dataset") or {}
+    labels = [e.get("label") for e in (run.get("test_examples") or []) if isinstance(e, dict)]
+    n_test = dataset.get("n_test")
+    if labels and (not n_test or len(labels) == n_test):
+        return sum(1 for label in labels if label == 1), sum(1 for label in labels if label == 0)
+    majority = (run.get("majority") or {}).get("test_acc")
+    if n_test and majority:
+        larger = round(n_test * majority)
+        return larger, n_test - larger
+    return (n_test // 2, n_test - n_test // 2) if n_test else (None, None)
+
+
+def _sweep_summary(run: dict) -> dict:
+    """A layer sweep for Claude: each probe type at its best position with its baselines, and every position's AUROC."""
+    def at(values, i):
+        return _round(values[i]) if values and i is not None and i < len(values) and values[i] is not None else None
+
+    positives, negatives = _test_labels(run)
+    best, curves = [], {}
     for pooling, entry in (run.get("poolings") or {}).items():
         for method, data in (entry.get("methods") or {}).items():
             metrics = data.get("metrics") or {}
             auroc = metrics.get("test_auroc") or []
-            layer = max(range(1, len(auroc)), key=lambda i: auroc[i] if auroc[i] is not None else -1, default=None)
-            if layer is None:
+            control = metrics.get("control_test_auroc") or []
+            position = max(range(1, len(auroc)), key=lambda i: auroc[i] if auroc[i] is not None else -1, default=None)
+            if position is None:
                 continue
+            pm = auroc_pm(auroc[position], positives, negatives)
+            top = auroc[position] or 0.0
+            tied = _ranges([i for i in range(1, len(auroc)) if auroc[i] is not None and top - auroc[i] <= (pm or 0.0)])
+            margin = at(auroc, position) - at(control, position) if at(auroc, position) is not None and at(control, position) is not None else None
             best.append({
-                "pooling": pooling, "method": method, "best_layer": layer, "test_auroc": at(auroc, layer),
-                "control_auroc": at(metrics.get("control_test_auroc"), layer), "embeddings_auroc": at(auroc, 0),
-                "test_acc": at(metrics.get("test_acc"), layer), "selectivity": at(metrics.get("selectivity"), layer),
-                "ood_auroc": at(metrics.get("ood_auroc"), layer),
+                "pooling": pooling, "method": method, "best_position": position, "reads": _layer_text(position),
+                "test_auroc": at(auroc, position), "test_auroc_pm": pm, "control_auroc": at(control, position),
+                "auroc_over_control": _round(margin), "embeddings_auroc": at(auroc, 0),
+                "test_acc": at(metrics.get("test_acc"), position), "selectivity": at(metrics.get("selectivity"), position),
+                "ood_auroc": at(metrics.get("ood_auroc"), position), "positions_within_pm_of_best": tied,
+                "_curves": (auroc, control),
             })
-    best.sort(key=lambda b: -(b["test_auroc"] or 0))
+            curves[f"{pooling}/{method}"] = {
+                "test_auroc": [at(auroc, i) for i in range(len(auroc))],
+                "control_auroc": [at(control, i) for i in range(len(auroc))],
+            }
+    best.sort(key=lambda b: -(b["auroc_over_control"] if b["auroc_over_control"] is not None else -1))
     dataset = run.get("dataset") or {}
-    return {
+    n_test = dataset.get("n_test")
+    chance_pm = auroc_pm(0.5, positives, negatives) or 0.0
+    for b in best:
+        # Within the chance band of 0.5, or no further from its control than that
+        b["at_chance"] = b["test_auroc"] is not None and (
+            b["test_auroc"] - 0.5 <= chance_pm or (b["auroc_over_control"] is not None and b["auroc_over_control"] <= chance_pm)
+        )
+        auroc, control = b.pop("_curves")
+        scored = [i for i in range(1, len(auroc)) if auroc[i] is not None]
+        b["readable_at_positions"] = _ranges([
+            i for i in scored if auroc[i] - 0.5 > chance_pm and (i >= len(control) or control[i] is None or auroc[i] - control[i] > chance_pm)
+        ])
+        low = min(scored, key=lambda i: auroc[i], default=None)
+        b["lowest"] = {"position": low, "test_auroc": _round(auroc[low])} if low is not None else None
+    readable = [b for b in best if not b["at_chance"]]
+    # The probe to keep, by the Probe Lab's own rule: furthest over its control, from a pooling the
+    # embeddings don't already solve; difference in means, the direction steering and ablation want
+    clean = [b for b in readable if b["embeddings_auroc"] is not None and b["embeddings_auroc"] - 0.5 <= max(chance_pm, 0.1)]
+    pool = [b for b in clean if b["method"] == "diff_means"] or [b for b in readable if b["method"] == "diff_means"] or clean or readable
+    keep = pool[0] if pool else None
+    if keep is None:
+        finding = (f"At chance: no probe's test AUROC is more than ±{chance_pm} from 0.5 and from its control task's, so this sweep "
+                   "doesn't show the model separates the labels")
+    else:
+        top = readable[0]
+        finding = (
+            f"Readable: {top['pooling']}/{top['method']} at position {top['best_position']} has test AUROC {top['test_auroc']} "
+            f"(±{top['test_auroc_pm']}) against a control of {top['control_auroc']}"
+            + (f"; {len(best) - len(readable)} of {len(best)} probe types are at chance" if len(readable) < len(best) else "")
+            + ". Readable isn't used: only steering or ablating a probe's direction against controls shows that"
+        )
+    out = {
         "model": run.get("model"), "layers": run.get("num_layers"), "dataset": dataset.get("name"),
-        "labels": dataset.get("label_names"), "examples": {"train": dataset.get("n_train"), "test": dataset.get("n_test"), "ood": dataset.get("n_ood")},
-        "ood_set": dataset.get("ood_name"), "majority_test_acc": _round((run.get("majority") or {}).get("test_acc")),
+        "labels": dataset.get("label_names"), "examples": {"train": dataset.get("n_train"), "test": n_test, "ood": dataset.get("n_ood")},
+        "ood_set": dataset.get("ood_name"), "chat_template": run.get("chat_template"),
+        "majority_test_acc": _round((run.get("majority") or {}).get("test_acc")),
+        "chance": {"auroc": 0.5, "auroc_pm": auroc_pm(0.5, positives, negatives)},
+        "finding": finding,
+        "probe_to_keep": {
+            "pooling": keep["pooling"], "method": keep["method"], "position": keep["best_position"],
+            "why": f"difference in means, {keep['auroc_over_control']} over its control" if keep["method"] == "diff_means"
+                   else f"{keep['auroc_over_control']} over its control",
+            "embeddings_auroc": keep["embeddings_auroc"],
+            "note": "furthest over its control among probes whose pooling the embeddings don't already solve (difference in means "
+                    "first: the direction to steer or ablate with). A probe with a higher raw AUROC isn't better for it. This is "
+                    "the probe to save when the user asks for the best one: say it's chosen by that rule, not for the highest "
+                    "AUROC or margin, and call no other probe \"best\" in the same reply",
+        } if keep else None,
         "best_by_probe": best,
+        "by_position": curves,
         "run_id": run.get("run_id"),
-        "note": "Layer 0 is the embeddings (their AUROC is the tokens-alone baseline); control_auroc is the shuffled-label control task. "
-                "save_probe saves one of its probes by run_id and layer. Opened in the Probe Lab",
+        "note": "Positions are residual stream positions: 0 is the embeddings (its AUROC is what the tokens alone give), position i "
+                "reads layer i-1's output; by_position lists every position from 0. best_by_probe is sorted by auroc_over_control "
+                "(test minus the shuffled-label control task's AUROC); best_position is picked on the test split, so its AUROC "
+                "runs a little high. test_auroc_pm is about two standard errors on this test split: AUROCs within it are a tie "
+                "(positions_within_pm_of_best lists the positions that tie with the best one, itself included), and one "
+                "within chance.auroc_pm of 0.5 is at chance. readable_at_positions: the positions from 1 up where that probe "
+                "type's test AUROC is over 0.5 and over its control by more than chance.auroc_pm; lowest: its smallest test "
+                "AUROC from position 1 up. Each probe type has its own: say which one a \"readable from\" claim or a range is "
+                "about, and take a range's ends from lowest and the best position, not by eye. selectivity is test "
+                "accuracy minus control accuracy. save_probe takes run_id and a position (the saved probe's layer is position - 1). "
+                "Opened in the Probe Lab",
     }
+    if n_test and any((b["test_auroc"] or 0) >= 0.999 for b in best):
+        out["saturated"] = f"A test AUROC of 1.0 on {n_test} examples can't rank probes or layers: every position that reaches it is tied"
+    return out
 
 
 async def run_train_probe(db: Session, user: User, ctx: ToolContext, args: dict) -> ToolOutcome:
@@ -806,48 +1090,115 @@ async def quote_run_geometry(db: Session, user: User, ctx: ToolContext, args: di
     return RunQuote("Concept geometry", details, estimate["estimated_cost"], note="Charged by its size when it ends", chip=f"Geometry · {name}")
 
 
+def _ranges(positions: list[int]) -> str:
+    """Positions as text, runs joined: [3, 4, 5, 9] -> "3–5, 9"."""
+    out, start = [], None
+    for i, p in enumerate(positions):
+        if start is None:
+            start = p
+        if i + 1 == len(positions) or positions[i + 1] != p + 1:
+            out.append(str(start) if start == p else f"{start}–{p}")
+            start = None
+    return ", ".join(out) or "none"
+
+
 def _geometry_summary(run: dict) -> dict:
+    """A geometry run for Claude: every hypothesis's fit against its shuffled baseline, at its best position and at every position."""
     shapes = run.get("shapes") or {}
     tested = shapes.get("dims") or []
     dims = 3 if 3 in tested else (tested[-1] if tested else None)
     d = tested.index(dims) if dims in tested else 0
     layers = run.get("num_layers") or 0
+
+    def row(values) -> list:
+        return values[d] if values and d < len(values) and values[d] else []
+
+    def at(values, i, digits: int = 3):
+        return _round(values[i], digits) if values and i is not None and i < len(values) and values[i] is not None else None
+
     hypotheses = []
     for h in shapes.get("hypotheses") or []:
-        r2 = (h.get("r2") or [[]])[d] if h.get("r2") else []
-        shuffled = (h.get("shuffled_max") or [[]])[d] if h.get("shuffled_max") else []
+        r2, shuffled, spread = row(h.get("r2")), row(h.get("shuffled_max")), row(h.get("r2_fold_sd"))
         margins = [(p, r2[p] - shuffled[p]) for p in range(1, min(len(r2), len(shuffled), layers + 1)) if r2[p] is not None and shuffled[p] is not None]
         if not margins:
             continue
-        best = max(margins, key=lambda m: m[1])[0]
+        best, margin = max(margins, key=lambda m: m[1])
+        fits_at = _ranges([p for p, m in margins if m > 0])
+        embeddings_fit = (r2[0] is not None and shuffled[0] is not None and r2[0] > shuffled[0] and r2[0] >= 0.9 * r2[best]) if r2 else False
+        sd = spread[best] if spread and best < len(spread) and spread[best] is not None else None
+        if margin <= 0:
+            verdict = "doesn't beat its shuffled baseline at any position"
+        else:
+            verdict = (
+                f"fits at position {best}: held-out R² {_round(r2[best])} against a shuffled max of {_round(shuffled[best])}"
+                + (f", a margin of {margin / sd:.0f} fold standard deviations" if sd and sd > 0 and margin / sd < 1000 else "")
+                + f"; beats its shuffles at positions {fits_at}"
+                + (f"; the embeddings (position 0) already fit as well (R² {_round(r2[0])}), so the layout largely comes with the tokens" if embeddings_fit else "")
+            )
         hypotheses.append({
-            "hypothesis": h.get("label"), "best_layer": best, "held_out_r2": _round(r2[best]), "shuffled_max_r2": _round(shuffled[best]),
-            "embeddings_r2": _round(r2[0]) if r2 and r2[0] is not None else None,
+            "hypothesis": h.get("label"), "best_position": best, "reads": _layer_text(best),
+            "held_out_r2": at(r2, best), "r2_fold_sd": at(spread, best), "shuffled_max_r2": at(shuffled, best), "margin": _round(margin),
+            "beats_shuffles": margin > 0, "verdict": verdict,
+            "at_embeddings": {"held_out_r2": at(r2, 0), "shuffled_max_r2": at(shuffled, 0)},
+            "by_position": {"held_out_r2": [at(r2, p) for p in range(min(len(r2), layers + 1))],
+                            "shuffled_max_r2": [at(shuffled, p) for p in range(min(len(shuffled), layers + 1))]},
         })
-    hypotheses.sort(key=lambda h: -((h["held_out_r2"] or 0) - (h["shuffled_max_r2"] or 0)))
-    best_layer = hypotheses[0]["best_layer"] if hypotheses else None
-    if best_layer is None:
-        # No shape test applies (a categorical concept without groups): the layer whose variance is most between values
+    hypotheses.sort(key=lambda h: -(h["margin"] or 0))
+    fitting = [h for h in hypotheses if h["beats_shuffles"]]
+    if not hypotheses:
+        finding = None
+    elif not fitting:
+        finding = "No layout is supported: no hypothesis beats its shuffled baseline at any position"
+    elif len(fitting) == 1:
+        finding = f"{fitting[0]['hypothesis']} is the only layout that beats its shuffles (margin {fitting[0]['margin']} at position {fitting[0]['best_position']})"
+    else:
+        first, second = fitting[0], fitting[1]
+        spread_of = max(first["r2_fold_sd"] or 0.0, second["r2_fold_sd"] or 0.0, 0.01)
+        if first["margin"] - second["margin"] <= 2 * spread_of:
+            finding = (f"{first['hypothesis']} and {second['hypothesis']} both fit, with margins too close to rank "
+                       f"({first['margin']} and {second['margin']}, fold SD up to {_round(spread_of)})")
+        else:
+            finding = (f"{first['hypothesis']} fits best (margin {first['margin']} over its shuffles at position {first['best_position']}); "
+                       + ", ".join(f"{h['hypothesis']} also beats its shuffles (margin {h['margin']})" for h in fitting[1:]))
+    position = hypotheses[0]["best_position"] if hypotheses else None
+    if position is None:
+        # No shape test applies (a categorical concept without groups): the position whose variance is most between values
         between = run.get("between_fraction") or []
         scored = [(p, v) for p, v in enumerate(between) if p >= 1 and v is not None]
-        best_layer = max(scored, key=lambda pv: pv[1])[0] if scored else None
-
-    def at(values, i):
-        return _round(values[i], 2) if values and i is not None and i < len(values) and values[i] is not None else None
+        position = max(scored, key=lambda pv: pv[1])[0] if scored else None
 
     concept = run.get("concept") or {}
-    return {
-        "model": run.get("model"), "concept": concept.get("name"), "values": len(concept.get("values") or []), "read": run.get("read"),
-        "layers": layers, "subspace_dims": dims, "hypotheses": hypotheses,
-        "shape_tests": "none apply: a categorical concept without groups has no layout to test" if not shapes.get("hypotheses") else None,
-        "at_best_layer": {"layer": best_layer, "participation_ratio": at(run.get("participation_ratio"), best_layer),
-                          "between_fraction": at(run.get("between_fraction"), best_layer),
-                          "components_90": (run.get("components_90") or [None] * (layers + 1))[best_layer] if best_layer is not None else None,
-                          "neighbor_share": at(run.get("neighbors"), best_layer), "neighbor_chance": _round(run.get("neighbor_chance"), 3)},
+    out = {
+        "model": run.get("model"), "concept": concept.get("name"), "structure": concept.get("structure"),
+        "values": len(concept.get("values") or []), "read": run.get("read"), "chat_template": run.get("chat_template"),
+        "layers": layers, "subspace_dims": dims, "template_folds": shapes.get("folds"), "shuffles": shapes.get("shuffles"),
+        "finding": finding,
+        "hypotheses": hypotheses,
+        "class_means_at": {
+            "position": position,
+            "of": f"{hypotheses[0]['hypothesis']}'s best position" if hypotheses else "the position whose variance is most between values",
+            "participation_ratio": at(run.get("participation_ratio"), position, 2),
+            "components_90": (run.get("components_90") or [None] * (layers + 1))[position] if position is not None else None,
+            "between_fraction": at(run.get("between_fraction"), position, 2),
+            "neighbor_share": at(run.get("neighbors"), position, 2), "neighbor_chance": _round(run.get("neighbor_chance"), 3),
+        },
         "run_id": run.get("run_id"),
-        "note": "A hypothesis fits only where its held-out R² beats the max over shuffled value orders. compare_geometry, "
-                "steer_geometry and geometry_sae take its run_id. Opened in the Geometry Lab",
+        "note": "Positions are residual stream positions (0 the embeddings, i layer i-1's output); by_position lists every position "
+                "from 0. Each hypothesis's ideal layout is fit to the class means on their top subspace_dims principal components "
+                "and scored on held-out templates (held_out_r2; r2_fold_sd is its standard deviation over the template folds). It "
+                "fits only where held_out_r2 beats shuffled_max_r2, the best of the same fit with the values' order shuffled. "
+                "best_position is where that margin is largest (positions 1 up), not where R² is; hypotheses are sorted by margin. "
+                "at_embeddings is the same fit at position 0: a layout that fits there as well comes with the tokens, and the model "
+                "didn't build it. Two hypotheses can both beat their shuffles (an arc of a circle is nearly a line): compare margins, "
+                "and say both fit when the margins are within an r2_fold_sd or two. class_means_at: participation_ratio is the "
+                "effective number of dimensions the class means span, components_90 the components holding 90% of their variance, "
+                "between_fraction the share of the examples' variance that is between values (the rest is between templates), "
+                "neighbor_share the share of values whose nearest class mean is an adjacent value (neighbor_chance by chance). "
+                "compare_geometry, steer_geometry and geometry_sae take its run_id. Opened in the Geometry Lab",
     }
+    if not shapes.get("hypotheses"):
+        out["shape_tests"] = "none apply: a categorical concept without groups has no layout to test"
+    return out
 
 
 async def run_run_geometry(db: Session, user: User, ctx: ToolContext, args: dict) -> ToolOutcome:
@@ -879,6 +1230,34 @@ async def _patching_request(db: Session, user: User, args: dict):
         model=model, patches=specs, max_tokens=_int(args, "max_tokens", 1, MAX_PATCHING_TOKENS, "max_tokens"),
         temperature=_float(args, "temperature", 0, 2, "temperature"),
     )
+
+
+def _changed_spans(result: dict, limit: int = 6) -> list[dict]:
+    """
+    Where a patched continuation differs from the baseline, as stretches of text: a token of a
+    multi-byte character decodes to nothing on its own, so differing tokens are joined to their
+    neighbours and each stretch is read from the tokens' decoded pieces together.
+    """
+    base, patched = result.get("baseline_decoded") or [], result.get("patched_decoded") or []
+    base_ids, patched_ids = result.get("baseline_tokens") or [], result.get("patched_tokens") or []
+    length = max(len(base_ids), len(patched_ids))
+    differs = [i for i in range(length) if i >= len(base_ids) or i >= len(patched_ids) or base_ids[i] != patched_ids[i]]
+    spans: list[list[int]] = []
+    for i in differs:
+        if spans and i - spans[-1][1] <= 1:
+            spans[-1][1] = i
+        else:
+            spans.append([i, i])
+
+    def text(pieces: list, start: int, end: int) -> str:
+        return "".join(str(piece) for piece in pieces[start:end + 1])
+
+    out = []
+    for start, end in spans[:limit]:
+        out.append({"positions": [start, end], "baseline": _cut(text(base, start, end), 120), "patched": _cut(text(patched, start, end), 120)})
+    if len(spans) > limit:
+        out.append({"more": f"{len(spans) - limit} more stretches differ"})
+    return out
 
 
 def _patch_text(p) -> str:
@@ -917,8 +1296,12 @@ async def run_run_patching(db: Session, user: User, ctx: ToolContext, args: dict
         "model": body.model, "baseline_output": _cut(result.get("baseline_output"), 800), "patched_output": _cut(result.get("patched_output"), 800),
         "first_divergence_position": effect.get("first_divergence_position"), "token_changes": effect.get("token_changes"),
         "baseline_length": effect.get("baseline_length"), "patched_length": effect.get("patched_length"),
-        "changed_tokens": (effect.get("changed_tokens") or [])[:10],
-        "note": "Outputs are generated continuations of the target prompt. Opened in the Attribution page's continuation view",
+        "changed": _changed_spans(result),
+        "note": "Outputs are generated continuations of the target prompt (baseline: unpatched). changed: the first stretches of "
+                "tokens that differ, by token position in the whole sequence. One prompt and no metric: a changed text shows the "
+                "intervention matters here, not which components carry a behaviour (run_attribution measures that). A residual "
+                "patch at every position replaces the target's whole state at that layer with the source's, so the text is "
+                "expected to follow the source: patch single positions to localize. Opened in the Attribution page's continuation view",
     }
     return ToolOutcome(out, chip=f"Patched · {_model_name(body.model)}", result={
         "page": "attribution", "data": {"request": body.model_dump(mode="json"), "result": result},
@@ -968,18 +1351,30 @@ def _save_request(user: User, args: dict):
 
     dataset = _plain(run["dataset"])
     short = {"logreg": "LR", "diff_means": "DiM"}[method]
-    name = " ".join(str(args.get("name") or "").split())[:255] or f"{dataset['name']} · L{position - 1} {pooling} {short}"
+    name = " ".join(str(args.get("name") or "").split())[:255] or f"{dataset['name']} · position {position} (L{position - 1}) {pooling} {short}"
     l2 = result.get("l2")
+    # Each label's mean score on the test split, so a later score can be read against them
+    label_means = None
+    labels = [(_plain(e) or {}).get("label") for e in run.get("test_examples") or []]
+    try:
+        scores = to_float32(result["test_scores"])[position]
+        if len(labels) == len(scores) and 0 in labels and 1 in labels:
+            label_means = [float(np.mean([v for v, label in zip(scores, labels) if label == side])) for side in (0, 1)]
+    except (KeyError, TypeError, ValueError, IndexError):
+        label_means = None
     return SaveProbeRequest(
         name=name, model=run["model"], layer=position - 1, pooling=pooling, method=method,
         weights=weights.tolist(), bias=float(result["biases"][position] or 0.0),
         chat_template=run["chat_template"], read_span=run["read_span"],
         normalization={"score_mean": at("score_mean"), "score_std": at("score_std"),
-                       "act_norm": (entry.get("act_norms") or [None] * (position + 1))[position], "class_gap": class_gap},
+                       "act_norm": (entry.get("act_norms") or [None] * (position + 1))[position], "class_gap": class_gap,
+                       "label_means": label_means},
         metrics={
             **{key: at(key) for key in ("test_auroc", "test_acc", "train_acc", "ood_auroc", "ood_acc", "control_test_auroc",
                                         "control_test_acc", "control_train_acc", "selectivity")},
             "embedding_test_auroc": (metrics.get("test_auroc") or [None])[0],
+            "majority_test_acc": (_plain(run.get("majority")) or {}).get("test_acc"),
+            "sweep_position": position,
             "l2": l2[position] if l2 and position < len(l2) else None,
             "sweep": {"test_auroc": metrics.get("test_auroc") or [], "control_test_auroc": metrics.get("control_test_auroc") or [],
                       "ood_auroc": metrics.get("ood_auroc")},
@@ -993,7 +1388,8 @@ async def quote_save_probe(db: Session, user: User, ctx: ToolContext, args: dict
     auroc, control = body.metrics.get("test_auroc"), body.metrics.get("control_test_auroc")
     return RunQuote(
         "Save a probe",
-        [["Name", body.name], ["Model", _model_name(body.model)], ["Probe", f"layer {body.layer}'s output, {body.pooling} pooling, {body.method}"],
+        [["Name", body.name], ["Model", _model_name(body.model)],
+         ["Probe", f"sweep position {body.layer + 1} (layer {body.layer}'s output), {body.pooling} pooling, {body.method}"],
          ["Test AUROC", f"{auroc:.3f} (control task {control:.3f})" if auroc is not None and control is not None else "–"]],
         0.0, note="Free; adds it to your saved probes", chip=f"Save probe · {_short(body.name)}",
     )
@@ -1004,12 +1400,19 @@ async def run_save_probe(db: Session, user: User, ctx: ToolContext, args: dict) 
 
     body = _save_request(user, args)
     saved = (await save_probe(body=body, current_user=user, db=db)).model_dump(mode="json")
+    kept, _ = _kept_sweep(user, (args.get("run_id") or "").strip())
+    positives, negatives = _test_labels({"dataset": _plain(kept["dataset"]), "majority": _plain(kept.get("majority")),
+                                          "test_examples": [_plain(e) for e in kept.get("test_examples") or []]})
     out = {
-        "probe_id": saved["id"], "name": saved["name"], "model": saved["model_id"], "layer": saved["layer"],
+        "probe_id": saved["id"], "name": saved["name"], "model": saved["model_id"],
+        "sweep_position": saved["layer"] + 1, "layer": saved["layer"],
         "pooling": saved["pooling"], "method": saved["method"],
-        "test_auroc": _round(body.metrics.get("test_auroc")), "control_auroc": _round(body.metrics.get("control_test_auroc")),
-        "note": "layer is the decoder layer whose output it reads (the sweep's position minus 1). score_probe, steer_probe, ablate_probe and "
-                "compare_probe_sae take its probe_id; the Generate page can score generations with it",
+        "test_auroc": _round(body.metrics.get("test_auroc")), "test_auroc_pm": auroc_pm(body.metrics.get("test_auroc"), positives, negatives),
+        "control_auroc": _round(body.metrics.get("control_test_auroc")),
+        "embeddings_auroc": _round(body.metrics.get("embedding_test_auroc")), "test_acc": _round(body.metrics.get("test_acc")),
+        "selectivity": _round(body.metrics.get("selectivity")), "ood_auroc": _round(body.metrics.get("ood_auroc")),
+        "note": "layer is the decoder layer whose output it reads: the sweep position minus 1. score_probe, steer_probe, ablate_probe and "
+                "compare_probe_sae take its probe_id; the Generate page can score generations with it. Saved to the Probe Lab's saved probes",
     }
     return ToolOutcome(out, chip=f"Saved probe · {_short(saved['name'])}", result={"page": "probes", "data": {"probe": saved}})
 
@@ -1069,23 +1472,47 @@ async def run_score_probe(db: Session, user: User, ctx: ToolContext, args: dict)
         await score_probe_for(db, user, ScoreProbeRequest(probe_id=probe.id, texts=texts))
     ).model_dump(mode="json")
     labels = _labels_of(probe)
-    std = (probe.normalization or {}).get("score_std")
+    normalization = probe.normalization or {}
+    std = normalization.get("score_std")
+    means = normalization.get("label_means")
 
     def strongest(r: dict) -> list:
         start, end = r["span"]
-        pooled = [(i, r["scores"][i]) for i in range(start, min(end, len(r["scores"])))]
+        # Not the text's first token: its activation is unlike any other position's, so it scores far from 0 whatever the text
+        pooled = [(i, r["scores"][i]) for i in range(max(start, 1), min(end, len(r["scores"])))]
         top = sorted(pooled, key=lambda p: -abs(p[1]))[:6]
         return [{"token": r["tokens"][i], "position": i, "score": _round(v)} for i, v in top]
 
+    def entry(r: dict) -> dict:
+        start, end = r["span"]
+        scores = r["scores"][start:min(end, len(r["scores"]))]
+        out = {"text": _cut(r["text"], 300), "score": _round(r["score"]), "reads_as": labels[1 if r["score"] > 0 else 0]}
+        if isinstance(means, list) and len(means) == 2 and means[1] != means[0]:
+            # Where the score sits between the two labels' mean test scores (0: label 0's mean, 1: label 1's)
+            between = (r["score"] - means[0]) / (means[1] - means[0])
+            out["between_label_means"] = _round(between, 2)
+            side = labels[1] if between > 0.5 else labels[0]
+            out["reading"] = (
+                f"past the {side} mean: as strong as a typical {side} text or stronger" if between >= 1 or between <= 0
+                else "near the midpoint between the label means: not clearly either" if 0.35 <= between <= 0.65
+                else f"on the {side} side, short of its mean"
+            )
+        if start == 0 and len(scores) > 1:
+            out["first_token_score"] = _round(scores[0])
+            if probe.pooling == "mean":
+                out["mean_without_first_token"] = _round(sum(scores[1:]) / len(scores[1:]))
+        out["strongest_tokens"] = strongest(r)
+        return out
+
     out = {
-        "probe": {"id": probe.id, "name": probe.name, "layer": probe.layer, "labels": labels},
+        "probe": {"id": probe.id, "name": probe.name, "layer": probe.layer, "pooling": probe.pooling, "labels": labels},
+        "label_mean_scores": {labels[i]: _round(means[i]) for i in (0, 1)} if isinstance(means, list) and len(means) == 2 else None,
         "training_score_std": _round(std),
-        "texts": [
-            {"text": _cut(r["text"], 300), "score": _round(r["score"]), "reads_as": labels[1 if r["score"] > 0 else 0],
-             "strongest_tokens": strongest(r)}
-            for r in result["results"]
-        ],
-        "note": "A pooled score above 0 reads as the second label. Compare its size with the training scores' standard deviation. "
+        "texts": [entry(r) for r in result["results"]],
+        "note": "A pooled score above 0 reads as the second label. Read its size against label_mean_scores (each label's mean score on "
+                "the probe's test split; between_label_means puts a score on that scale, 0.5 halfway) or, without them, against "
+                "training_score_std. The first token of a text scores far from 0 whatever the text, and a mean-pooled score "
+                "includes it: mean_without_first_token leaves it out. A last-pooled score is the last token's alone. "
                 "Opened in the Probe Lab's score view (the first text)",
     }
     return ToolOutcome(out, chip=f"Scored · {_short(probe.name)}", result={
@@ -1098,7 +1525,7 @@ async def run_score_probe(db: Session, user: User, ctx: ToolContext, args: dict)
 
 def _steer_request(db: Session, user: User, args: dict):
     from api.schemas.probes import SteerProbeRequest
-    from core.probes.budget import MAX_STEER_ALPHAS, MAX_STEER_TOKENS
+    from core.probes.budget import MAX_STEER_ALPHAS, MAX_STEER_CONTROLS, MAX_STEER_TOKENS
 
     probe = _saved(db, user, args)
     gap = (probe.normalization or {}).get("class_gap")
@@ -1120,6 +1547,7 @@ def _steer_request(db: Session, user: User, args: dict):
         ablate=bool(args.get("ablate")), generated_only=bool(args.get("generated_only")),
         max_tokens=_int(args, "max_tokens", 1, MAX_STEER_TOKENS, "max_tokens"),
         temperature=_float(args, "temperature", 0, 2, "temperature"), seed=0,
+        controls=_int(args, "controls", 0, MAX_STEER_CONTROLS, "controls") if alphas else 0,
     ), bool(alphas)
 
 
@@ -1130,7 +1558,7 @@ async def quote_steer_probe(db: Session, user: User, ctx: ToolContext, args: dic
     probe, body, steered = _steer_request(db, user, args)
     estimate = await estimate_steering(
         body=EstimateSteeringRequest(model=probe.model_id, prompt_chars=len(body.prompt), num_alphas=len(body.alphas) if steered else 0,
-                                     ablate=body.ablate, max_tokens=body.max_tokens),
+                                     ablate=body.ablate, max_tokens=body.max_tokens, controls=body.controls),
         current_user=user, db=db,
     )
     strengths = ", ".join(f"{a:+g}" for a in body.alphas) if steered else "none"
@@ -1138,10 +1566,36 @@ async def quote_steer_probe(db: Session, user: User, ctx: ToolContext, args: dic
         "Steer with a probe",
         [["Probe", _probe_detail(probe)], ["Model", _model_name(probe.model_id)], ["Prompt", _cut(body.prompt)],
          ["Strengths", strengths + (" · and ablated" if body.ablate else "")],
+         ["Controls", f"{body.controls} random directions at each strength" if body.controls else "none"],
          ["Tokens", f"{body.max_tokens} each, temperature {body.temperature:g}" + (", generated tokens only" if body.generated_only else "")]],
         estimate["estimated_cost"], note=f"{estimate['generations']} generations; charged on the tokens they generate",
         chip=f"Steer · {_short(probe.name)}",
     )
+
+
+def _beats_controls(own: Optional[float], shifts: list, alpha: float) -> bool:
+    """Whether a steer moved the probe score the way alpha points, further that way than every control (one that swung the other way isn't ahead)."""
+    return bool(shifts) and own is not None and own * alpha > 0 and all(own * alpha > m * alpha for m in shifts)
+
+
+def _steer_finding(controls: list, baseline: Optional[dict], steered: dict) -> Optional[str]:
+    """What a steer shows, in a sentence: at which strengths the probe's direction beat every control direction."""
+    if not controls:
+        return ("No control directions were run, so this shows what steering does to the text, not whether the model uses the "
+                "direction" if steered else None)
+    won = [c["alpha"] for c in controls if c["beats_every_control"]]
+    # A text the unsteered model finds far less likely than the baseline has broken down
+    base = (baseline or {}).get("perplexity")
+    broken = [a for a in won if base and (steered.get(a) or {}).get("perplexity") and steered[a]["perplexity"] > 5 * base]
+    said = lambda alphas: ", ".join(f"{a:+g}" for a in alphas)  # noqa: E731
+    if not won:
+        return "At no strength did the probe's direction move the probe score the way α points and further than every control direction: no evidence here that the model uses it"
+    out = f"The probe's direction moved the probe score the way α points, further than every control direction, at α = {said(won)}"
+    if len(won) < len(controls):
+        out += f" (not at {said([c['alpha'] for c in controls if not c['beats_every_control']])})"
+    if broken:
+        out += f"; at {said(broken)} the text's perplexity is over five times the baseline's, so the score there may come from broken text"
+    return out + ". One prompt, one continuation each"
 
 
 async def run_steer_probe(db: Session, user: User, ctx: ToolContext, args: dict) -> ToolOutcome:
@@ -1151,16 +1605,43 @@ async def run_steer_probe(db: Session, user: User, ctx: ToolContext, args: dict)
     probe, body, _ = _steer_request(db, user, args)
     result = SteerProbeResponse.model_validate(await steer_probe_for(db, user, body)).model_dump(mode="json")
     labels = _labels_of(probe)
+    by_alpha: dict[float, list] = {}
+    for c in result.get("controls") or []:
+        by_alpha.setdefault(c["alpha"], []).append(c)
+    baseline = next((g for g in result["generations"] if g["kind"] == "baseline"), None)
+    steered = {g["alpha"]: g for g in result["generations"] if g["kind"] == "steer"}
+
+    def moved(g: Optional[dict]) -> Optional[float]:
+        if g is None or baseline is None or g.get("probe_score") is None or baseline.get("probe_score") is None:
+            return None
+        return g["probe_score"] - baseline["probe_score"]
+
+    controls = []
+    for alpha, entries in sorted(by_alpha.items()):
+        shifts = [m for m in (moved(c) for c in entries) if m is not None]
+        own = moved(steered.get(alpha))
+        controls.append({
+            "alpha": alpha, "probe_score_change": _round(own), "control_score_changes": [_round(m) for m in shifts],
+            "control_perplexities": [_round(c["perplexity"], 2) for c in entries],
+            "beats_every_control": _beats_controls(own, shifts, alpha),
+        })
     out = {
-        "probe": {"id": probe.id, "name": probe.name, "layer": result["layer"], "labels": labels},
-        "unit_norm": _round(result["unit_norm"]), "prompt_tokens": result["prompt_tokens"],
+        "probe": {"id": probe.id, "name": probe.name, "layer": result["layer"], "method": result["method"], "labels": labels},
+        "prompt": _cut(body.prompt, 200), "unit_norm": _round(result["unit_norm"]), "prompt_tokens": result["prompt_tokens"],
         "generations": [
             {"kind": g["kind"], "alpha": g["alpha"], "text": _cut(g["text"], 400), "probe_score": _round(g["probe_score"]),
              "perplexity": _round(g["perplexity"], 2), "first_divergence": g["first_divergence"], "tokens_changed": g["tokens_changed"]}
             for g in sorted(result["generations"], key=lambda g: (g["kind"] == "ablate", g["alpha"] or 0))
         ],
-        "note": "probe_score and perplexity are read by the unsteered model; the baseline (alpha 0) is the comparison. A score that moves "
-                "with alpha while perplexity stays near the baseline's means the model uses the direction. Opened in the Probe Lab's steer view",
+        "against_controls": controls or None,
+        "finding": _steer_finding(controls, baseline, steered),
+        "note": "probe_score and perplexity are read by the unsteered model; the baseline (alpha 0) is the comparison. Positive alpha "
+                "steers toward the second label. against_controls: at each alpha, how far the probe's direction moved the probe score "
+                "from the baseline's, next to random directions of the same length (orthogonal to the probe's). The model uses the "
+                "direction only where the score moves the way alpha points, further that way than every control's (changes are signed: a "
+                "control that moved it the other way, however far, isn't ahead), with perplexity near the "
+                "baseline's (a text that scores high because it broke down isn't steering). Without controls (controls 0) a moving "
+                "score alone shows nothing. One prompt and one continuation each: a single example. Opened in the Probe Lab's steer view",
     }
     return ToolOutcome(out, chip=f"Steered · {_short(probe.name)}", result={
         "page": "probes", "data": {"probe_id": probe.id, "request": body.model_dump(mode="json"), "response": result},
@@ -1214,27 +1695,54 @@ async def run_ablate_probe(db: Session, user: User, ctx: ToolContext, args: dict
     probe, body = _ablate_request(db, user, args)
     result = AblateProbeResponse.model_validate(await ablate_probe_for(db, user, body)).model_dump(mode="json")
     curves = result["curves"]
-    clean = curves.get("clean") or []
-    best = max((p for p in range(1, len(clean)) if clean[p] is not None), key=lambda p: clean[p], default=None)
+    reads = result["layer"] + 1
 
     def at(name: str, p: Optional[int]):
         values = curves.get(name) or []
-        return _round(values[p]) if p is not None and p < len(values) else None
+        return _round(values[p]) if p is not None and p < len(values) and values[p] is not None else None
 
-    shown = sorted({p for p in (result["layer"] + 1, best) if p is not None})
+    def behaviour(b: dict) -> dict:
+        out = {}
+        for k, v in b.items():
+            digits = 5 if k == "energy_fraction" else 4 if k == "kl" else 3
+            out[k] = [_round(x, digits) for x in v] if isinstance(v, list) else _round(v, digits)
+        return out
+
+    names = ("clean", "probe_frozen", "probe_retrained", "control_frozen", "control_retrained")
+    sides = {side: behaviour(b) for side, b in result["behaviour"].items()}
+    probe_kl, control_range = (sides.get("probe") or {}).get("kl"), (sides.get("control") or {}).get("kl_range")
+    kl_above = bool(control_range) and probe_kl is not None and probe_kl > max(control_range)
+    clean_at, refit, control_refit = at("clean", reads), at("probe_retrained", reads), at("control_retrained", reads)
+    refit_falls = refit is not None and control_refit is not None and control_refit - refit >= 0.05
+    parts = []
+    if probe_kl is not None and control_range:
+        parts.append(
+            f"removing the direction moves next-token predictions {'more than every' if kl_above else 'no more than the'} control "
+            f"direction{'' if kl_above else 's'} (KL {probe_kl} against {min(control_range)} to {max(control_range)})"
+        )
+    if refit is not None and control_refit is not None:
+        parts.append(
+            f"probes refit on the ablated model read the label at {refit} at the probe's position, against {control_refit} after "
+            f"control ablations (clean {clean_at})" + (": the label is harder to read at all" if refit_falls else ": no real loss")
+        )
+    verdict = ("Both tests say the model uses the direction" if kl_above and refit_falls else
+               "One of the two tests says the model uses the direction" if kl_above or refit_falls else
+               "Neither test shows the model uses the direction")
     out = {
         "probe": {"id": probe.id, "name": probe.name, "layer": result["layer"], "method": result["method"], "pooling": result["pooling"]},
         "dataset": result["dataset"]["name"], "examples": {"train": result["dataset"]["n_train"], "test": result["dataset"]["n_test"]},
-        "behaviour": {side: {k: _round(v) if not isinstance(v, list) else [_round(x) for x in v] for k, v in b.items()}
-                      for side, b in result["behaviour"].items()},
-        "test_auroc": [
-            {"position": p, "clean": at("clean", p), "probe_frozen": at("probe_frozen", p), "probe_retrained": at("probe_retrained", p),
-             "control_frozen": at("control_frozen", p), "control_retrained": at("control_retrained", p)}
-            for p in shown
-        ],
-        "note": "Positions are residual stream positions (the probe's layer + 1 is where it reads). frozen: the clean probes on ablated "
-                "activations; retrained: probes refit on them. Control directions remove as much of the residual stream as the probe's: "
-                "compare the probe's KL and AUROC drop with theirs. Opened in the Probe Lab's ablate view",
+        "finding": f"{verdict}: " + "; ".join(parts) if parts else None,
+        "behaviour": sides,
+        "kl_above_every_control": kl_above,
+        "refit_falls_further_than_controls": refit_falls,
+        "at_probe_position": {"position": reads, **{name: at(name, reads) for name in names}},
+        "test_auroc_by_position": {name: [at(name, p) for p in range(len(curves.get("clean") or []))] for name in names},
+        "note": "Positions are residual stream positions (0 the embeddings; the probe reads position layer + 1). frozen: the clean "
+                "model's probes read ablated activations; retrained: probes refit on them. probe_frozen falls by construction "
+                "(the probe reads the direction that was removed), so it isn't evidence. What shows the model uses the direction: "
+                "behaviour.probe.kl above every control direction's (kl_range; each control removes as much of the residual "
+                "stream, energy_fraction), and probe_retrained falling further than control_retrained (the label can no longer "
+                "be read at all). Opened in the Probe Lab's ablate view",
     }
     return ToolOutcome(out, chip=f"Ablated · {_short(probe.name)}", result={
         "page": "probes", "data": {"probe_id": probe.id, "response": result},
@@ -1331,6 +1839,9 @@ async def run_generalize_probes(db: Session, user: User, ctx: ToolContext, args:
     result = GeneralizeResponse.model_validate(await generalize_probes_for(db, user, body)).model_dump(mode="json")
     names = [d["name"] for d in result["datasets"]]
     conditions = [f"{m} · {n}" if len(result["models"]) > 1 else n for m in result["models"] for n in names]
+    # Each test set's chance band (about two standard errors of an AUROC of 0.5 on it)
+    bands = [auroc_pm(0.5, d.get("n_test_positive"), d["n_test"] - d["n_test_positive"] if d.get("n_test_positive") is not None else None)
+             for d in result["datasets"]]
 
     def matrices(method: str) -> dict:
         auroc = result["auroc"][method]
@@ -1339,17 +1850,40 @@ async def run_generalize_probes(db: Session, user: User, ctx: ToolContext, args:
         # The position where in-distribution (diagonal) AUROC is best on average
         diagonal = {p: [auroc[i][i][p] for i in range(n) if auroc[i][i][p] is not None] for p in range(1, positions)}
         best = max((p for p, v in diagonal.items() if v), key=lambda p: sum(diagonal[p]) / len(diagonal[p]), default=None)
+        cells = []
+        for i in range(n):
+            for j in range(n):
+                value = auroc[i][j][best] if best is not None else None
+                if i == j or value is None:
+                    continue
+                band = bands[j % len(bands)] or 0.0
+                cells.append({"train": conditions[i], "test": conditions[j], "auroc": _round(value),
+                              "reads": "above chance" if value - 0.5 > band else "flipped (below chance)" if 0.5 - value > band else "at chance"})
+        cells.sort(key=lambda c: -c["auroc"])
         return {
             "position": best,
             "auroc_train_by_test": [[_round(auroc[i][j][best]) if best is not None else None for j in range(n)] for i in range(n)],
+            "transfer": cells,
         }
 
+    tests = []
+    for d in result["datasets"]:
+        positives = d.get("n_test_positive")
+        negatives = d["n_test"] - positives if positives is not None else None
+        tests.append({"dataset": d["name"], "test_examples": d["n_test"], "chance_auroc_pm": auroc_pm(0.5, positives, negatives)})
     out = {
         "conditions": conditions,
+        "pooling": result["pooling"],
         "by_method": {method: matrices(method) for method in result["auroc"]},
+        "test_sets": tests,
         "overlap": result["overlap"],
-        "note": "Rows train, columns test, at the residual stream position where in-distribution AUROC is best on average; 0.5 is chance. "
-                "overlap counts test texts also in another dataset's training split. Opened in the Probe Lab's generalize view",
+        "note": "Rows train, columns test; every cell is read at one residual stream position per method (position: where "
+                "in-distribution AUROC, the diagonal, is best on average), so off-diagonal cells may be higher elsewhere. 0.5 is "
+                "chance: transfer lists every off-diagonal cell with how it reads against its test set's chance_auroc_pm (use "
+                "these readings as they are, the same threshold for every cell): at chance shows no transfer, and flipped is a "
+                "direction that reads the other dataset's labels the other way round, not transfer. With two models, a probe fit on one model's "
+                "activations is applied to the other's as is. overlap counts test texts also in another dataset's training split. "
+                "Opened in the Probe Lab's generalize view",
     }
     return ToolOutcome(out, chip=f"Generalization · {_model_name(body.model)}", result={
         "page": "probes", "data": {"request": body.model_dump(mode="json"), "response": result},
@@ -1442,28 +1976,53 @@ async def run_steer_geometry(db: Session, user: User, ctx: ToolContext, args: di
     result = SteerResponse.model_validate(await steer_for(db, user, body)).model_dump(mode="json")
     values = result["values"]
 
+    reference = result["reference"]
+    readable = result["readable"]
+    target_other = reference["nearest_other"][body.target] if body.target < len(reference["nearest_other"]) else None
+
     def walk(method: str) -> dict:
         m = result["methods"][method]
         nearest = [values[i] for i in m["nearest"]]
         reached = next((step for step, i in enumerate(m["nearest"]) if i == body.target), None)
+        final = m["to_target"][-1] if m["to_target"] else None
+        # The values the walk is nearest to, in order (each once per stretch)
+        visits = [value for i, value in enumerate(nearest) if i == 0 or value != nearest[i - 1]]
+        target_name = values[body.target]
+        # What it passes on the way: the values it's nearest to before it first reaches the target
+        between = visits[1:visits.index(target_name)] if target_name in visits else []
+        lands = final is not None and target_other is not None and final < 0.5 * target_other
+        if reached is None:
+            says = f"never reaches {values[body.target]}: it ends nearest {nearest[-1]}" if nearest else "has no steps"
+        elif between:
+            says = f"passes through {', '.join(dict.fromkeys(between))} on the way and reaches {values[body.target]} at step {reached}"
+        else:
+            says = f"jumps to {values[body.target]} at step {reached} without passing through another value"
         return {
-            "nearest_value_by_step": nearest, "reaches_target_at_step": reached,
+            "finding": f"The {method} walk {says}" + ("" if reached is None else ("; it lands on it" if lands else "; at the end it's nearest the target but not close to it")),
+            "values_in_order": visits, "nearest_value_by_step": nearest, "reaches_target_at_step": reached,
             "hellinger_to_nearest_by_step": [_round(v) for v in m["hellinger"]],
-            "final_to_target": _round(m["to_target"][-1]) if m["to_target"] else None,
+            "final_to_target": _round(final), "lands_on_target": lands,
             "final_mass": _round(m["mass"][-1]) if m["mass"] else None,
             "max_edit_size": _round(max((v for v in m["edit_size"] if v is not None), default=None)),
         }
 
-    reference = result["reference"]
     out = {
-        "walk": f"{values[body.source]} → {values[body.target]}", "at": _layer_text(body.position), "dims": body.dims, "steps": body.steps,
+        "walk": f"{values[body.source]} → {values[body.target]}", "position": body.position, "reads": _layer_text(body.position),
+        "dims": body.dims, "steps": body.steps, "prompt": result.get("prompt"),
         "explained": _round(result["explained"]), "eval_decoding": _round(result["eval_decoding"]),
-        "readable_values": [values[i] for i in result["readable"]],
-        "target_nearest_other": _round(reference["nearest_other"][body.target]) if body.target < len(reference["nearest_other"]) else None,
+        "readable_values": [values[i] for i in readable],
+        "target_nearest_other": _round(target_other),
         "manifold": walk("manifold"), "linear": walk("linear"),
-        "note": "nearest_value_by_step: the value whose unsteered next-token distribution each step's is closest to (Hellinger). Steering "
-                "lands on a value when its distance falls well below target_nearest_other, the distance between the target and its "
-                "nearest other value. mass: probability on the values' tokens. Opened in the Geometry Lab's steer view",
+        "note": "Steps go from 0 (the source, unedited) to the last (the target). nearest_value_by_step: the value whose unsteered "
+                "next-token distribution each step's is closest to (Hellinger distance, 0 to 1): 'being at Monday' means "
+                "predicting what the prompt predicts with Monday in it, whatever that is. values_in_order: those values with "
+                "repeats dropped, so a walk that passes through the values between source and target lists them, and one that "
+                "jumps doesn't. lands_on_target: the last step's distance to the target's own distribution (final_to_target) "
+                "is under half of target_nearest_other, the distance from the target to its nearest other value. explained: the share of the class "
+                "means' variance in the dims components steered in. eval_decoding: the share of values whose eval prompt activation "
+                "is nearest its own class mean there (low: this prompt doesn't read the concept the way the run's templates do, "
+                "so steering it shows little). final_mass: probability on the values' tokens at the last step. max_edit_size: the "
+                "edit's norm over the activation's. Opened in the Geometry Lab's steer view",
     }
     return ToolOutcome(out, chip=f"Steered · {values[body.source]} → {values[body.target]}", result={
         "page": "geometry", "data": {"run_id": run_id, "response": result},
@@ -1584,8 +2143,12 @@ async def quote_run_attribution(db: Session, user: User, ctx: ToolContext, args:
                ["Metric", {"logit_diff": "logit difference", "kl": "KL from the clean run", None: "logit difference, or KL without answers"}[body.metric]]]
     if estimate["dropped"]:
         details.append(["Dropped", f"{len(estimate['dropped'])} pair(s) this model can't use"])
+    info = {"pairs_checked": estimate["checked"], "usable_pairs": estimate["num_pairs"] if estimate["checked"] else None,
+            "dropped": _dropped_pairs(estimate["dropped"])}
+    if not estimate["checked"]:
+        info["note"] = "This model's tokenizer isn't on the backend, so its pairs are checked when the run starts: count_tokens checks them first, free"
     return RunQuote("Attribution sweep", details, estimate["estimated_cost"],
-                    note="Charged by its size when it ends (token counts are estimated until then)", chip=f"Attribution · {name}")
+                    note="Charged by its size when it ends (token counts are estimated until then)", chip=f"Attribution · {name}", info=info)
 
 
 def _values(tensor):
@@ -1595,7 +2158,33 @@ def _values(tensor):
     return to_float32(tensor)
 
 
-def _attribution_summary(run: dict) -> dict:
+DROPPED_LISTED = 30
+POSITION_KINDS = ("resid", "attn", "mlp")
+
+
+def _position_token(run: dict, cls: dict, position: int) -> str:
+    """What sits at a position of an alignment class: the token all its prompts share, or one prompt's as an example."""
+    label = cls["labels"][position] if position < len(cls["labels"]) else None
+    last = " (the last position)" if position == cls["tokens"] - 1 else ""
+    if label is not None:
+        return f"{label!r}{last}"
+    pairs = run.get("pairs") or []
+    first = pairs[cls["pairs"][0]] if cls["pairs"] and cls["pairs"][0] < len(pairs) else None
+    sample = (first.get("clean_tokens") or [None] * (position + 1))[position] if first else None
+    return (f"differs by pair, e.g. {sample!r}" if sample is not None else "differs by pair") + last
+
+
+def _dropped_pairs(dropped: list) -> Optional[dict]:
+    if not dropped:
+        return None
+    out = {"count": len(dropped), "pairs": [{"pair": d["index"] + 1, "why": d["reason"]} for d in dropped[:DROPPED_LISTED]]}
+    if len(dropped) > DROPPED_LISTED:
+        out["more"] = len(dropped) - DROPPED_LISTED
+    return out
+
+
+def _attribution_summary(run: dict, every_head: bool = False) -> dict:
+    """An attribution sweep for Claude: the gap, the largest estimated heads, layers and position cells. every_head: all heads, by layer."""
     import numpy as np
 
     heads, heads_se = _values(run["heads"]), _values(run["heads_se"])
@@ -1605,37 +2194,50 @@ def _attribution_summary(run: dict) -> dict:
     whole = sorted(
         [{"kind": kind, "layer": layer, "estimate": _round(float(layers[k][layer]))} for k, kind in enumerate(("attn", "mlp")) for layer in range(layers.shape[1])],
         key=lambda c: -abs(c["estimate"]),
-    )[:6]
+    )[:8]
     # Positions: the largest group of pairs whose tokens line up
     positions = []
     classes = run.get("classes") or []
+    largest = None
     if classes:
         largest = max(classes, key=lambda c: len(c["pairs"]))
         grid = _values(run["position_classes"][largest["id"]])
-        flat = np.dstack(np.unravel_index(np.argsort(-np.abs(grid), axis=None), grid.shape))[0][:8]
+        flat = np.dstack(np.unravel_index(np.argsort(-np.abs(grid), axis=None), grid.shape))[0][:10]
         positions = [
-            {"kind": ("resid", "attn", "mlp")[k], "layer": int(layer), "position": int(p),
-             "token": largest["labels"][p] if largest["labels"][p] is not None else "(varies)", "estimate": _round(float(grid[k, layer, p]))}
+            {"kind": POSITION_KINDS[k], "layer": int(layer), "position": int(p),
+             "token": _position_token(run, largest, int(p)), "estimate": _round(float(grid[k, layer, p]))}
             for k, layer, p in flat
         ]
-    dropped = run.get("dropped") or []
-    return {
-        "run_id": run.get("run_id"), "model": run.get("model"), "pairs": run.get("num_pairs"), "task": run.get("task_name"),
-        "dropped": {"pairs": len(dropped), "first_reason": dropped[0]["reason"]} if dropped else None,
+    solved = run.get("solved")
+    num_pairs = run.get("num_pairs")
+    out = {
+        "run_id": run.get("run_id"), "model": run.get("model"), "pairs": num_pairs, "task": run.get("task_name"),
+        "dropped": _dropped_pairs(run.get("dropped") or []),
         "metric": run.get("metric"), "clean": _round(run.get("clean_mean")), "corrupted": _round(run.get("corrupted_mean")),
         "gap": _round(run.get("gap")), "scale": "corrupted run 0, clean run 1" if run.get("normalized") else "the metric's own units (the model doesn't separate the prompts)",
-        "pairs_solved": _round(run.get("solved"), 2),
+        "pairs_solved": f"{round(solved * num_pairs)} of {num_pairs}" if solved is not None and num_pairs else None,
         "top_heads": [
             {"layer": int(layer), "head": int(head), "estimate": _round(float(heads[layer, head])), "se": _round(float(heads_se[layer, head])),
              **({"direct_logits": _round(float(direct[layer, head]))} if direct is not None else {})}
             for layer, head in order
         ],
         "top_layers": whole,
-        "top_positions": {"pairs": len(largest["pairs"]), "group": largest["group"], "cells": positions} if classes else None,
-        "note": "Estimates are first-order (gradient × the clean-minus-corrupted activation): none counts until verify_attribution measures it. "
-                "resid is the residual stream entering a layer; direct_logits is a head's direct effect on the clean logit difference. "
+        "top_positions": {
+            "over": f"{len(largest['pairs'])} pairs whose tokens line up" + (f" (template {largest['group']})" if largest.get("group") else ""),
+            "prompt_tokens": largest["tokens"], "cells": positions,
+        } if largest else None,
+        "note": "Estimates are first-order (gradient × the clean-minus-corrupted activation): candidates, not findings, until "
+                "verify_attribution measures them. Layers and heads count from 0. clean and corrupted are the metric on each "
+                "run and gap their difference: with clean no higher than corrupted the model doesn't do the task. pairs_solved: "
+                "pairs whose clean run prefers the correct answer. An estimate is in gaps (1 = the whole clean-corrupted gap) "
+                "when scale says so; direct_logits is in logits, a head's direct effect on the clean logit difference. resid "
+                "is the residual stream entering a layer. top_positions: cells of the layer × position map, averaged over the "
+                "largest group of pairs with the same template and length, each with the token at that position. "
                 "verify_attribution and ablate_components take its run_id. Opened on the Attribution page",
     }
+    if every_head:
+        out["heads_by_layer"] = [[_round(float(v)) for v in row] for row in heads]
+    return out
 
 
 async def run_run_attribution(db: Session, user: User, ctx: ToolContext, args: dict) -> ToolOutcome:
@@ -1665,28 +2267,62 @@ def _kept_attribution(user: User, run_id: str):
 MAX_ASSISTANT_CELLS = 64
 
 
+VERIFY_CELLS = ("top", "heads", "positions", "resid", "layer_heads")
+
+
 def _verify_request(user: User, args: dict):
+    import numpy as np
+
     from api.schemas.attribution import Cell, VerifyRequest
 
     run, pairs = _kept_attribution(user, (args.get("run_id") or "").strip())
     what = args.get("cells")
-    if what not in ("top", "heads"):
-        _bad("cells is top or heads")
+    if what not in VERIFY_CELLS:
+        _bad(f"cells is one of: {', '.join(VERIFY_CELLS)}")
     heads, layers = _values(run["heads"]), _values(run["layers"])
-    cells = [Cell(kind="head", layer=layer, head=head, estimate=float(heads[layer, head]))
-             for layer in range(heads.shape[0]) for head in range(heads.shape[1])]
-    if what == "top":
+    every_head = [Cell(kind="head", layer=layer, head=head, estimate=float(heads[layer, head]))
+                  for layer in range(heads.shape[0]) for head in range(heads.shape[1])]
+    described = ""
+    if what == "heads":
+        cells = every_head
+        described = f"every head ({len(cells)})"
+    elif what == "layer_heads":
+        wanted = args.get("layers") or []
+        if not isinstance(wanted, list) or not wanted or any(isinstance(x, bool) or not isinstance(x, int) or not 0 <= x < heads.shape[0] for x in wanted):
+            _bad(f"With layer_heads, layers lists the layers whose heads to check (0 to {heads.shape[0] - 1})")
+        cells = [c for c in every_head if c.layer in set(wanted)]
+        described = f"every head of layer{'s' if len(set(wanted)) > 1 else ''} {', '.join(map(str, sorted(set(wanted))))} ({len(cells)})"
+    else:
         count = _int(args, "count", 1, MAX_ASSISTANT_CELLS, "count")
-        cells += [Cell(kind=kind, layer=layer, estimate=float(layers[k][layer]))
-                  for k, kind in enumerate(("attn", "mlp")) for layer in range(layers.shape[1])]
+        if what == "top":
+            cells = every_head + [Cell(kind=kind, layer=layer, estimate=float(layers[k][layer]))
+                                  for k, kind in enumerate(("attn", "mlp")) for layer in range(layers.shape[1])]
+            described = "the sweep's top {n} heads and layers"
+        elif what == "positions":
+            classes = run.get("classes") or []
+            if not classes:
+                _bad("This sweep has no position map (its pairs' tokens don't line up)")
+            largest = max(classes, key=lambda c: len(c["pairs"]))
+            grid = _values(run["position_classes"][largest["id"]])
+            cells = [Cell(kind=POSITION_KINDS[k], layer=int(layer), position=int(p), cls=largest["id"], estimate=float(grid[k, layer, p]))
+                     for k, layer, p in np.ndindex(*grid.shape)]
+            described = "the top {n} cells of the layer × position map"
+        else:
+            number = _int(args, "pair", 1, run["num_pairs"], "pair")
+            grid = _values(run["position_pairs"][number - 1])
+            cells = [Cell(kind="resid", layer=int(layer), position=int(p), pair=number - 1, estimate=float(grid[0, layer, p]))
+                     for layer, p in np.ndindex(*grid.shape[1:])]
+            described = f"the top {{n}} residual stream cells of pair {number}"
         cells = sorted(cells, key=lambda c: -abs(c.estimate))[:count]
-    return run, what, VerifyRequest(model=run["model"], pairs=pairs, metric=run["metric"], cells=cells, pairs_key=run["pairs_key"])
+        described = described.format(n=len(cells))
+    if len(cells) > MAX_ASSISTANT_CELLS and what != "heads":
+        _bad(f"That's {len(cells)} cells; at most {MAX_ASSISTANT_CELLS} (fewer layers)")
+    return run, described, VerifyRequest(model=run["model"], pairs=pairs, metric=run["metric"], cells=cells, pairs_key=run["pairs_key"])
 
 
 async def quote_verify_attribution(db: Session, user: User, ctx: ToolContext, args: dict) -> RunQuote:
-    run, what, body = _verify_request(user, args)
+    run, cells, body = _verify_request(user, args)
     estimate = await _attribution_estimate(db, user, "verify", body.model, body.pairs, cells=body.cells)
-    cells = f"every head ({len(body.cells)})" if what == "heads" else f"the sweep's top {len(body.cells)}"
     return RunQuote(
         "Exact patching",
         [["Model", _model_name(body.model)], ["Sweep", f"{run['task_name']} ({run['num_pairs']} pairs)"], ["Cells", cells]],
@@ -1705,22 +2341,58 @@ async def run_verify_attribution(db: Session, user: User, ctx: ToolContext, args
     from api.attribution import verify_for
     from api.schemas.attribution import VerifyResponse
 
-    run, what, body = _verify_request(user, args)
+    run, described, body = _verify_request(user, args)
+    run_id = (args.get("run_id") or "").strip()
+    what = args.get("cells")
     result = VerifyResponse.model_validate(await verify_for(db, user, body)).model_dump(mode="json")
     cells = sorted(result["cells"], key=lambda c: -abs(c["effect"]))
+    classes = {c["id"]: c for c in run.get("classes") or []}
+
+    def entry(c: dict) -> dict:
+        out = {"cell": _cell_name(c), "exact": _round(c["effect"]), "se": _round(c["se"]), "estimate": _round(c["estimate"]),
+               # Beyond two standard errors and a tenth of the gap: an effect worth ablating
+               "holds_up": abs(c["effect"]) > 2 * (c["se"] or 0.0) and abs(c["effect"]) >= 0.1}
+        if c.get("position") is not None and c.get("cls") in classes:
+            out["token"] = _position_token(run, classes[c["cls"]], c["position"])
+        return out
+
+    entries = [entry(c) for c in cells]
+    # A whole early layer whose patch restores about all of the gap is where the prompts' difference enters, not a component
+    early = max(2, int(run.get("num_layers") or 0) // 4)
+    for c, e in zip(cells, entries):
+        if result["normalized"] and c["kind"] != "head" and c.get("position") is None and c["layer"] < early and c["effect"] >= 0.9:
+            e["difference_enters_here"] = True
+    enters = [e["cell"] for e in entries if e.get("difference_enters_here")]
+    held = [e["cell"] for e in entries if e["holds_up"] and not e.get("difference_enters_here")] if result["normalized"] else []
+    correlation = result["rank_correlation"]
     out = {
-        "run_id": run.get("run_id"), "cells_patched": len(cells), "pairs": result["num_pairs"],
-        "rank_correlation": _round(result["rank_correlation"]),
-        "largest_exact": [
-            {"cell": _cell_name(c), "exact": _round(c["effect"]), "se": _round(c["se"]), "estimate": _round(c["estimate"])} for c in cells[:20]
-        ],
+        "run_id": run_id, "checked": described, "cells_patched": len(cells), "pairs": result["num_pairs"],
+        "rank_correlation": _round(correlation),
+        "finding": (
+            (f"{len(held)} of {len(cells)} cells hold up under exact patching: {', '.join(held[:12])}" + (" …" if len(held) > 12 else "")
+             if held else f"None of the {len(cells)} cells holds up under exact patching")
+            + (f". {', '.join(enters)} restores about the whole gap this early in the model: the prompts' difference enters there, so "
+               "it isn't a component of the behaviour and stays out of the ablation" if enters else "")
+            + (f". The sweep's estimates rank these cells {'well' if correlation >= 0.7 else 'loosely' if correlation >= 0.4 else 'poorly'} "
+               f"(rank correlation {_round(correlation)})" if correlation is not None else "")
+        ) if result["normalized"] else None,
+        "held_up": held,
+        "largest_exact": entries[:24],
         "scale": "corrupted run 0, clean run 1" if result["normalized"] else "the metric's own units",
-        "note": "exact: the metric with that one activation patched from the clean run into the corrupted run, mean over pairs. "
-                "rank_correlation is Spearman's between estimates and exact effects over these cells; cells chosen for their large "
-                "estimates say nothing of the ones the estimate missed. Opened in the Attribution page's verify view",
+        "note": "exact: the metric with that one activation patched from the clean run into the corrupted run, mean over pairs "
+                "(se its standard error). The exact effect is the measurement; the estimate is the sweep's first-order guess at "
+                "it, so where they differ trust exact, and rank components by exact. holds_up: exact is beyond two standard "
+                "errors and at least 0.1 on a 0 to 1 scale (on another scale judge it yourself); held_up lists those cells, "
+                "heads and whole layers alike: they are what ablate_components should take next. A whole early layer whose "
+                "patch restores about 1 shows where the difference between the prompts enters the model, not a part of the "
+                "circuit: such a cell is marked difference_enters_here and left out of held_up (ablating it with the rest would "
+                "break the model whatever the others do). A layer's effect can exceed its "
+                "heads' sum (heads act together): cells layer_heads checks every head of a layer. rank_correlation is Spearman's "
+                "between estimates and exact effects over these cells; cells picked for their large estimates say nothing of the "
+                "ones the estimate missed. Opened in the Attribution page's verify view",
     }
     return ToolOutcome(out, chip=f"Verified · {len(cells)} cells", result={
-        "page": "attribution", "data": {"run_id": run.get("run_id"), "what": what, "response": result},
+        "page": "attribution", "data": {"run_id": run_id, "what": what if what in ("top", "heads", "positions", "resid") else "top", "response": result},
     })
 
 
@@ -1769,23 +2441,35 @@ async def run_ablate_components(db: Session, user: User, ctx: ToolContext, args:
     from api.schemas.attribution import AblateResponse
 
     run, body = _ablate_components_request(user, args)
+    run_id = (args.get("run_id") or "").strip()
     result = AblateResponse.model_validate(await ablate_for(db, user, body)).model_dump(mode="json")
     methods = {}
     for name, r in result["methods"].items():
         random = r["random"]
         methods[name] = {
             "metric": _round(r["value"]), "se": _round(r["se"]),
-            "random_sets": {"mean": _round(sum(random) / len(random)), "min": _round(min(random)), "max": _round(max(random))} if random else None,
+            "random_sets": {"sets": len(random), "mean": _round(sum(random) / len(random)), "min": _round(min(random)), "max": _round(max(random))} if random else None,
+            "below_every_random_set": bool(random) and r["value"] < min(random),
         }
+    needed = [name for name, m in methods.items() if m["below_every_random_set"]]
     out = {
-        "run_id": run.get("run_id"), "components": [_component_name(c) for c in result["components"]], "pairs": result["num_pairs"],
-        "methods": methods, "mean_over": result["mean_over"],
+        "run_id": run_id, "components": [_component_name(c) for c in result["components"]], "pairs": result["num_pairs"],
+        "finding": (
+            f"Ablating these {len(result['components'])} components together lowers the metric below every random set of as many under "
+            f"{', '.join(needed)} ablation: the model needs them (together) for the task" if needed
+            else "Ablating these components together leaves the metric within what random sets of as many give: this doesn't show the model needs them"
+        ) + (f"; not under {', '.join(n for n in methods if n not in needed)} ablation" if needed and len(needed) < len(methods) else ""),
+        "methods": methods,
+        "mean_ablation_over": {"position": "each position's mean over the pairs", "tokens": "the mean over every pair and token"}.get(result["mean_over"]),
         "scale": "clean run 1, corrupted run 0" if result["normalized"] else "the metric's change from the corrupted run, in its own units",
-        "note": "metric: the task's metric on the clean prompts with the components ablated together. The components matter for the task "
-                "when it falls below what ablating random sets of as many gives (random_sets). Opened in the Attribution page's ablate view",
+        "note": "metric: the task's metric on the clean prompts with the components ablated together (zero: set to 0; mean: set "
+                "to their mean activation; resample: replaced by the corrupted prompt's). Unablated, the clean run is 1 on this "
+                "scale. The model needs the components for the task when the metric falls below what ablating random sets of as "
+                "many components gives (below_every_random_set); one joint number can't say which component of the set carries "
+                "it: ablate one alone for that (another call). Opened in the Attribution page's ablate view",
     }
     return ToolOutcome(out, chip=f"Ablated · {len(result['components'])} components", result={
-        "page": "attribution", "data": {"run_id": run.get("run_id"), "response": result},
+        "page": "attribution", "data": {"run_id": run_id, "response": result},
     })
 
 # Circuit Tracing
@@ -1897,6 +2581,14 @@ async def quote_intervene_circuit(db: Session, user: User, ctx: ToolContext, arg
     )
 
 
+def _by_token(nodes: list[dict]) -> dict:
+    """Described nodes grouped by the token they sit at, so which tokens a set covers needs no counting."""
+    out: dict[str, list] = {}
+    for n in nodes:
+        out.setdefault(repr(n.get("at")), []).append(n["node"])
+    return out
+
+
 async def run_intervene_circuit(db: Session, user: User, ctx: ToolContext, args: dict) -> ToolOutcome:
     from api.circuits import intervene_for
     from api.schemas.circuits import InterveneResponse
@@ -1904,21 +2596,52 @@ async def run_intervene_circuit(db: Session, user: User, ctx: ToolContext, args:
     graph, body = await _intervene_request(db, user, args)
     result = InterveneResponse.model_validate(await intervene_for(db, user, body)).model_dump(mode="json")
     chosen, base = result["chosen"], result["base"]
-    controls = {kind: [_round(c["change"]) for c in sets] for kind, sets in result["controls"].items()}
-    larger = {kind: bool(values) and all(abs(chosen["change"]) > abs(v) for v in values) for kind, values in controls.items()}
+    by_id = {n["id"]: n for n in graph["nodes"] if n["kind"] == "feature"}
+    tokens = graph["tokens"]
+
+    def described(node_id: str) -> dict:
+        n = by_id.get(node_id)
+        if n is None:
+            return {"node": node_id}
+        return {"node": node_id, "layer": n["layer"], "at": tokens[n["position"]] if n["position"] < len(tokens) else None,
+                "support": _round(n.get("support")), "influence": _round(n["influence"]), "promotes": (n.get("promotes") or [])[:4]}
+
+    controls = {}
+    for kind, sets in result["controls"].items():
+        changes = [c["change"] for c in sets if c.get("change") is not None]
+        controls[kind] = {
+            "changes": [_round(c) for c in changes],
+            "largest": _round(max(changes, key=abs)) if changes else None,
+            "nodes_change_is_larger_than_all": bool(changes) and all(abs(chosen["change"]) > abs(c) for c in changes),
+        }
+    strictest = max((abs(c) for kind in controls.values() for c in kind["changes"] if c is not None), default=None)
     out = {
-        "graph_id": body.job_id, "nodes": [n["id"] for n in result["nodes"]], "change": _scale_words(body.scale),
+        "graph_id": body.job_id, "change": _scale_words(body.scale), "nodes": [described(n["id"]) for n in result["nodes"]],
+        "nodes_by_token": _by_token([described(n["id"]) for n in result["nodes"]]),
+        "nodes_support_together": _round(sum(by_id[n["id"]].get("support") or 0.0 for n in result["nodes"] if n["id"] in by_id)),
         "target": result["target"]["token"],
         "target_logit": {"before": _round(base["logit"]), "after": _round(chosen["logit"]), "change": _round(chosen["change"])},
         "target_prob": {"before": _round(base["prob"]), "after": _round(chosen["prob"])},
         "target_rank_after": chosen["rank"] + 1,
-        "control_changes": controls,
-        "larger_than_every_control": larger,
+        "controls": controls,
+        "finding": (
+            f"Changing these {len(result['nodes'])} nodes moved the target's logit by {_round(chosen['change'])}, more than every control set "
+            f"(the largest control change is {_round(strictest)}): these nodes matter for the target"
+            if controls and all(kind["nodes_change_is_larger_than_all"] for kind in controls.values()) else
+            f"Changing these {len(result['nodes'])} nodes moved the target's logit by {_round(chosen['change'])}, no more than a control set did "
+            f"(the largest control change is {_round(strictest)}): this doesn't show they matter more than other active features"
+        ) if strictest is not None else None,
+        "beats_every_control": bool(controls) and all(kind["nodes_change_is_larger_than_all"] for kind in controls.values()),
+        "margin_over_largest_control": _round(abs(chosen["change"]) - strictest) if strictest is not None else None,
         "top_prediction_after": result["predictions"]["chosen"][0]["token"] if result["predictions"]["chosen"] else None,
-        "note": "Logits are above the mean logit. control_changes: the target logit's change when as many other active features are "
-                "changed the same way: activation (nearest in activation, anywhere in the prompt) and site (at the nodes' own "
-                "layers and positions; the stricter control). The nodes matter for the target only where their change is larger "
-                "than every control's. Opened in the Circuit Tracing page's intervene view",
+        "note": "Logits are above the mean logit. One joint effect: the target's change with these nodes changed together, not "
+                "each node's own (to test one step of a path, change just its nodes). controls: the target logit's change when "
+                "as many other active features are changed the same way: activation (nearest in activation, anywhere in the "
+                "prompt) and site (at the nodes' own layers and positions; the stricter one). The nodes matter for the target "
+                "only where their change is larger than every control's (beats_every_control), and the claim covers the nodes "
+                "listed here, not the rest of the graph. nodes_by_token lists them by the token they sit at: say which of a "
+                "path's tokens and steps the set covered from it, not from memory. Opened in the Circuit Tracing page's "
+                "intervene view",
     }
     return ToolOutcome(out, chip=f"Intervened · {len(result['nodes'])} nodes", result={"page": "circuits", "data": {"response": result}})
 
@@ -2009,6 +2732,15 @@ def _halves_gap(halves: dict, key: str) -> Optional[float]:
     return _round(max(gaps)) if gaps else None
 
 
+def _lowest(values: list, name: str) -> Optional[dict]:
+    """A profile's smallest value and where it is (so a stated range has the right end)."""
+    scored = [(v, p) for p, v in enumerate(values or []) if v is not None]
+    if not scored:
+        return None
+    value, position = min(scored)
+    return {"position": position, name: _round(value)}
+
+
 def _diff_layers_summary(run: dict) -> dict:
     distance = [v if v is not None else 0.0 for v in run["distance"]]
     peak = max(range(len(distance)), key=lambda p: distance[p])
@@ -2027,19 +2759,37 @@ def _diff_layers_summary(run: dict) -> dict:
         "cka_chance": [_round(v) for v in run["cka_chance"]],
         "procrustes": [_round(v) for v in run["procrustes"]],
         "largest_distance": {"position": peak, "distance": _round(distance[peak])},
+        "lowest_cka": _lowest(run["cka"], "cka"), "lowest_procrustes": _lowest(run["procrustes"], "procrustes"),
         "halves_differ_by_at_most": {key: _halves_gap(run["halves"], key) for key in ("distance", "cka", "procrustes")},
         "next_token": {"mean_kl": _round(run["kl"], 4), "kl_on_each_half": [_round(v, 4) for v in run["half_kl"]],
                        "top_prediction_agrees": _round(run["top1_agreement"])},
-        "most_divergent_tokens": [
-            {"after": _cut("".join(text["tokens"][max(0, i - 12):i + 1]), 90), "kl": _round(kl),
-             "base_predicts": text["base_top"][i], "other_predicts": text["other_top"][i]}
-            for kl, text, i in tokens
-        ],
-        "note": "distance: the two models' activations of the same token, apart by this much of the activations' spread (0 identical, "
-                "~1.4 unrelated). cka and procrustes are 1 when one model's activations are a rotation and scaling of the other's; "
-                "quote cka next to cka_chance (randomly paired tokens). A profile counts where the two halves of the texts agree "
-                "(halves_differ_by_at_most; null: not kept for a model this wide). KL is KL(other ‖ base), nats per token. Opened "
-                "on the Model Diff page; diff_directions decomposes one position",
+        "most_divergent_tokens": [_divergent_token(kl, text, i) for kl, text, i in tokens],
+        "run_id": run.get("run_id"),
+        "note": "Positions are residual stream positions (0 the embeddings, i layer i-1's output). distance: the two models' "
+                "activations of the same token, apart by this much of the activations' spread (0 identical, ~1.4 unrelated). "
+                "cka and procrustes are 1 when one model's activations are a rotation and scaling of the other's; quote cka "
+                "next to cka_chance (randomly paired tokens: high when there are few tokens for the model's width). A profile "
+                "counts where the two halves of the texts agree (halves_differ_by_at_most; null: not kept for a model this "
+                "wide). KL is KL(other ‖ base), nats per token. most_divergent_tokens: the tokens with the largest KL, each "
+                "with the text up to and including it (context), what the text really has next (text_continues_with) and each "
+                "model's top prediction with its probability there; same_top_prediction means the models' top word is the same: "
+                "the KL there comes from how sure each is of it (compare the two probabilities) or, when those are close too, "
+                "from the rest of the distribution, which this result doesn't list. Opened on the Model Diff page; "
+                "diff_directions decomposes one position",
+    }
+
+
+def _divergent_token(kl: float, text: dict, i: int) -> dict:
+    tokens = text["tokens"]
+
+    def prob(side: str):
+        values = text.get(f"{side}_prob") or []
+        return _round(values[i]) if i < len(values) else None
+
+    return {
+        "context": _cut("".join(tokens[max(0, i - 12):i + 1]), 90), "text_continues_with": tokens[i + 1] if i + 1 < len(tokens) else None,
+        "kl": _round(kl), "base_predicts": [text["base_top"][i], prob("base")], "other_predicts": [text["other_top"][i], prob("other")],
+        "same_top_prediction": text["base_top"][i] == text["other_top"][i],
     }
 
 
@@ -2085,12 +2835,7 @@ def _context_text(context: dict) -> str:
     return f"{before}[{context['token']}]{''.join(context['after'])}"
 
 
-async def run_diff_directions(db: Session, user: User, ctx: ToolContext, args: dict) -> ToolOutcome:
-    from api.diff import run_directions_for
-    from api.schemas.diff import DirectionsResponse
-
-    body = await _diff_directions_request(db, user, args)
-    run = DirectionsResponse.model_validate(await run_directions_for(db, user, body)).model_dump(mode="json")
+def _diff_directions_summary(run: dict) -> dict:
     test = run["test"]
     tested = {t["index"]: t for t in test["components"]}
     components = []
@@ -2102,7 +2847,8 @@ async def run_diff_directions(db: Session, user: User, ctx: ToolContext, args: d
             controls = [x["closed"] for x in t["controls"] if x["closed"] is not None]
             entry["closed"] = _round(t["closed"])
             entry["controls_closed"] = [_round(v) for v in controls]
-            entry["beats_every_control"] = t["closed"] is not None and bool(controls) and all(t["closed"] > v for v in controls)
+            # Closing nothing (or making predictions worse, only less so than random directions) beats no one
+            entry["beats_every_control"] = t["closed"] is not None and t["closed"] > 0 and bool(controls) and all(t["closed"] > v for v in controls)
         components.append(entry)
     out = {
         "pair": {"base": run["base"], "other": run["other"]}, "position": run["layer"], "at": _layer_text(run["layer"]),
@@ -2113,12 +2859,25 @@ async def run_diff_directions(db: Session, user: User, ctx: ToolContext, args: d
                         "full_closed": _round(test["full_closed"]),
                         f"top_{test['joint']['count']}_together_closed": _round(test["joint"]["closed"])},
         "top_prediction_agrees": {"base_unchanged": _round(test["agreement_base"]), "whole_difference_added": _round(test["agreement_full"])},
+        "run_id": run.get("run_id"),
         "note": "share: a component's share of the mean squared difference between the models at this position (fit on half the texts). "
                 "The token in brackets is where the difference lies furthest along it. closed: the share of the held-out KL(other ‖ base) "
-                "removed by adding the component to the base model, each token getting its own difference along it; controls_closed is "
-                "the same amounts along random directions, and full_closed the ceiling (the whole difference added). A component matters "
-                "only where it beats every control. Opened in the Model Diff page's directions view",
+                "removed by adding the component to the base model, each token getting its own difference along it (negative: the edit "
+                "moved predictions further from the other model's); controls_closed is the same amounts along random directions, and "
+                "full_closed the ceiling (the whole difference added). A component matters only where beats_every_control: it closes "
+                "something and more than every control. The top components together (top_N_together_closed) have no control of "
+                "their own: read it against full_closed, not as a tested claim. Opened in the Model Diff page's directions view",
     }
+    return out
+
+
+async def run_diff_directions(db: Session, user: User, ctx: ToolContext, args: dict) -> ToolOutcome:
+    from api.diff import run_directions_for
+    from api.schemas.diff import DirectionsResponse
+
+    body = await _diff_directions_request(db, user, args)
+    run = DirectionsResponse.model_validate(await run_directions_for(db, user, body)).model_dump(mode="json")
+    out = _diff_directions_summary(run)
     return ToolOutcome(out, chip=f"Diff directions · {_layer_text(run['layer'])}", result={
         "page": "diff", "data": {"response": run, "texts": body.texts.model_dump(mode="json")},
     })
@@ -2153,18 +2912,14 @@ async def quote_diff_patch(db: Session, user: User, ctx: ToolContext, args: dict
     )
 
 
-async def run_diff_patch(db: Session, user: User, ctx: ToolContext, args: dict) -> ToolOutcome:
-    from api.diff import run_patch_for
-    from api.schemas.diff import PatchResponse
-
-    body = await _diff_patch_request(db, user, args)
-    run = PatchResponse.model_validate(await run_patch_for(db, user, body)).model_dump(mode="json")
+def _diff_patch_summary(run: dict) -> dict:
     base_kl = run["kl_base"]
     cells = sorted(
         ((value, layer, position) for layer, row in enumerate(run["grid"]) for position, value in enumerate(row)),
         key=lambda cell: cell[0],
     )[:10]
     out = {
+        "run_id": run.get("run_id"),
         "pair": {"base": run["base"], "other": run["other"]}, "donor": run["donor"], "patched": _PATCH_KIND_NAMES[run["kind"]],
         "prompt_tokens": len(run["tokens"]), "kl_unpatched": _round(base_kl, 4),
         "donor_predicts": run["predictions"]["donor"][:3], "recipient_predicts": run["predictions"]["recipient"][:3],
@@ -2179,6 +2934,16 @@ async def run_diff_patch(db: Session, user: User, ctx: ToolContext, args: dict) 
                 "residual stream that runs the donor up to the layer and the recipient after it. With kl_unpatched near 0 the "
                 "models already agree on this prompt and the cells mean little. Opened in the Model Diff page's patch view",
     }
+    return out
+
+
+async def run_diff_patch(db: Session, user: User, ctx: ToolContext, args: dict) -> ToolOutcome:
+    from api.diff import run_patch_for
+    from api.schemas.diff import PatchResponse
+
+    body = await _diff_patch_request(db, user, args)
+    run = PatchResponse.model_validate(await run_patch_for(db, user, body)).model_dump(mode="json")
+    out = _diff_patch_summary(run)
     return ToolOutcome(out, chip=f"Diff patch · {_short(run['other_name'])}", result={"page": "diff", "data": {"response": run}})
 
 
@@ -2260,10 +3025,38 @@ async def run(name: str, ctx: ToolContext, args: dict) -> ToolOutcome:
         except (ValueError, TypeError) as e:
             logger.warning("Assistant run %s got bad input: %s", name, e)
             outcome = ToolOutcome({"error": "Bad input to this run"}, error=True)
+        except Exception:
+            # A fault here, not the caller's. What the run's service had charged by then is still reported below
+            logger.exception("Assistant run %s failed", name)
+            outcome = ToolOutcome({"error": "This run failed on Ozera's side (not because of its input): don't call it again this "
+                                            "turn. charged_usd is what it had been charged when it failed (0: nothing). Say both, "
+                                            "and that the same run started from its page may fail the same way"}, error=True)
         finally:
             db.close()
     charged = round(-sum(charges), 4)
     outcome.charged = charged
     if isinstance(outcome.content, dict):
         outcome.content = {**outcome.content, "charged_usd": charged}
+        opened = OPENS_IN.get(name)
+        if opened and not outcome.error:
+            page, view = opened
+            # Where its full result opened, as the link to end the report with
+            outcome.content["opened"] = f"[{PAGES[page].title}](ozera:page/{page})" + (f", {view}" if view else "")
     return outcome
+
+
+# Where each run's full result opens: (page, the view in words)
+OPENS_IN: dict[str, tuple[str, str]] = {
+    "generate": ("generate", ""), "analyze_sae": ("sae", "Analyze view"),
+    "train_probe": ("probes", "sweep view"), "save_probe": ("probes", "saved probes"), "score_probe": ("probes", "score view"),
+    "steer_probe": ("probes", "steer view"), "ablate_probe": ("probes", "ablate view"), "generalize_probes": ("probes", "generalize view"),
+    "compare_probe_sae": ("probes", "SAE view"),
+    "run_geometry": ("geometry", "shape view"), "steer_geometry": ("geometry", "steer view"), "geometry_sae": ("geometry", "SAE view"),
+    "build_atlas": ("geometry", "atlas view"),
+    "run_attribution": ("attribution", "sweep view"), "verify_attribution": ("attribution", "verify view"),
+    "ablate_components": ("attribution", "ablate view"), "run_patching": ("attribution", "continuation view"),
+    "trace_circuit": ("circuits", "graph view"), "intervene_circuit": ("circuits", "intervene view"),
+    "diff_layers": ("diff", "layers view"), "diff_directions": ("diff", "directions view"), "diff_patch": ("diff", "patch view"),
+    "explain_feature": ("sae", "the feature's page in the browse view"), "test_hypothesis": ("sae", "the feature's page in the browse view"),
+    "generation_test": ("sae", "the feature's page in the browse view"), "start_autointerp_job": ("sae", "Autointerp view"),
+}

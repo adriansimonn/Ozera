@@ -1342,11 +1342,12 @@ class _InferenceWorker:
         read_span: str = "text",
         owner_id: Optional[int] = None,
         version: Optional[str] = None,
+        controls: int = 0,
     ) -> dict:
         """
         Generate with a probe's direction added at its layer, at each α, next to an unsteered
-        baseline (and optionally the direction ablated everywhere); see
-        core.probes.steering.run_steering.
+        baseline (and optionally the direction ablated everywhere, and random control
+        directions at the same α); see core.probes.steering.run_steering.
 
         Args:
             layer, weights, bias, pooling, chat_template, read_span: The probe (it scores
@@ -1360,7 +1361,7 @@ class _InferenceWorker:
         with target.lock():
             return run_steering(
                 target, prompt, probe, vector, alphas, ablate=ablate, generated_only=generated_only,
-                max_tokens=max_tokens, temperature=temperature, seed=seed,
+                max_tokens=max_tokens, temperature=temperature, seed=seed, controls=controls,
             )
 
     @modal.method()

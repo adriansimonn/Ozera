@@ -507,6 +507,14 @@ export function SteeringPanel({
               />
             </div>
           )}
+          {!!response.controls?.length && (
+            <div className="pl-run-meta" title="Random directions as long as the probe's, steered at the same strengths: the probe's direction matters where its score moves further than theirs">
+              Control directions, probe score:{' '}
+              {[...new Set(response.controls.map((c) => c.alpha))].sort((a, b) => a - b).map((alpha) => (
+                `α ${alpha > 0 ? '+' : ''}${alpha}: ${response.controls!.filter((c) => c.alpha === alpha).map((c) => (c.probe_score == null ? '–' : formatScore(c.probe_score))).join(', ')}`
+              )).join(' · ')}
+            </div>
+          )}
           <label className="pl-check-row" style={{ fontSize: '0.75rem', margin: '0.25rem 0 0.6rem' }}>
             <input type="checkbox" checked={colorTokens} onChange={(e) => setColorTokens(e.target.checked)} />
             Color tokens by probe score

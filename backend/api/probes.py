@@ -613,7 +613,7 @@ async def estimate_steering(
 ):
     """Estimate a steering run's cost before running it (charged for the tokens actually generated)."""
     specs = await _model_specs(db, current_user.id, body.model)
-    generations = 1 + body.num_alphas + int(body.ablate)
+    generations = 1 + body.num_alphas * (1 + body.controls) + int(body.ablate)
     prompt_tokens = _steering_prompt_tokens(body.model, specs, body.prompt_chars)
     return {
         "estimated_cost": calculate_steering_cost(body.model, prompt_tokens, generations * body.max_tokens, generations),
@@ -666,7 +666,7 @@ async def steer_probe_for(db: Session, current_user: User, body: SteerProbeReque
     alphas = [alpha for alpha in body.alphas if alpha != 0]
     if not alphas and not body.ablate:
         raise HTTPException(status_code=400, detail="Choose a nonzero steering strength, or ablate the direction")
-    generations = 1 + len(alphas) + int(body.ablate)
+    generations = 1 + len(alphas) * (1 + body.controls) + int(body.ablate)
 
     if model_id in OPEN_SOURCE_MODELS:
         prompt_tokens = _steering_prompt_tokens(model_id, specs, len(body.prompt))
@@ -702,9 +702,11 @@ async def steer_probe_for(db: Session, current_user: User, body: SteerProbeReque
             seed=body.seed,
             chat_template=probe.chat_template,
             read_span=probe.read_span,
+            # Only sent when asked for, so a page's steer still runs on a worker deployed before controls
+            **({"controls": body.controls} if body.controls else {}),
             **model.worker_kwargs(),
         )
-        generated = sum(g["generated_tokens"] for g in result["generations"])
+        generated = sum(g["generated_tokens"] for g in result["generations"] + result.get("controls", []))
         cost = calculate_steering_cost(model_id, result["prompt_tokens"], generated, generations)
         charge_flat(
             db, current_user.id, cost, TransactionType.PROBE_CHARGE,
@@ -732,6 +734,7 @@ async def steer_probe_for(db: Session, current_user: User, body: SteerProbeReque
         "max_tokens": body.max_tokens,
         "temperature": body.temperature,
         "generations": result["generations"],
+        "controls": result.get("controls", []),
         "cost": cost,
     }
 

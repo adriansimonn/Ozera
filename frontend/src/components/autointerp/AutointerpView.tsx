@@ -29,6 +29,8 @@ import { ExplanationTable } from './ExplanationTable'
 import { FeatureExplanation } from './FeatureExplanation'
 import { modelName } from './labels'
 import { ScoreSummary } from './ScoreSummary'
+import { useAssistantPage } from '../../hooks/useAssistantPage'
+import { saeJobPart } from '../assistant/pages/sae'
 
 type View = 'run' | 'features' | 'summary' | 'feature'
 
@@ -300,6 +302,19 @@ function RunView({
   const namingEstimate = useJobEstimate(useDebounced(namingRequest, ESTIMATE_DEBOUNCE_MS))
   const naming = useSubmitJob(atlasRef)
 
+  // The assistant can fill the job form: how many of the most frequent features, and which model explains them
+  useAssistantPage('sae', saeJobPart({
+    features: n,
+    setFeatures: (value) => {
+      setKind('top')
+      setN(value)
+    },
+    explainer: explainer ?? status?.explainer ?? null,
+    setExplainer,
+    explainers: status?.job_models.map((m) => m.id) ?? [],
+    estimate: estimate.data ? { features: estimate.data.features, estimated_cost: estimate.data.estimated_cost } : null,
+  }))
+
   if (!status) return <div className="pl-note">{statusError ?? 'Loading…'}</div>
   const a = status.atlas
   const active = status.jobs.find(isActive) ?? null
@@ -406,7 +421,7 @@ function RunView({
                 />
               </div>
               {kind === 'top' && (
-                <div className="ai-number">
+                <div className="ai-number" data-assist="sae.job_features">
                   <div className="pl-control-label">N</div>
                   <input className="pl-input" type="number" min={1} max={status.max_job_features} value={n} onChange={(ev) => setN(ev.target.value)} style={input} />
                 </div>
@@ -437,7 +452,7 @@ function RunView({
                   ]}
                 />
               </div>
-              <div className="ai-models">
+              <div className="ai-models" data-assist="sae.job_explainer">
                 <div className="pl-control-label">Explainer</div>
                 <Dropdown value={explainer ?? status.explainer} onChange={setExplainer} options={models} />
               </div>
@@ -455,14 +470,16 @@ function RunView({
                 style={{ ...input, marginTop: '0.75rem', minHeight: 60 }}
               />
             )}
-            <RunBar
-              note={active ? 'A job is running on this atlas' : note}
-              warn={!!estimate.error}
-              label="Run job"
-              running={submit.isPending}
-              disabled={!request || !e || nothing || !!active || !!estimate.error}
-              onRun={run}
-            />
+            <div data-assist="sae.job_button">
+              <RunBar
+                note={active ? 'A job is running on this atlas' : note}
+                warn={!!estimate.error}
+                label="Run job"
+                running={submit.isPending}
+                disabled={!request || !e || nothing || !!active || !!estimate.error}
+                onRun={run}
+              />
+            </div>
             {runError && <div className="pl-error-note">{runError}</div>}
           </>
         )}

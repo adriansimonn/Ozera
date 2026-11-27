@@ -43,6 +43,8 @@ from core.autointerp.client import Usage
 from .context import applied, clearing, context_management
 from .models import (
     CALL_TIMEOUT_SECONDS,
+    CONNECTION_RETRIES,
+    CONNECTION_RETRY_SECONDS,
     CHAT_TOKEN_CAP,
     CONTEXT_BETA,
     CUT_BYTES_PER_TOKEN,
@@ -55,7 +57,7 @@ from .models import (
     AssistantModel,
 )
 from .pages import ControlNames
-from .prompt import LAST_CALL_NOTE, dumps, fit, system_blocks
+from .prompt import LAST_CALL_NOTE, RESULTS_REMINDER, dumps, fit, system_blocks
 from .tools import RUN, check_input, definitions, tool
 
 logger = logging.getLogger(__name__)
@@ -100,6 +102,8 @@ class RunQuote:
     hold: Optional[float] = None
     note: str = ""
     chip: Optional[str] = None
+    # What pricing it found out besides the price (pairs a model can't use, say): estimate() reports it
+    info: Optional[dict] = None
 
     @property
     def needs(self) -> float:
@@ -126,11 +130,20 @@ class TurnEnd:
 
 
 class CallFailed(Exception):
-    """A call that got no reply: billed says whether it may have been (the stream had started)."""
+    """
+    A call that got no reply. billed: whether it may have been billed. started, started_model:
+    its input usage and model when the stream had started (its output is then at most the
+    call's max_tokens). retry: the connection was lost before the first event, so nothing was
+    shown and the call is worth making again.
+    """
 
-    def __init__(self, message: str, billed: bool):
+    def __init__(self, message: str, billed: bool, started: Optional[Usage] = None, started_model: Optional[str] = None,
+                 retry: bool = False):
         super().__init__(message)
         self.billed = billed
+        self.started = started
+        self.started_model = started_model
+        self.retry = retry
 
 
 class Turn(ABC):
@@ -212,6 +225,10 @@ class Turn(ABC):
 
     def run_charges(self, charged: float) -> None:
         """Record what runs were charged (they count toward the chat's budget)."""
+
+    def budget_note(self) -> Optional[str]:
+        """A note on what's left of the chat's budget, sent after a step's tool results (None without a budget)."""
+        return None
 
 
 # The static prefix (system prompt and tools) counted once per model, by the API
@@ -402,7 +419,7 @@ async def _stream(client, params: dict, emit: Emit, stop: asyncio.Event) -> Call
         try:
             result.message = task.result()
         except Exception as e:
-            raise _failure(e, result.started is not None)
+            raise _failure(e, result)
         return result
     task.cancel()
     try:
@@ -415,18 +432,29 @@ async def _stream(client, params: dict, emit: Emit, stop: asyncio.Event) -> Call
     return result
 
 
-def _failure(error: Exception, started: bool) -> Exception:
+def _was_sent(error: Exception) -> bool:
+    """Whether a request that failed can have reached Anthropic (one that never connected can't have)."""
+    import httpx
+
+    return not isinstance(error.__cause__, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout))
+
+
+def _failure(error: Exception, result: CallResult) -> Exception:
     """An SDK error as CallFailed (or the error itself when it's worth retrying, or a bug)."""
     import anthropic
 
+    started = result.started is not None
     if isinstance(error, anthropic.RateLimitError) or (isinstance(error, anthropic.APIStatusError) and error.status_code == 529):
-        return error if not started else CallFailed("Claude is busy; try again in a moment", True)
+        return error if not started else CallFailed("Claude is busy; try again in a moment", True, result.started, result.started_model)
     if isinstance(error, anthropic.APIStatusError):
         logger.warning("Assistant call failed: %s %s", error.status_code, getattr(error, "message", error))
-        return CallFailed(f"Claude couldn't answer ({error.status_code})", started)
+        return CallFailed(f"Claude couldn't answer ({error.status_code})", started, result.started, result.started_model)
     if isinstance(error, anthropic.APIError):
         logger.warning("Assistant call failed: %s", error.__class__.__name__)
-        return CallFailed("The connection to Claude was lost", True)
+        if not started:
+            # A timeout has already waited long enough; anything else lost this early is worth one more try
+            return CallFailed("The connection to Claude was lost", _was_sent(error), retry=not isinstance(error, anthropic.APITimeoutError))
+        return CallFailed("The connection to Claude was lost", True, result.started, result.started_model)
     return error
 
 
@@ -577,12 +605,24 @@ def _fit_budget(turn: Turn, entries: list[dict], answered: dict, chips: dict, em
 def _tools_message(turn: Turn, order: list[str], answered: dict, chips: dict, last_call: bool) -> None:
     """Store a reply's tool results, in its calls' order, as one user message."""
     blocks = [answered[i] for i in order]
-    if last_call:
-        blocks.append({"type": "text", "text": LAST_CALL_NOTE})
+    # What's left of the chat's budget after this step's runs (Claude can't add up its own messages' charges)
+    note = turn.budget_note()
+    if note:
+        blocks.append({"type": "text", "text": note})
+    blocks.append({"type": "text", "text": LAST_CALL_NOTE if last_call else RESULTS_REMINDER})
     turn.append("user", blocks, meta={"tools": [chips[i] for i in order]})
 
 
 SKIPPED = "Not run: the user skipped it"
+
+
+def balance_short(needs: float, available: float, together: bool = False) -> str:
+    """Why a run the user could only skip didn't run (the card's Allow is off while the balance is short)."""
+    what = f"this reply's runs (together they need up to ${needs:.2f})" if together else f"it (it needs up to ${needs:.2f})"
+    return (
+        f"Not run: the user's balance (${available:.2f}) doesn't cover {what}. "
+        "Nothing was charged. Credits are bought in Settings."
+    )
 SKIPPED_BY_MESSAGE = "Not run: the user sent a new message instead of approving it"
 
 
@@ -622,14 +662,17 @@ async def _run_runs(turn: Turn, entries: list[dict], answered: dict, chips: dict
 
 async def resume_turn(
     turn: Turn, pending: dict, decisions: dict, client, emit: Emit, stop: asyncio.Event, errors: Optional[dict] = None,
+    skipped: Optional[dict] = None,
 ) -> TurnEnd:
     """
     Go on with a turn paused for approval: run the approved calls (decisions: call ID -> "run"
     or "skip"; in parallel, a run charged by its own service), answer the others as skipped (or
     with errors' message, for an approved run that can no longer run), send every result back
-    in one message, and continue the turn from its next call.
+    in one message, and continue the turn from its next call. skipped: call ID -> why a call
+    wasn't run, for one the user could only skip (the balance didn't cover it), in place of SKIPPED.
     """
     errors = errors or {}
+    skipped = skipped or {}
     answered = dict(pending["answered"])
     chips = {k: dict(v) for k, v in pending["chips"].items()}
 
@@ -641,7 +684,7 @@ async def resume_turn(
             answered[entry["id"]] = _result_block(entry["id"], ToolOutcome({"error": errors[entry["id"]]}, error=True))
             chips[entry["id"]].update(status="error", error=True)
         else:
-            answered[entry["id"]] = {"type": "tool_result", "tool_use_id": entry["id"], "content": SKIPPED}
+            answered[entry["id"]] = {"type": "tool_result", "tool_use_id": entry["id"], "content": skipped.get(entry["id"], SKIPPED)}
             chips[entry["id"]]["status"] = "skipped"
         emit({"type": "tool", **chips[entry["id"]]})
     turn.run_charges(await _run_runs(turn, approved, answered, chips, emit))
@@ -649,6 +692,29 @@ async def resume_turn(
     if stop.is_set():
         return TurnEnd(turn.stop_status)
     return await run_turn(turn, client, emit, stop, first_call=pending["calls"])
+
+
+def _settle_failed(turn: Turn, held: Any, error: CallFailed, bound: int, max_tokens: int) -> None:
+    """
+    Charge a call that got no reply the most it can have cost (Anthropic reported no usage):
+    nothing when it wasn't sent; its input at the bound when it was lost before the first
+    event (no output reached anyone); its known input and max_tokens of output once the
+    stream had started; its whole hold after a fallback, whose attempts aren't known.
+    """
+    model = turn.model
+    if not error.billed:
+        turn.release(held)
+    elif error.started is None:
+        turn.settle(held, [(m, Usage(cache_write_1h_tokens=bound)) for m in (model.id, *model.fallback_models[:1])], known=False)
+    elif error.started is not None and error.started_model == model.id:
+        started = error.started
+        turn.settle(held, [(model.id, Usage(
+            input_tokens=started.input_tokens, cache_write_tokens=started.cache_write_tokens,
+            cache_write_1h_tokens=started.cache_write_1h_tokens, cache_read_tokens=started.cache_read_tokens,
+            output_tokens=max_tokens,
+        ))])
+    else:
+        turn.keep(held, str(error))
 
 
 async def run_turn(turn: Turn, client, emit: Emit, stop: asyncio.Event, first_call: int = 0) -> TurnEnd:
@@ -666,27 +732,39 @@ async def run_turn(turn: Turn, client, emit: Emit, stop: asyncio.Event, first_ca
     model = turn.model
     static = await static_tokens(client, model)
     for call in range(first_call, MAX_CALLS_PER_TURN):
-        if stop.is_set():
-            return TurnEnd(turn.stop_status)
-        bound = turn.input_bound(static)
-        estimate = turn.input_estimate(static)
-        clear, freed = clearing(turn.messages(), turn.cleared(), estimate)
-        if estimate - freed > CHAT_TOKEN_CAP:
-            return TurnEnd("full", {"message": "This chat is at its length limit; start a new chat to go on"})
-        max_tokens = turn.plan_call(estimate - freed, static, clear)
-        if max_tokens is None:
-            return TurnEnd("budget")
-        try:
-            held = turn.hold(bound)
-        except InsufficientCredits:
-            return TurnEnd("error", {"code": "INSUFFICIENT_CREDITS", "message": "Your balance doesn't cover the next call"})
+        lost = 0
+        while True:
+            if stop.is_set():
+                return TurnEnd(turn.stop_status)
+            bound = turn.input_bound(static)
+            estimate = turn.input_estimate(static)
+            clear, freed = clearing(turn.messages(), turn.cleared(), estimate)
+            if estimate - freed > CHAT_TOKEN_CAP:
+                return TurnEnd("full", {"message": "This chat is at its length limit; start a new chat to go on"})
+            max_tokens = turn.plan_call(estimate - freed, static, clear)
+            if max_tokens is None:
+                return TurnEnd("budget")
+            try:
+                held = turn.hold(bound)
+            except InsufficientCredits:
+                return TurnEnd("error", {"code": "INSUFFICIENT_CREDITS", "message": "Your balance doesn't cover the next call"})
 
-        emit({"type": "call", "index": call})
-        try:
-            result = await _call(client, request_params(model, turn.messages(), clear, max_tokens), emit, stop)
-        except CallFailed as e:
-            (turn.keep(held, str(e)) if e.billed else turn.release(held))
-            return TurnEnd("error", {"message": str(e)})
+            if not lost:
+                emit({"type": "call", "index": call})
+            try:
+                result = await _call(client, request_params(model, turn.messages(), clear, max_tokens), emit, stop)
+                break
+            except CallFailed as e:
+                _settle_failed(turn, held, e, bound, max_tokens)
+                if not e.retry or lost >= CONNECTION_RETRIES or stop.is_set():
+                    return TurnEnd("error", {"message": str(e)})
+                # Lost before the first event (a stale connection, most often): nothing was shown, so the call is made again
+                lost += 1
+                emit({"type": "status", "status": "busy", "seconds": CONNECTION_RETRY_SECONDS})
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=CONNECTION_RETRY_SECONDS)
+                except asyncio.TimeoutError:
+                    pass
 
         if result.stopped:
             # Anthropic reports no usage for a cancelled stream, so it's charged a bound

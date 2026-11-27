@@ -64,12 +64,14 @@ function sweepSummary(lab: AttributionLab) {
     model: run.model,
     task: run.task_name,
     pairs: run.num_pairs,
-    dropped_pairs: run.dropped.length || undefined,
+    dropped_pairs: run.dropped.length
+      ? { count: run.dropped.length, pairs: run.dropped.slice(0, 12).map((d) => ({ pair: d.index + 1, why: d.reason })) }
+      : undefined,
     metric: run.metric,
     clean: round(run.clean_mean),
     corrupted: round(run.corrupted_mean),
     scale: run.normalized ? 'corrupted run 0, clean run 1' : "the metric's own units (no gap between the prompts)",
-    pairs_solved: round(run.solved, 2),
+    pairs_solved: `${Math.round(run.solved * run.num_pairs)} of ${run.num_pairs}`,
     top_components: topComponents(run, 8).map((cell) => ({
       cell: cellName(cell),
       estimate: round(cell.estimate),

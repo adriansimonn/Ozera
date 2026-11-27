@@ -12,7 +12,7 @@ Three kinds:
   calls and the panel shows an approval card.
 
 Every schema has all parameters required and no unions: a parameter that doesn't apply takes ""
-or 0, as its description says. The loop checks every call's input against its schema
+or 0, as its description says (estimate's `input` is the one open object: a run tool's input). The loop checks every call's input against its schema
 (check_input) and answers a bad one with what's wrong, so Claude can call again. Only the tools
 with the most structured inputs are strict, because the API compiles all strict schemas of a
 request into one grammar and refuses one that's too large ("The compiled grammar is too large"),
@@ -26,8 +26,10 @@ concepts and rows. After changing a strict tool, check with scripts/assistant_pi
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
+from core.autointerp.budget import JOB_MODELS, SINGLE_FEATURE_MODELS
 from core.diff.budget import DONORS, MAX_TEXTS, MIN_TEXTS, PATCH_KINDS
 from core.diff.texts import builtin_samples
+from core.probes.budget import MAX_STEER_CONTROLS
 
 from .pages import INTERVENTIONS, PAGE_IDS, PAGES, PATCH_TYPES
 
@@ -159,8 +161,12 @@ def check_input(spec: "Tool", args) -> Optional[str]:
     return _problem(spec.input_schema, args, "")
 
 
-MODEL = _string("A model ID, as list_models gives it (e.g. nano, gemma-3-270m)")
-SAE = _string("An SAE key, as list_saes gives it (ozera:<nano|mini>:<layer>, or external:<sae id>)")
+MODEL = _string("A model ID: one of the built-in IDs in the guide's Reference (e.g. nano, smollm-135m, gemma-3-270m-it), or the "
+                "name of the user's custom model")
+SAE = _string("An SAE key: ozera:<nano|mini>:<layer> for Ozera's own, or external:<sae id> for one the user loaded (the page state "
+              "or list_saes gives it)")
+CORPUS = _string("Which of the SAE's atlases to read, by corpus (openwebtext, wikitext or tinystories), or \"\" for its default "
+                 "(OpenWebText's, else its newest)")
 FEATURE = _integer("The feature's index")
 PROBE_ID = _integer("A saved probe's ID (list_probes gives them; save_probe saves one from a sweep)")
 BRIDGED = tuple(p for p in PAGE_IDS if PAGES[p].bridged)
@@ -197,6 +203,23 @@ POOLINGS = ("mean", "last", "max")
 METHODS = ("logreg", "diff_means")
 RUN_NOTE = " Charged: the user sees its price and approves it before it runs."
 
+# What estimate prices a run with where its input leaves a field out: the value its page starts
+# out with (core.assistant.pages' defaults), by (tool, parameter) or by parameter. Parameters not
+# here take their schema's "doesn't apply" value ("", 0, false, []).
+PRICING_DEFAULTS: dict = {
+    "test_fraction": 0.2, ("ablate_probe", "test_fraction"): 0, ("generalize_probes", "test_fraction"): 0.3,
+    ("ablate_probe", "seed"): -1,
+    ("generate", "max_tokens"): 100, ("generate", "temperature"): 0.7,
+    ("run_patching", "max_tokens"): 30, ("steer_probe", "max_tokens"): 40, ("steer_probe", "alphas"): [-4, -2, 2, 4],
+    ("run_attribution", "pairs"): 40, ("run_attribution", "metric"): "auto",
+    ("verify_attribution", "count"): 20, ("verify_attribution", "cells"): "top",
+    "sample": "prose", "count": 48,
+    "read": "value_last", "pooling": "mean",
+    "steps": 16, "dims": 3,
+    "tokens": 1_000_000, "corpus": "openwebtext",
+    ("intervene_circuit", "top"): 10,
+}
+
 
 def _strings(description: str) -> dict:
     return {"type": "array", "items": {"type": "string"}, "description": description}
@@ -223,7 +246,8 @@ CUSTOM_CONCEPT = {
     "description": "With concept \"\": a concept of your own. Otherwise give name \"\" and empty lists",
     "properties": {
         "name": _string("Its name"),
-        "structure": _enum(STRUCTURES, "cyclic (wraps around, e.g. seasons), ordinal (ordered, e.g. sizes) or categorical (no order)"),
+        "structure": _enum(("",) + tuple(STRUCTURES), "cyclic (wraps around, e.g. seasons), ordinal (ordered, e.g. sizes) or "
+                                                      "categorical (no order); \"\" with a built-in concept"),
         "values": _strings("5 to 100 values, in order for cyclic and ordinal concepts; one line each"),
         "groups": _strings("Each value's group, for categorical concepts the shape tests compare groups of (e.g. each animal's "
                            "class); [] for none"),
@@ -247,35 +271,86 @@ def _concept_chip(args: dict) -> str:
 
 TOOLS: tuple[Tool, ...] = tuple(sorted((
     Tool(
-        "estimate", READ,
-        "The price of a run, from the same quote its approval card shows (nothing runs): action is the run "
-        "tool's name, input its input as a JSON object in text, exactly as you'd call it. Use it to price a "
-        "run the user will start from the page; there's no need to estimate before calling a run tool.",
+        "count_tokens", READ,
+        "Texts and prompt pairs as a model's tokenizer reads them (free, no GPU): each text's token count and pieces, "
+        "and for each pair both prompts' counts and whether an Attribution sweep can use it (same count, answers that "
+        "start with different tokens). Check pairs you wrote, or the user's, before run_attribution; also for a "
+        "prompt's token positions and limits.",
         {
-            "action": {"type": "string", "enum": list(ESTIMATE_ACTIONS)},
-            "input": _string("The run tool's input, as JSON (e.g. {\"model\": \"nano\", \"prompt\": \"Hi\", ...})"),
+            "model": MODEL,
+            "texts": _strings("Texts to count ([] for none), at most 40"),
+            "pairs": {
+                "type": "array",
+                "description": "Prompt pairs to check ([] for none), at most 200",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "clean": _string("The clean prompt"), "corrupted": _string("The corrupted prompt"),
+                        "correct": _string("The clean prompt's next word, or \"\""), "incorrect": _string("The corrupted prompt's next word, or \"\""),
+                    },
+                    "required": ["clean", "corrupted", "correct", "incorrect"],
+                    "additionalProperties": False,
+                },
+            },
         },
-        lambda a: f"Estimate · {a.get('action', '')}",
+        lambda a: f"Tokens · {a.get('model', '')}",
+    ),
+    Tool(
+        "estimate", READ,
+        "The price of one or more runs, each from the same quote its approval card shows (nothing runs), with their "
+        "total. For each: action is the run tool's name and input its input, as you'd call it; fields you leave out "
+        "are priced as the page starts out, and the result says which. Use it when the user asks what something "
+        "costs, to price a run they'll start from the page, to price several options at once (one call), and before "
+        "starting a background job (build_atlas, start_autointerp_job). Otherwise call the run: its card shows the price.",
+        {
+            "runs": {
+                "type": "array",
+                "description": "The runs to price, at most 12",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "enum": list(ESTIMATE_ACTIONS)},
+                        # The one open object: its fields are the named run tool's (checked against its schema when priced)
+                        "input": {"type": "object", "additionalProperties": True,
+                                  "description": "The run tool's input, e.g. {\"model\": \"nano\", \"dataset\": \"truth\"}"},
+                    },
+                    "required": ["action", "input"],
+                    "additionalProperties": False,
+                },
+            },
+        },
+        lambda a: "Estimate · " + (str((a.get("runs") or [{}])[0].get("action", "")) if len(a.get("runs") or []) == 1 else f"{len(a.get('runs') or [])} runs"),
     ),
     Tool(
         "get_activation", READ,
-        "A stored generation of the user's (the Generate page's activation ID): its model, prompt, tokens, "
-        "and the model's top predictions at each position. Where it was generating, also the layer the next "
-        "token settles at in the logit lens and the largest direct contributions to its logit (logit attribution).",
-        {"activation_id": _string("The activation ID")},
+        "A stored generation of the user's (the Generate page's activation ID), free: its model, prompt and tokens, "
+        "and at each position the model's top predictions with the probability and rank of the token that followed. "
+        "From the last prompt token on, also the layer the next token settles at in the logit lens and its largest "
+        "direct contributions. With position: that position in full, the next token's rank and probability after "
+        "every layer (the logit lens) and its whole logit attribution (embeddings, each layer's attention and MLP, the "
+        "largest heads, the total). With layer and head: that head's attention pattern (what each token attends to).",
+        {
+            "activation_id": _string("The activation ID"),
+            "position": _integer("A token position to read in full (from 0), or -1 for none"),
+            "token": _string("With position: another token to look for in each layer's top predictions, e.g. \" Paris\" (only seen while it's in "
+                             "a layer's top few; the position's own next token is followed at every layer without this); \"\" for none"),
+            "layer": _integer("With head: the layer of an attention head to read (from 0), or -1 for none"),
+            "head": _integer("With layer: the head (from 0), or -1 for none"),
+        },
         lambda a: "Stored generation",
     ),
     Tool(
         "get_atlas", READ,
-        "An SAE's atlas on a model (Geometry Lab): what it read, the SAE's fit (L0, unexplained variance), "
+        "An SAE's atlas on a model (Geometry Lab): what it read, the SAE's fit (L0, density, unexplained variance), "
         "how many features are alive and explained, and its best-ranked communities with their names, sizes, "
         "top tokens and geometry scores against random groups.",
-        {"model": MODEL, "sae": SAE},
+        {"model": MODEL, "sae": SAE, "corpus": CORPUS},
         lambda a: f"Atlas · {_sae_chip(a)}",
     ),
     Tool(
         "get_balance", READ,
-        "The user's available credit balance, and the free assistant messages left today.",
+        "The user's available credit balance, and the free assistant messages left today (the note before each user "
+        "message already gives the balance: call this for the free messages, or after runs).",
         {},
         lambda a: "Balance",
     ),
@@ -291,46 +366,67 @@ TOOLS: tuple[Tool, ...] = tuple(sorted((
     ),
     Tool(
         "get_community", READ,
-        "One atlas community: its features with their explanations and statistics, the tokens it fires on, "
-        "a few contexts, and its geometry against random groups.",
-        {"model": MODEL, "sae": SAE, "community": _integer("The community's ID")},
+        "One atlas community: its most active features with their explanations and statistics, the tokens it fires "
+        "on, a few contexts, and its geometry against random groups.",
+        {"model": MODEL, "sae": SAE, "corpus": CORPUS, "community": _integer("The community's ID")},
         lambda a: f"Community {a.get('community', '')} · {_sae_chip(a)}",
     ),
     Tool(
         "get_feature", READ,
-        "One SAE feature: its newest explanation and earlier versions, with scores (± and their percentile "
-        "among random-direction controls, and the token baseline), its top firing tokens, the tokens its "
-        "decoder row promotes and suppresses, how often and how strongly it fires, short contexts, and the "
-        "user's own hypotheses and generation tests of it.",
-        {"model": MODEL, "sae": SAE, "feature": _integer("The feature's index")},
+        "One SAE feature, from its SAE's atlas (free): its newest explanation and earlier versions, with scores (± "
+        "and their percentile among random-direction controls, and the token baseline), its top firing tokens, the "
+        "tokens its decoder row promotes and suppresses, how often and how strongly it fires, short contexts, and "
+        "the user's own hypotheses and generation tests of it. Without an explanation: whether it can be explained "
+        "and what that costs.",
+        {"model": MODEL, "sae": SAE, "corpus": CORPUS, "feature": _integer("The feature's index")},
         lambda a: f"Feature {a.get('feature', '')} · {_sae_chip(a)}",
     ),
     Tool(
         "get_probe", READ,
-        "One of the user's saved probes: what it was trained on, its layer, pooling and method, and its "
-        "metrics with their baselines (control task, embeddings, majority class).",
+        "One of the user's saved probes (free): what it was trained on, its layer, pooling and method, its metrics "
+        "with their baselines (control task, embeddings), and its sweep's test and control AUROC at every position "
+        "for its pooling and method.",
         {"probe_id": _integer("The saved probe's ID")},
         lambda a: f"Probe {a.get('probe_id', '')}",
     ),
     Tool(
         "compare_geometry", READ,
         "Compare two Geometry Lab runs of the same values (free, computed from the kept runs): run_id's class "
-        "means at one layer aligned onto other_run_id's at every layer (another layer, model, or the "
+        "means at one position aligned onto other_run_id's at every position (another layer, model, or the "
         "base/instruct sibling; the same run_id compares its layers), as aligned R² and linear CKA next to "
-        "shuffled value pairings. Run IDs come from run_geometry's results and the Geometry Lab's page state. "
+        "shuffled value pairings. The way to compare a concept across two models, of any shapes: run it on both, "
+        "then call this each way. Run IDs come from run_geometry's results and the Geometry Lab's page state. "
         "Opens in the Geometry Lab's compare view.",
         {
             "run_id": _string("The run whose layer is compared"),
-            "layer": _integer("Its residual stream position (0 the embeddings, i layer i-1's output)"),
+            "layer": _integer("Its residual stream position (0 the embeddings, i layer i-1's output), or -1 for its "
+                              "best-fitting hypothesis's best position"),
             "other_run_id": _string("The run compared at every layer (the same run_id for its own layers)"),
             "dims": _integer("Top components compared: 2, 3, 4, 6 or 8, or 0 for all"),
         },
         lambda a: f"Geometry · {a.get('run_id', '')} vs {a.get('other_run_id', '')}",
     ),
     Tool(
+        "get_run", READ,
+        "A kept run read again by its run_id, free: a Probe Lab sweep (every probe type's best position and its test "
+        "and control AUROC at every position), a Geometry Lab run (every hypothesis's fit at every position), an "
+        "Attribution sweep (the gap, every head's estimate, the top layers and position cells) or a Model Diff run. "
+        "It also says whether the server still keeps the run (they're kept about three hours). Use it for a run "
+        "on the user's screen (its page state gives the run_id) or one from earlier in the chat, before any charged rerun.",
+        {"run_id": _string("The run's ID (sweep-…, geometry-…, attribution-… or diff-…)")},
+        lambda a: f"Run · {a.get('run_id', '')}",
+    ),
+    Tool(
+        "get_transactions", READ,
+        "What the user spent and on what (free): spending by kind over the last days, the largest single charges and "
+        "the most recent ones, from the Settings page's transactions.",
+        {"days": _integer("How many days back, 1 to 365 (30 is usual)")},
+        lambda a: f"Spending · {a.get('days', 30)} days",
+    ),
+    Tool(
         "highlight", UI,
         "Scroll to a control on a page and make it pulse, to show the user where it is (e.g. the button "
-        "that runs something). The page must be open or opened by navigate first.",
+        "that runs something). The page must be open, or opened by navigate in the same reply.",
         {
             "page": {"type": "string", "enum": list(BRIDGED)},
             "control": _string("A control ID of that page (see the guide)"),
@@ -339,15 +435,17 @@ TOOLS: tuple[Tool, ...] = tuple(sorted((
     ),
     Tool(
         "list_jobs", READ,
-        "The user's recent background jobs: custom model training, atlases and autointerp, with their "
-        "status and progress.",
+        "The user's recent background jobs (free): custom model training (with its settings, losses and error), "
+        "atlases, autointerp jobs and circuit graphs, with their status, progress and what each was charged.",
         {},
         lambda a: "Jobs",
     ),
     Tool(
         "list_models", READ,
-        "Every model the user can read: Ozera's nano and mini, open-source models and the user's custom "
-        "models, with their layers, width, parameters and GPU tier.",
+        "Every model the user can read: Ozera's nano and mini, open-weight models and the user's custom "
+        "models, with their layers, heads, width, parameters, GPU tier, per-request minimum price and "
+        "HuggingFace checkpoint. For a model's shape, tier or checkpoint, or the user's custom model's name: the "
+        "built-in model IDs are in the guide, so a run on a model the user named needs no lookup here first.",
         {},
         lambda a: "Models",
     ),
@@ -360,31 +458,34 @@ TOOLS: tuple[Tool, ...] = tuple(sorted((
     Tool(
         "list_saes", READ,
         "SAEs that read a model's residual stream (Ozera's for nano and mini, and those the user loaded), "
-        "each with its key, layer, width, and its atlas if any: density (L0 as a share of width), whether "
-        "its features can be explained, and how many are.",
-        {"model": MODEL},
+        "each with its key, layer, width, and its atlases if any: density (L0 as a share of width), whether "
+        "its features can be explained, and how many are. With model \"\": every SAE the user has, on every model.",
+        {"model": _string("A model ID, or \"\" for every model the user has an SAE for")},
         lambda a: f"SAEs · {a.get('model', '')}",
     ),
     Tool(
         "navigate", UI,
-        "Open one of Ozera's pages in the user's browser (nothing runs). To fill a page's inputs, call "
-        "set_inputs after it.",
+        "Open one of Ozera's pages in the user's browser (nothing runs). To fill the page's inputs or point at a "
+        "control too, call set_inputs and highlight in the same reply as this (they wait for the page to open).",
         {"page": {"type": "string", "enum": list(PAGE_IDS)}},
         lambda a: f"Opened {PAGES[a['page']].title if a.get('page') in PAGES else a.get('page', '')}",
     ),
     Tool(
         "search_features", READ,
-        "Search an SAE's feature explanations (and its atlas's community names) for words, on its atlas "
-        "on a model. Returns matching features with their explanations and scores.",
-        {"model": MODEL, "sae": SAE, "query": _string("Words to search for")},
+        "Search an SAE's feature explanations (and its atlas's community names and top tokens) for words, on its "
+        "atlas on a model. Any of the words matches; features matching more of them come first. Only explained "
+        "features can match: the result says how many of the SAE's features that is.",
+        {"model": MODEL, "sae": SAE, "corpus": CORPUS, "query": _string("Words to search for (a few; synonyms help)")},
         lambda a: f"Search “{a.get('query', '')}” · {_sae_chip(a)}",
     ),
     Tool(
         "set_inputs", UI,
-        "Fill controls on a page (the guide lists each page's controls), without running anything: the "
-        "user presses the page's button to run it. Values are text: numbers as digits, toggles as true or "
-        "false, SAEs as their keys, lists one item per line, rows as a JSON array. A page that isn't open is "
-        "filled once it opens; a view's controls fill when it shows.",
+        "Fill controls on a page (the guide lists each page's controls and what they start at), without running "
+        "anything: the user presses the page's button to run it. Values are text: numbers as digits, toggles as "
+        "true or false, SAEs as their keys, lists one item per line, rows as a JSON array. A page that isn't open "
+        "is filled once it opens, so send navigate, set_inputs and highlight for a page together in one reply; a "
+        "view's controls fill when it shows. The result lists the page's other inputs where they're known, and "
+        "the price of the page's own run with what it now holds (run_price), so no separate estimate is needed.",
         {
             "page": {"type": "string", "enum": list(BRIDGED)},
             "fields": {
@@ -406,7 +507,8 @@ TOOLS: tuple[Tool, ...] = tuple(sorted((
         "Attribution ablate view: ablate heads and whole attention or MLP layers together on a sweep's clean "
         "prompts (zeroed, set to their mean over the pair set, or resampled from each pair's corrupted prompt), "
         "next to random sets of as many components. The metric is on the sweep's scale: 1 is the clean run, 0 "
-        "the corrupted one. Opens in the Attribution page's ablate view." + RUN_NOTE,
+        "the corrupted one. One joint number for the set: to tell which component carries it, ablate that one "
+        "alone (another call). Opens in the Attribution page's ablate view." + RUN_NOTE,
         {
             "run_id": ATTRIBUTION_RUN,
             "components": {
@@ -430,9 +532,10 @@ TOOLS: tuple[Tool, ...] = tuple(sorted((
     Tool(
         "ablate_probe", RUN,
         "Probe Lab ablate view: project a saved probe's direction out of the residual stream everywhere (and "
-        "control directions removing as much), then measure how far next-token predictions move (KL) and "
-        "test AUROC at every layer of probes on the clean and ablated model, refit or not. On the probe's "
-        "own built-in dataset and split unless dataset or rows are given." + RUN_NOTE,
+        "control directions removing as much), then measure how far next-token predictions move (KL, next to the "
+        "controls') and test AUROC at every position of probes on the clean and ablated model, refit or not. On "
+        "the probe's own built-in dataset and split unless dataset or rows are given. Opens in the Probe Lab's "
+        "ablate view." + RUN_NOTE,
         {
             "probe_id": PROBE_ID,
             "dataset": _string("A built-in dataset ID, or \"\" for the probe's own (or with rows)"),
@@ -444,9 +547,14 @@ TOOLS: tuple[Tool, ...] = tuple(sorted((
     ),
     Tool(
         "analyze_sae", RUN,
-        "Run a text through an SAE, as the SAE page's Analyze button does: the features active on each "
-        "token, with the SAE's L0 and width. The full result opens in the SAE page's Analyze view." + RUN_NOTE,
-        {"sae": SAE, "text": _string("The text to analyze")},
+        "Run a text through an SAE, as the SAE page's Analyze button does: the SAE's L0, width and density on the "
+        "text, the strongest features at every token, the largest (feature, token) activations overall, and, for "
+        "features you name, every token they're active on (the way to ask where a feature fires, or whether it "
+        "does). Stored explanations come with the features that have one. The full result opens in the SAE page's "
+        "Analyze view." + RUN_NOTE,
+        {"sae": SAE, "text": _string("The text to analyze"),
+         "features": {"type": "array", "items": {"type": "integer"},
+                      "description": "Features to report at every token they're active on, at most 8 ([] for none)"}},
         lambda a: f"Analyze · {_sae_chip(a)}",
     ),
     Tool(
@@ -518,7 +626,8 @@ TOOLS: tuple[Tool, ...] = tuple(sorted((
         "explanation from its atlas contexts, and a scorer tests it on held-out contexts against the token "
         "baseline. A feature already explained with the default models comes back as stored, free. The "
         "explanation is shared with everyone who has the SAE." + RUN_NOTE,
-        {"model": MODEL, "sae": SAE, "feature": FEATURE},
+        {"model": MODEL, "sae": SAE, "feature": FEATURE,
+         "explainer": _enum(("",) + tuple(SINGLE_FEATURE_MODELS), "The Claude model that writes it, or \"\" for the default (Sonnet 5.5)")},
         lambda a: f"Explain {a.get('feature', '')} · {_sae_chip(a)}",
     ),
     Tool(
@@ -553,8 +662,9 @@ TOOLS: tuple[Tool, ...] = tuple(sorted((
     Tool(
         "generate", RUN,
         "Generate text from a prompt with activations captured, as the Generate page's visualize mode "
-        "does. It opens on the Generate page; get_activation then reads each position's top predictions, "
-        "logit lens and logit attribution." + RUN_NOTE,
+        "does. It opens on the Generate page (the generation flow; set_inputs switches the visualization); "
+        "get_activation then reads each position's top predictions, logit lens, logit attribution and attention, "
+        "free. One token is enough to read a prompt's last position." + RUN_NOTE,
         {
             "model": MODEL,
             "prompt": _string("The prompt"),
@@ -656,9 +766,12 @@ TOOLS: tuple[Tool, ...] = tuple(sorted((
         "Attribution continuation view: generate from the target prompt with and without the patches, and "
         "compare the two continuations. A patch intervention copies the source prompt's activations at that "
         "layer and patch point; the ablations (zero_ablate, mean_ablate, noise_ablate) need no source prompt "
-        "(give \"\"). Empty positions or heads mean all; blend_factor 1 replaces fully. One prompt and no "
-        "metric: for which components matter, run_attribution. The full result opens in the Attribution "
-        "page's continuation view." + RUN_NOTE,
+        "(give \"\"). Layers count from 0. Patch points: residual (the stream entering the layer), post_attn and "
+        "post_ff (the stream after the layer's attention, and after its MLP: the layer's output), attn_output and "
+        "ff_output (what the attention or the MLP adds), attention (its heads' outputs, by head) and mlp (the MLP's "
+        "hidden activations). Empty positions or heads mean all; blend_factor 1 replaces fully. With positions, the "
+        "two prompts should have the same number of tokens (count_tokens). One prompt and no metric: for which "
+        "components matter, run_attribution. The full result opens in the Attribution page's continuation view." + RUN_NOTE,
         {
             "model": MODEL,
             "source_prompt": _string("The prompt activations are copied from, or \"\" for ablations only"),
@@ -689,10 +802,13 @@ TOOLS: tuple[Tool, ...] = tuple(sorted((
         "save_probe", RUN,
         "Save one probe of a Probe Lab sweep to the user's saved probes (free), so score_probe, steer_probe, "
         "ablate_probe, compare_probe_sae and the Generate page can use it. run_id is the sweep's (train_probe's "
-        "result, or the Probe Lab's page state); sweeps are kept on the server for a few hours." + RUN_NOTE,
+        "result, or the Probe Lab's page state); sweeps are kept on the server for a few hours. It takes a sweep "
+        "position, and the saved probe's layer is that position minus 1 (position 13 reads layer 12's output): "
+        "when the user names a layer, say which of the two you took it as." + RUN_NOTE,
         {
             "run_id": _string("The sweep's run_id"),
-            "layer": _integer("The sweep position, as the sweep numbers it (1 to its layers; 0, the embeddings, can't be saved)"),
+            "layer": _integer("The sweep position (1 to the model's layers; 0, the embeddings, can't be saved): the residual "
+                              "stream after decoder layer position - 1"),
             "pooling": _enum(POOLINGS),
             "method": _enum(METHODS),
             "name": _string("Its name, or \"\" for one from its dataset and layer"),
@@ -710,8 +826,11 @@ TOOLS: tuple[Tool, ...] = tuple(sorted((
         "start_autointerp_job", RUN,
         "Explain and score an atlas's most frequent features in the background (the SAE page's Autointerp "
         "view), through the Batch API, with its random-direction controls; features already explained are "
-        "skipped. It holds its upper bound and is charged its usage when it ends. list_jobs follows it." + RUN_NOTE,
-        {"model": MODEL, "sae": SAE, "features": _integer("How many of the most frequent features")},
+        "skipped, and only features that fire in the atlas can be explained. It holds its upper bound and is "
+        "charged its usage when it ends. A large job costs a lot: price it with estimate first and tell the user "
+        "before starting. list_jobs reads its progress." + RUN_NOTE,
+        {"model": MODEL, "sae": SAE, "features": _integer("How many of the most frequent features"),
+         "explainer": _enum(("",) + tuple(JOB_MODELS), "The Claude model that writes the explanations, or \"\" for the default (Sonnet 5.5)")},
         lambda a: f"Autointerp job · {_sae_chip(a)}",
     ),
     Tool(
@@ -734,14 +853,17 @@ TOOLS: tuple[Tool, ...] = tuple(sorted((
     Tool(
         "steer_probe", RUN,
         "Probe Lab steer view: generate from a prompt with α × a saved probe's direction added after its layer "
-        "(α in class gaps; negative steers toward label 0), next to the unsteered baseline and optionally the "
-        "direction ablated; each text comes back with the probe's score and its perplexity under the "
-        "unsteered model. Opens in the Probe Lab's steer view." + RUN_NOTE,
+        "(α in class gaps; negative steers toward label 0), next to the unsteered baseline, random control "
+        "directions at the same strengths, and optionally the direction ablated; each text comes back with the "
+        "probe's score and its perplexity under the unsteered model. A steer shows the model uses the direction "
+        "only against its controls, so ask for them unless the user only wants to see the text. Opens in the "
+        "Probe Lab's steer view." + RUN_NOTE,
         {
             "probe_id": PROBE_ID,
             "prompt": _string("The prompt to continue"),
             "alphas": {"type": "array", "items": {"type": "number"}, "description": "1 to 6 nonzero strengths, at most ±64 (e.g. [-4, -2, 2, 4])"},
             "ablate": _boolean("Also generate with the direction ablated everywhere"),
+            "controls": _integer(f"Random directions (as long as the probe's, orthogonal to it) steered at every strength too: 0 to {MAX_STEER_CONTROLS} (2 is usual; each adds a generation per strength)"),
             "generated_only": _boolean("Steer only the generated tokens, not the prompt's"),
             "max_tokens": _integer("Tokens per generation, 1 to 200 (40 by default)"),
             "temperature": _number("0 to 2 (0 is greedy; otherwise every generation samples from the same seed)"),
@@ -774,15 +896,16 @@ TOOLS: tuple[Tool, ...] = tuple(sorted((
     ),
     Tool(
         "train_probe", RUN,
-        "Train the Probe Lab's layer sweep on a built-in dataset or your own rows: probes at every layer "
-        "(logistic regression and difference in means, three poolings) with their control-task and embedding "
-        "baselines. Its result has a run_id for save_probe. The full result opens in the Probe Lab." + RUN_NOTE,
+        "Train the Probe Lab's layer sweep on a built-in dataset or your own rows: probes at every residual stream "
+        "position (logistic regression and difference in means, three poolings) with their control-task and "
+        "embedding baselines, and each probe type's test and control AUROC at every position. Its result has a "
+        "run_id for save_probe and get_run. The full result opens in the Probe Lab." + RUN_NOTE,
         {
             "model": MODEL,
             "dataset": _string("A built-in dataset ID (see the guide), or \"\" with rows"),
             "rows": ROWS, "label_names": LABEL_NAMES, "dataset_name": DATASET_NAME,
             "chat_template": _boolean("Read texts in an instruct model's chat template (instruct models only)"),
-            "test_fraction": _number("The held-out share: 0.1, 0.2, 0.3 or 0.4"),
+            "test_fraction": _number("The held-out share: 0.1, 0.2, 0.3 or 0.4 (the page starts at 0.2)"),
             "seed": _integer("The split's seed (0 by default)"),
         },
         lambda a: f"Probes · {a.get('dataset') or a.get('dataset_name') or 'your rows'} · {a.get('model', '')}",
@@ -791,12 +914,17 @@ TOOLS: tuple[Tool, ...] = tuple(sorted((
         "verify_attribution", RUN,
         "Attribution verify view: exact activation patching of an Attribution sweep's cells (the corrupted "
         "prompt run with one activation replaced by the clean run's), next to the sweep's estimates, with their "
-        "rank correlation. top checks the sweep's largest heads and whole attention and MLP layers; heads "
-        "checks every head. Opens in the Attribution page's verify view." + RUN_NOTE,
+        "rank correlation. cells: top (the sweep's largest heads and whole attention and MLP layers), heads (every "
+        "head), layer_heads (every head of the layers you name, e.g. to see which heads make up a layer's effect), "
+        "positions (the largest cells of the layer × position map: where in the prompt), or resid (one pair's "
+        "largest residual stream cells). The page's own Cells menu has top, positions, heads (All heads) and resid; "
+        "layer_heads is yours alone, so point a user at All heads for it. Opens in the Attribution page's verify view." + RUN_NOTE,
         {
             "run_id": ATTRIBUTION_RUN,
-            "cells": _enum(("top", "heads"), "The sweep's top cells, or every head"),
-            "count": _integer("With top: how many cells, 1 to 64 (20 is usual); 0 with heads"),
+            "cells": _enum(("top", "heads", "layer_heads", "positions", "resid"), "Which cells to patch"),
+            "count": _integer("With top, positions or resid: how many cells, 1 to 64 (20 is usual); 0 otherwise"),
+            "layers": {"type": "array", "items": {"type": "integer"}, "description": "With layer_heads: the layers (from 0) whose heads to check; [] otherwise"},
+            "pair": _integer("With resid: which pair, from 1; 0 otherwise"),
         },
         lambda a: f"Verify · {a.get('cells', '')}",
     ),

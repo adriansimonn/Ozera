@@ -52,6 +52,7 @@ from core.assistant.loop import (
     Turn,
     TurnEnd,
     approval_runs,
+    balance_short,
     live_tool_uses,
     quote_dict,
     quote_needs,
@@ -65,7 +66,7 @@ from core.assistant.models import (
     BLOCK_MARGIN_TOKENS, CUT_BYTES_PER_TOKEN, DEFAULT_MODE, FREE_MESSAGES_PER_DAY, MAX_BUDGET_USD, MAX_TOKENS, MIN_CALL_TOKENS, MODELS,
 )
 from core.assistant.pages import control_names, page_for_route
-from core.assistant.prompt import mode_block, snapshot_block
+from core.assistant.prompt import budget_note, mode_block, snapshot_block
 from core.autointerp.client import Usage
 from db import SessionLocal
 from models.database import AssistantChat, AssistantFreeUsage, AssistantMessage
@@ -353,7 +354,7 @@ class ChatTurn(Turn):
 
     def __init__(
         self, chat_id: int, user_id: int, model_id: str, turn: int, free: bool, page: Optional[str], rows: list[dict], first_seq: int,
-        charged: float = 0.0, calls: int = 0,
+        charged: float = 0.0, calls: int = 0, snapshot: Optional[dict] = None,
     ):
         self.chat_id = chat_id
         self.user_id = user_id
@@ -361,6 +362,10 @@ class ChatTurn(Turn):
         self.turn = turn
         self.free = free
         self.page = page
+        # The page state sent with the turn's message (tools read it for what else the page holds)
+        self.snapshot = snapshot
+        # What the turn's own set_inputs calls have filled since, by page
+        self.filled: dict = {}
         # {"role", "content", "usage"} of every message, the turn's own appended as they come
         self._rows = rows
         self._seq = first_seq
@@ -434,6 +439,12 @@ class ChatTurn(Turn):
             return available_balance(db, self.user_id) >= amount
         finally:
             db.close()
+
+    def budget_note(self) -> Optional[str]:
+        chat = self._chat()
+        if chat is None or chat.budget_usd is None:
+            return None
+        return budget_note(float(chat.budget_usd), budget_left(chat) or 0.0)
 
     def run_charges(self, charged: float) -> None:
         amount = Decimal(str(billing.round_up(max(0.0, charged))))
@@ -609,13 +620,13 @@ class ChatTurn(Turn):
 
         if (spec := tool(name)) is not None and spec.kind == RUN:
             self._touch()
-        return await execute(name, ToolContext(user_id=self.user_id, page=self.page), args)
+        return await execute(name, ToolContext(user_id=self.user_id, page=self.page, snapshot=self.snapshot, filled=self.filled), args)
 
     async def quote(self, name: str, args: dict) -> "RunQuote | ToolOutcome":
         from services import assistant_runs
         from services.assistant_tools import ToolContext
 
-        return await assistant_runs.quote(name, ToolContext(user_id=self.user_id, page=self.page), args)
+        return await assistant_runs.quote(name, ToolContext(user_id=self.user_id, page=self.page, snapshot=self.snapshot), args)
 
     def pause(self, pending: dict) -> None:
         """Keep the reply's answered results and priced runs on the chat (it's marked awaiting approval when the turn ends)."""
@@ -691,7 +702,12 @@ def start_turn(db: Session, chat: AssistantChat, user_id: int, text_: str, snaps
             for tool_use_id in _unanswered(rows)
         ]
     budget = float(chat.budget_usd) if chat.budget_usd is not None else None
-    content += [mode_block(chat.mode or DEFAULT_MODE, budget, spent(chat)), block, {"type": "text", "text": text_}]
+    # What Claude can't read anywhere else: the balance, and what its own messages cost on this chat's model
+    note = mode_block(
+        chat.mode or DEFAULT_MODE, budget, spent(chat), balance=available_balance(db, user_id), model=MODELS[chat.model].name,
+        message_price=billing.turn_estimate(chat.model), free_left=free_left(db, user_id) if free else None,
+    )
+    content += [note, block, {"type": "text", "text": text_}]
     seq = (rows[-1].seq + 1) if rows else 0
     db.add(AssistantMessage(
         chat_id=chat.id, seq=seq, turn=turn_no, role="user", content=content, snapshot=stored_snapshot, free=free,
@@ -702,7 +718,8 @@ def start_turn(db: Session, chat: AssistantChat, user_id: int, text_: str, snaps
     db.commit()
     history = [_history_row(r) for r in rows]
     history.append({"role": "user", "content": content, "usage": None, "at": datetime.utcnow()})
-    return ChatTurn(chat.id, user_id, chat.model, turn_no, free, page.id if page else None, history, seq + 1)
+    return ChatTurn(chat.id, user_id, chat.model, turn_no, free, page.id if page else None, history, seq + 1,
+                    snapshot=stored_snapshot if isinstance(stored_snapshot, dict) else None)
 
 
 def _turn_row(db: Session, chat_id: int, turn_no: Optional[int]) -> Optional[AssistantMessage]:
@@ -724,11 +741,13 @@ def _set_turn_status(db: Session, chat_id: int, turn_no: Optional[int], status: 
 
 # Approvals
 
-async def check_approval(db: Session, chat: AssistantChat, user_id: int, decisions: dict) -> tuple[dict, dict, dict]:
+async def check_approval(db: Session, chat: AssistantChat, user_id: int, decisions: dict) -> tuple[dict, dict, dict, dict]:
     """
     Check an Allow or Skip of a chat's waiting calls before it resumes: every approved run is
     priced again (one that can't run any more is answered with its error), and the chat's budget
-    and the balance must cover them. Returns (the pending turn, the decisions, errors by call ID).
+    and the balance must cover them. Returns (the pending turn, the decisions, errors by call ID,
+    and by call ID why a skipped run couldn't have run: the balance didn't cover it, so the
+    card's Allow was off and Claude is told that, not that the user chose to skip).
 
     Raises:
         NothingPending: nothing is waiting
@@ -770,7 +789,18 @@ async def check_approval(db: Session, chat: AssistantChat, user_id: int, decisio
     available = available_balance(db, user_id)
     if needed > 0 and available < needed:
         raise BalanceShort(needed, available)
-    return {**pending, "runs": runs}, decisions, errors
+    # Skipped runs the balance couldn't have paid for (the card adds up every waiting run)
+    waiting = sum(quote_needs(r.get("quote")) for r in runs)
+    skipped = {
+        r["id"]: (
+            balance_short(quote_needs(r["quote"]), available) if quote_needs(r["quote"]) > available
+            else balance_short(waiting, available, together=True)
+        )
+        for r in runs
+        if decisions[r["id"]] == "skip" and r.get("quote") and quote_needs(r["quote"]) > 0 and waiting > available
+        and not any(decisions[other["id"]] == "run" and other.get("quote") for other in runs)
+    }
+    return {**pending, "runs": runs}, decisions, errors, skipped
 
 
 def claim_approval(db: Session, chat: AssistantChat) -> None:
@@ -795,6 +825,7 @@ def resume(db: Session, chat: AssistantChat, user_id: int, pending: dict) -> Cha
     return ChatTurn(
         chat.id, user_id, chat.model, pending["turn"], free, pending.get("page"), history, (rows[-1].seq + 1) if rows else 0,
         charged=float(meta.get("cost") or 0.0), calls=int(meta.get("calls") or 0),
+        snapshot=row.snapshot if row is not None and isinstance(row.snapshot, dict) else None,
     )
 
 
@@ -855,11 +886,11 @@ def budget_changed(chat_id: int, left: Optional[float]) -> None:
         request_stop(chat_id, "budget")
 
 
-async def run(turn: ChatTurn, events: asyncio.Queue, client=None, approval: Optional[tuple[dict, dict, dict]] = None) -> None:
+async def run(turn: ChatTurn, events: asyncio.Queue, client=None, approval: Optional[tuple[dict, dict, dict, dict]] = None) -> None:
     """
     Run a turn in the background, putting its events on the queue; ends with a done or error
     event (done with status approval when it pauses for the user's approval). With approval
-    ((pending, decisions, errors), from check_approval), it resumes a paused turn instead.
+    ((pending, decisions, errors, skipped), from check_approval), it resumes a paused turn instead.
     """
     stop = asyncio.Event()
     _running[turn.chat_id] = stop
@@ -875,8 +906,8 @@ async def run(turn: ChatTurn, events: asyncio.Queue, client=None, approval: Opti
     end = TurnEnd("error", {"message": "The assistant failed"})
     try:
         if approval is not None:
-            pending, decisions, errors = approval
-            end = await resume_turn(turn, pending, decisions, client or claude_client(), emit, stop, errors)
+            pending, decisions, errors, skipped = approval
+            end = await resume_turn(turn, pending, decisions, client or claude_client(), emit, stop, errors, skipped)
         else:
             end = await run_turn(turn, client or claude_client(), emit, stop)
     except AssistantUnavailable:

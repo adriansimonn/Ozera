@@ -132,6 +132,9 @@ class ShapeHypothesis(BaseModel):
     r2: list[list[Optional[float]]] = Field(..., description="[per subspace size][per position] held-out R²")
     shuffled_mean: list[list[Optional[float]]]
     shuffled_max: list[list[Optional[float]]]
+    r2_fold_sd: Optional[list[list[Optional[float]]]] = Field(
+        default=None, description="[per subspace size][per position] standard deviation of the held-out R² over template folds",
+    )
 
 
 class ShapeTests(BaseModel):

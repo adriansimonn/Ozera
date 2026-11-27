@@ -87,6 +87,7 @@ def run_steering(
     max_tokens: int = 40,
     temperature: float = 0.0,
     seed: int = 0,
+    controls: int = 0,
 ) -> dict:
     """
     Generate from a prompt with the probe's direction added at its layer, at each α.
@@ -101,12 +102,15 @@ def run_steering(
             stream everywhere
         generated_only: Steer only the generated tokens' positions, not the prompt's
         temperature: 0 for greedy decoding; otherwise every generation samples from the same seed
+        controls: Random directions to steer with as well, at every α: each orthogonal to the
+            vector and as long, so a steer can be read against directions that mean nothing
 
     Returns:
         {"prompt_tokens", "generations": [{"kind": "baseline" | "steer" | "ablate", "alpha",
          "text", "generated_tokens", "perplexity", "probe_score", "scored" (the probe's
          per-token scores of the text, as for the token heatmap), "first_divergence",
-         "tokens_changed"}]}
+         "tokens_changed"}],
+         "controls": [the same without "scored", with "control" (the direction's index)]}
 
     Raises:
         ProbeInputError, PatchError: the request doesn't fit the model
@@ -128,9 +132,10 @@ def run_steering(
         conditions.append(("ablate", None, ablation_patches(len(target.layers), v / v.norm())))
 
     engine = PatchingEngine()
-    generations = []
     baseline: list[int] = []
-    for kind, alpha, patches in conditions:
+
+    def generate(kind: str, alpha: Optional[float], patches: list) -> dict:
+        nonlocal baseline
         if temperature > 0:
             torch.manual_seed(seed)
         _, ids, _ = engine.run_generation(
@@ -141,12 +146,29 @@ def run_steering(
         if kind == "baseline":
             baseline = continuation
         first, changed = _divergence(baseline, continuation)
-        generations.append({
+        return {
             "kind": kind,
             "alpha": alpha,
             **_read_back(target, ids, prompt_tokens, probe),
             "first_divergence": first,
             "tokens_changed": changed,
-        })
+        }
 
-    return {"prompt_tokens": prompt_tokens, "generations": generations}
+    generations = [generate(kind, alpha, patches) for kind, alpha, patches in conditions]
+
+    control_generations = []
+    unit = v / v.norm()
+    for index in range(max(0, int(controls))):
+        # A direction that means nothing: random, orthogonal to the probe's, and as long
+        generator = torch.Generator().manual_seed(1000 + seed + index)
+        u = torch.randn(v.numel(), generator=generator).to(target.device)
+        u = u - (u @ unit) * unit
+        u = u / u.norm() * v.norm()
+        for alpha in alphas:
+            if alpha == 0:
+                continue
+            g = generate("control", float(alpha), [steering_patch(probe.layer, alpha * u, positions)])
+            g.pop("scored", None)
+            control_generations.append({**g, "control": index})
+
+    return {"prompt_tokens": prompt_tokens, "generations": generations, "controls": control_generations}

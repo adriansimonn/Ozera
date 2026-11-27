@@ -152,6 +152,7 @@ export function LayerSummary({ run, pooling, method, position, testFraction, onS
             className="pl-button"
             onClick={handleSave}
             disabled={saving}
+            data-assist="probes.save_button"
           >
             {saving && <Spinner />}
             Save probe

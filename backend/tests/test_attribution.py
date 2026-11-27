@@ -797,10 +797,15 @@ def test_the_assistant_sweeps_verifies_and_ablates(api_db):
     assert swept.result["page"] == "attribution" and swept.result["data"]["pairs"]["task"] == "agreement"
     assert len(json.dumps(summary)) < 6000, "the summary fits a tool result"
 
-    quoted, verified = _quote_and_run("verify_attribution", user.id, {"run_id": summary["run_id"], "cells": "top", "count": 8})
-    assert dict(quoted.details)["Cells"] == "the sweep's top 8" and verified.content["cells_patched"] == 8
+    quoted, verified = _quote_and_run("verify_attribution", user.id, {"run_id": summary["run_id"], "cells": "top", "count": 8, "layers": [], "pair": 0})
+    assert dict(quoted.details)["Cells"] == "the sweep's top 8 heads and layers" and verified.content["cells_patched"] == 8
+    assert verified.content["run_id"] == summary["run_id"], "verify names the sweep it read"
     assert verified.content["rank_correlation"] is not None and verified.result["data"]["what"] == "top"
     assert len(verified.result["data"]["response"]["cells"]) == 8
+    # A whole early layer that restores the gap is where the difference enters: marked, and not among the cells to ablate
+    entering = [e["cell"] for e in verified.content["largest_exact"] if e.get("difference_enters_here")]
+    assert not set(entering) & set(verified.content["held_up"])
+    assert all(e["exact"] >= 0.9 and not e["cell"].split()[0].count("H") for e in verified.content["largest_exact"] if e.get("difference_enters_here"))
 
     components = [{"kind": "head", "layer": 1, "head": 2}, {"kind": "attn", "layer": 3, "head": -1}]
     quoted, ablated = _quote_and_run("ablate_components", user.id, {"run_id": summary["run_id"], "components": components, "methods": []})
@@ -816,7 +821,7 @@ def test_the_assistant_sweeps_verifies_and_ablates(api_db):
     for name, bad in (
         ("run_attribution", {**args, "rows": rows}),
         ("run_attribution", {**args, "task": "nope"}),
-        ("verify_attribution", {"run_id": "attribution-none", "cells": "top", "count": 5}),
+        ("verify_attribution", {"run_id": "attribution-none", "cells": "top", "count": 5, "layers": [], "pair": 0}),
         ("ablate_components", {"run_id": summary["run_id"], "components": [{"kind": "head", "layer": 9, "head": 0}], "methods": []}),
     ):
         outcome = asyncio.run(assistant_runs.quote(name, ctx, bad))

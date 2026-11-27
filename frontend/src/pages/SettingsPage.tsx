@@ -18,6 +18,8 @@ import {
 import { usePurchaseCredits } from '../contexts/PurchaseCreditsContext'
 import { Dropdown } from '../components/common/Dropdown'
 import { Spinner } from '../components/common/Spinner'
+import { useAssistantPage } from '../hooks/useAssistantPage'
+import { settingsBridge } from '../components/assistant/pages/settings'
 
 type SettingsTab = 'account' | 'credits' | 'ui'
 
@@ -163,6 +165,19 @@ export default function SettingsPage() {
     updateSettings({ ui: { [key]: value } })
   }
 
+  // The assistant can set the UI preferences (saved as these controls save them) and point at Add Credits
+  useAssistantPage('settings', settingsBridge({
+    tab: activeTab,
+    setTab: setActiveTab,
+    theme: settings?.ui.background ?? 'system',
+    setTheme: (theme) => handleUISetting('background', theme),
+    landing: landingPath(settings),
+    setLanding: (path) => handleUISetting('default_page', path),
+    pages: APP_PAGES.map((p) => p.path),
+    balance: user ? user.available_balance : null,
+    lowBalanceAlert: lowBalanceAlert ?? settings?.credits.low_balance_alert ?? null,
+  }))
+
   if (!isAuthenticated || !user) {
     return (
       <div className="settings-page">
@@ -303,7 +318,7 @@ export default function SettingsPage() {
               <span className="st-name">Available credits</span>
               <div className="st-control st-inline st-balance-row">
                 <span className="st-balance">${user.available_balance.toFixed(2)}</span>
-                <button onClick={handleAddCredits} className="oz-btn oz-btn--arrow">
+                <button onClick={handleAddCredits} className="oz-btn oz-btn--arrow" data-assist="settings.add_credits_button">
                   Add Credits
                 </button>
               </div>
@@ -354,7 +369,7 @@ export default function SettingsPage() {
         {activeTab === 'ui' && (
           <div className="st-rows">
             {/* Background */}
-            <div className="st-row">
+            <div className="st-row" data-assist="settings.theme">
               <span className="st-name">Background</span>
               <div className="st-control">
                 <Dropdown
@@ -370,7 +385,7 @@ export default function SettingsPage() {
             </div>
 
             {/* Default Landing Page */}
-            <div className="st-row">
+            <div className="st-row" data-assist="settings.default_page">
               <span className="st-name">Default landing page</span>
               <div className="st-control">
                 <Dropdown

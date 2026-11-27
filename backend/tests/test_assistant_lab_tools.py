@@ -115,7 +115,7 @@ def test_a_sweeps_probe_is_saved_as_the_page_saves_it():
     assert np.allclose(body.weights, logreg[2], atol=1e-6)
     expected_gap = float(logreg[2] @ means[2] / np.linalg.norm(logreg[2]))
     assert body.normalization["class_gap"] == pytest.approx(expected_gap, rel=1e-5)
-    assert body.name == "Truth · L1 mean LR"
+    assert body.name == "Truth · position 2 (L1) mean LR"
     assert body.metrics["test_auroc"] == pytest.approx(0.7) and body.metrics["embedding_test_auroc"] == pytest.approx(0.5)
     assert body.dataset["seed"] == 3 and body.dataset["test_fraction"] == 0.3
     with pytest.raises(HTTPException) as e:
@@ -149,8 +149,8 @@ def test_two_kept_runs_are_compared():
     ctx = ToolContext(USER.id)
     out = asyncio.run(compare_geometry(None, USER, ctx, {"run_id": a, "layer": 2, "other_run_id": a, "dims": 0}))
     assert not out.error
-    assert out.content["best_aligned"]["layer"] == 2 and out.content["best_aligned"]["r2"] == pytest.approx(1.0, abs=1e-3)
-    assert len(out.content["by_layer"]) == 3
+    assert out.content["best_aligned"]["position"] == 2 and out.content["best_aligned"]["r2"] == pytest.approx(1.0, abs=1e-3)
+    assert len(out.content["by_position"]["r2"]) == 3 and len(out.content["by_position"]["shuffled_max_cka"]) == 3
     assert out.result["page"] == "geometry" and out.result["data"]["other_run_id"] == a
     other = lab_runs.keep(USER.id, "geometry", _geometry_run(["a", "b", "c", "d", "e"], seed=1))
     assert asyncio.run(compare_geometry(None, USER, ctx, {"run_id": a, "layer": 1, "other_run_id": other, "dims": 0})).error
@@ -215,24 +215,44 @@ def test_estimate_prices_a_run_from_its_input(monkeypatch):
         return RunQuote("Concept geometry", [["Model", "Ozera Nano"]], 0.0123, hold=0.05, note="n")
 
     monkeypatch.setattr(assistant_runs, "quote", fake_quote)
+    from services import assistant_tools
+
+    balance = {"usd": 10.0}
+    monkeypatch.setattr(assistant_tools, "_available", lambda db, user: balance["usd"])
     ctx = ToolContext(USER.id)
     good = {"model": "nano", "concept": "", "custom": {"name": "S", "structure": "cyclic", "values": VALUES, "groups": [],
                                                       "templates": ["{x}"] * 4, "eval_templates": []},
             "read": "value_last", "chat_template": False, "seed": 0}
-    out = asyncio.run(estimate(None, USER, ctx, {"action": "run_geometry", "input": json.dumps(good)}))
+    def price(*runs):
+        return asyncio.run(estimate(None, USER, ctx, {"runs": [{"action": action, "input": given} for action, given in runs]}))
+
+    out = price(("run_geometry", good))
     assert not out.error and seen["name"] == "run_geometry" and seen["args"] == good
-    assert out.content["estimate_usd"] == 0.0123 and out.content["hold_usd"] == 0.05 and out.content["details"] == {"Model": "Ozera Nano"}
-    assert asyncio.run(estimate(None, USER, ctx, {"action": "run_geometry", "input": "{"})).error
-    missing = asyncio.run(estimate(None, USER, ctx, {"action": "run_geometry", "input": json.dumps({"model": "nano"})}))
-    assert missing.error and missing.content["error"].startswith("input is missing")
-    assert asyncio.run(estimate(None, USER, ctx, {"action": "list_models", "input": "{}"})).error
+    first = out.content["estimates"][0]
+    assert "over_balance" not in first
+    # A run the balance doesn't cover says so (what it needs is its hold)
+    balance["usd"] = 0.04
+    assert price(("run_geometry", good)).content["estimates"][0]["over_balance"].startswith("It needs $0.05 and the balance is $0.04")
+    balance["usd"] = 10.0
+    assert first["estimate_usd"] == 0.0123 and first["hold_usd"] == 0.05 and first["details"] == {"Model": "Ozera Nano"}
+    assert "total_usd" not in out.content and "defaults_used" not in first
+    # Fields left out are priced as the page starts out, and the result says which
+    partial = price(("run_geometry", {"model": "nano", "concept": "days"}))
+    assert not partial.error and seen["args"]["read"] == "value_last" and seen["args"]["seed"] == 0
+    assert partial.content["estimates"][0]["defaults_used"] == {"read": "value_last"}
+    # Several runs come back with their total; one that can't be priced doesn't fail the others
+    both = price(("run_geometry", good), ("list_models", {}), ("run_geometry", good))
+    assert not both.error and both.content["total_usd"] == pytest.approx(0.0246)
+    assert both.content["estimates"][1]["error"] == "list_models isn't a run tool"
+    assert asyncio.run(estimate(None, USER, ctx, {"runs": []})).error
+    assert price(("run_geometry", {"model": 3})).content["error"] == "model must be text"
 
     async def failing_quote(name, ctx, args):
         return ToolOutcome({"error": "Unknown built-in concept"}, error=True)
 
     monkeypatch.setattr(assistant_runs, "quote", failing_quote)
-    failed = asyncio.run(estimate(None, USER, ctx, {"action": "run_geometry", "input": json.dumps(good)}))
-    assert failed.error and failed.chip == "Estimate · run geometry"
+    failed = price(("run_geometry", good))
+    assert failed.error and failed.chip == "Estimate · 1 runs" and failed.content["error"] == "Unknown built-in concept"
 
 
 # The Probe Lab's runs end to end: quoted, run (on a fake GPU worker) and charged, on a database
@@ -265,7 +285,9 @@ class _FakeWorker:
                     "probe_score": alpha or 0.0, "scored": None, "first_divergence": None if kind == "baseline" else 1,
                     "tokens_changed": 0 if kind == "baseline" else 3}
         generations = [gen("baseline", 0.0)] + [gen("steer", a) for a in alphas] + ([gen("ablate", None)] if ablate else [])
-        return {"prompt_tokens": 3, "generations": generations}
+        controls = [{**{k: v for k, v in gen("control", a).items() if k not in ("kind", "scored")}, "probe_score": a / 10, "control": c}
+                    for c in range(kwargs.get("controls", 0)) for a in alphas]
+        return {"prompt_tokens": 3, "generations": generations, "controls": controls}
 
     async def _ablate(self, texts, **kwargs):
         curve = [0.5, 0.7, 0.9, 0.8, 0.8, 0.7, 0.7]
@@ -339,11 +361,20 @@ def test_probe_runs_end_to_end(lab_db):
     assert scored.content["texts"][0]["strongest_tokens"][0]["token"] == " b"
     assert scored.result["data"]["labels"] == ["false", "true"]
 
-    args = {"probe_id": probe_id, "prompt": "The sky is", "alphas": [-2, 0, 2], "ablate": True, "generated_only": False,
+    args = {"probe_id": probe_id, "prompt": "The sky is", "alphas": [-2, 0, 2], "ablate": True, "controls": 2, "generated_only": False,
             "max_tokens": 10, "temperature": 0}
     quoted, steered = _quote_and_run("steer_probe", user_id, args)
     assert "+2" in dict(quoted.details)["Strengths"] and steered.charged > 0
     assert [g["kind"] for g in steered.content["generations"]] == ["steer", "baseline", "steer", "ablate"]
+    # The probe's direction moved its score by ±2, the two control directions by ±0.2: it beats them at both strengths
+    against = steered.content["against_controls"]
+    assert [c["alpha"] for c in against] == [-2.0, 2.0] and all(c["beats_every_control"] for c in against)
+    assert against[1]["probe_score_change"] == 2.0 and against[1]["control_score_changes"] == [0.2, 0.2]
+    # Changes are compared the way alpha points: a control that swung the score the other way, however far, isn't ahead
+    from services.assistant_runs import _beats_controls
+
+    assert _beats_controls(-293.0, [12144.0, -100.0], -8) and not _beats_controls(-293.0, [-400.0, 5.0], -8)
+    assert not _beats_controls(5.0, [1.0], -8) and not _beats_controls(-5.0, [], -8)
 
     _, ablated = _quote_and_run("ablate_probe", user_id, {"probe_id": probe_id, "dataset": "", "rows": [], "label_names": [],
                                                           "dataset_name": "", "test_fraction": 0, "seed": -1})
@@ -351,7 +382,9 @@ def test_probe_runs_end_to_end(lab_db):
 
     # The probe's own built-in dataset
     assert ablated.content["dataset"] == builtin_datasets()["truth"]["name"] and ablated.content["behaviour"]["probe"]["kl"] == 0.2
-    assert [row["position"] for row in ablated.content["test_auroc"]] == [2, 3], "the probe's position and the best clean one"
+    assert ablated.content["at_probe_position"]["position"] == 3 and ablated.content["at_probe_position"]["clean"] == 0.8
+    assert len(ablated.content["test_auroc_by_position"]["probe_retrained"]) == 7, "every position's AUROC, as the tool says"
+    assert ablated.content["kl_above_every_control"] and ablated.content["behaviour"]["probe"]["energy_fraction"] == 0.05
 
     datasets = [{"dataset": d, "part": "main", "rows": [], "label_names": [], "name": ""} for d in ("truth", "negation")]
     _, matrix = _quote_and_run("generalize_probes", user_id, {"model": "nano", "datasets": datasets, "transfer": False,
@@ -419,3 +452,41 @@ def test_geometry_runs_end_to_end(lab_db, monkeypatch):
     assert read.content["fits"][0]["verdict"] == "capture" and read.content["fits"][1]["dims"] == "all"
     assert read.content["density"] == pytest.approx(30 / 1536, abs=1e-4)
     assert read.content["fits"][0]["top_features"][0]["link"].startswith("ozera:feature?sae=ozera:nano:2&n=4")
+
+
+def test_an_analysis_carries_stored_explanations_with_their_scores(monkeypatch):
+    from collections import namedtuple
+
+    from services import assistant_runs, autointerp
+
+    # autointerp.labels gives the label columns only (not whole rows)
+    Label = namedtuple("Label", "feature explanation status score detection fuzzing token_detection explainer_model scorer_model")
+    rows = [Label(26, "apostrophes in contractions", "scored", 0.71, 0.53, 0.89, 0.6, "claude-sonnet-5-5", "claude-haiku-4-5"),
+            Label(31, None, "scored", None, None, None, None, None, None)]
+
+    async def atlas(db, user, model, key, corpus=None):
+        return SimpleNamespace(name="An SAE"), SimpleNamespace(directory="atlases/x", corpus="openwebtext")
+
+    monkeypatch.setattr(assistant_runs, "_atlas", atlas)
+    monkeypatch.setattr(autointerp, "labels", lambda db, key, features: rows)
+    monkeypatch.setattr(autointerp, "control_percentile", lambda db, key, score, explainer, scorer: (64.0, 20))
+    labels, corpus = asyncio.run(assistant_runs._analysis_labels(None, USER, "gemma-3-270m", "external:x", [26, 31]))
+    assert corpus == "openwebtext" and list(labels) == [26]
+    assert labels[26]["score"] == 0.71 and labels[26]["score_pm"] == 0.076 and labels[26]["control_percentile"] == 64.0
+    # Detection within ±0.076 of 0.5 with fuzzing well over it: the reading says how to present it
+    assert labels[26]["reading"].startswith("Detection is at chance (0.53")
+
+
+def test_a_run_that_breaks_reports_what_it_was_charged(lab_db, monkeypatch):
+    from services import assistant_runs
+    from models.database import TransactionType
+    from services.credit_service import charge_flat
+
+    async def broken(db, user, ctx, args):
+        charge_flat(db, user.id, 0.05, TransactionType.SAE_CHARGE, "SAE analysis")
+        raise RuntimeError("after the charge")
+
+    monkeypatch.setitem(assistant_runs.RUNS, "analyze_sae", (assistant_runs.RUNS["analyze_sae"][0], broken))
+    outcome = asyncio.run(assistant_runs.run("analyze_sae", ToolContext(lab_db), {}))
+    assert outcome.error and outcome.content["error"].startswith("This run failed on Ozera's side")
+    assert outcome.content["charged_usd"] == 0.05 and "opened" not in outcome.content

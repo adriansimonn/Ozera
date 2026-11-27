@@ -186,6 +186,8 @@ def estimate_sae_seconds(
 # Steering runs: generations per run (the baseline, each α, and the direction ablated) and
 # their length
 MAX_STEER_ALPHAS = 6
+# Random control directions a steering run may add (each is steered at every strength)
+MAX_STEER_CONTROLS = 3
 MAX_STEER_TOKENS = 200
 MAX_STEER_ALPHA = 64.0
 

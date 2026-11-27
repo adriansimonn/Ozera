@@ -194,6 +194,9 @@ export function saveRequest(
       control_train_acc: at('control_train_acc'),
       selectivity: at('selectivity'),
       embedding_test_auroc: result.metrics.test_auroc?.[0] ?? null,
+      // The accuracy floor and the sweep position it came from (the assistant reads both back)
+      majority_test_acc: run.majority?.test_acc ?? null,
+      sweep_position: position,
       l2: result.l2?.[position] ?? null,
       sweep: {
         test_auroc: result.metrics.test_auroc ?? [],

@@ -14,6 +14,7 @@ from core.probes.budget import (
     MAX_OOD_EXAMPLES,
     MAX_STEER_ALPHA,
     MAX_STEER_ALPHAS,
+    MAX_STEER_CONTROLS,
     MAX_STEER_TOKENS,
     MAX_TEXT_CHARS,
     MIN_MATRIX_DATASETS,
@@ -290,6 +291,10 @@ class SteerProbeRequest(_ProbeChoice):
     max_tokens: int = Field(default=40, ge=1, le=MAX_STEER_TOKENS)
     temperature: float = Field(default=0.0, ge=0.0, le=2.0, description="0 = greedy; otherwise sampled from the same seed")
     seed: int = Field(default=0, ge=0, le=2**31 - 1)
+    controls: int = Field(
+        default=0, ge=0, le=MAX_STEER_CONTROLS,
+        description="Random directions (orthogonal to the probe's, as long) to steer with as well, at every strength",
+    )
 
     _strip = field_validator("prompt")(_strip_text)
 
@@ -306,6 +311,7 @@ class EstimateSteeringRequest(BaseModel):
     prompt_chars: int = Field(..., ge=0, le=MAX_TEXT_CHARS)
     num_alphas: int = Field(..., ge=0, le=MAX_STEER_ALPHAS, description="Nonzero steering strengths")
     ablate: bool = False
+    controls: int = Field(default=0, ge=0, le=MAX_STEER_CONTROLS, description="Random control directions, each steered at every strength")
     max_tokens: int = Field(default=40, ge=1, le=MAX_STEER_TOKENS)
 
 
@@ -326,6 +332,18 @@ class SteeredGeneration(BaseModel):
     tokens_changed: int
 
 
+class ControlGeneration(BaseModel):
+    """A generation steered along a random direction (orthogonal to the probe's, as long), at one of the request's strengths."""
+    control: int = Field(..., description="Which control direction (from 0)")
+    alpha: float
+    text: str
+    generated_tokens: int
+    perplexity: Optional[float]
+    probe_score: Optional[float]
+    first_divergence: Optional[int]
+    tokens_changed: int
+
+
 class SteerProbeResponse(BaseModel):
     model: str
     layer: int
@@ -338,6 +356,7 @@ class SteerProbeResponse(BaseModel):
     max_tokens: int
     temperature: float
     generations: list[SteeredGeneration]
+    controls: list[ControlGeneration] = Field(default_factory=list, description="The same strengths along random control directions")
     cost: float
 
 

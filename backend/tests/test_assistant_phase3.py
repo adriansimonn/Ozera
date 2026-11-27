@@ -89,7 +89,10 @@ def test_requests_clear_exactly_the_oldest():
 
 
 def test_mode_note():
-    assert mode_block("manual", None, 0)["text"] == "<ozera_note>This chat is in manual mode: each tool call waits for the user's approval.</ozera_note>"
+    from core.assistant.prompt import REPLY_REMINDER
+
+    assert mode_block("manual", None, 0)["text"] == (
+        f"<ozera_note>This chat is in manual mode: each tool call waits for the user's approval. {REPLY_REMINDER}</ozera_note>")
     assert "auto mode" in mode_block("auto", None, 0)["text"]
     assert "$0.7500 left of $1.00" in mode_block("auto", 1.0, 0.25)["text"]
     assert "used up" in mode_block("manual", 1.0, 1.2)["text"]
@@ -244,7 +247,7 @@ def test_approved_runs_must_fit_the_budget(chat_turn, monkeypatch):
     with pytest.raises(assistant.OverBudget):
         asyncio.run(assistant.check_approval(db, chat, chat.user_id, {"g": "run", "r": "run"}))
     # Reads alone fit any budget
-    _, decisions, _ = asyncio.run(assistant.check_approval(db, chat, chat.user_id, {"g": "run", "r": "skip"}))
+    _, decisions, _, _ = asyncio.run(assistant.check_approval(db, chat, chat.user_id, {"g": "run", "r": "skip"}))
     assert decisions == {"g": "run", "r": "skip"}
     card = assistant.chat_info(chat)["pending"]
     assert card[0]["kind"] == "read" and card[0]["estimate"] == 0.0 and card[1]["estimate"] == 0.4

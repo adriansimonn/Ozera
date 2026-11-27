@@ -88,6 +88,8 @@ export interface ShapeHypothesis {
   r2: PerPosition[]
   shuffled_mean: PerPosition[]
   shuffled_max: PerPosition[]
+  /** [per subspace size][per position] standard deviation of the held-out R² over template folds (absent on older runs) */
+  r2_fold_sd?: PerPosition[] | null
 }
 
 export interface ShapeTests {

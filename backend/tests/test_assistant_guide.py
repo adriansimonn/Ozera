@@ -60,6 +60,10 @@ def test_system_prompt_is_static():
 def _walk(schema: dict, path: str):
     """Every object in a schema must be strict: closed, with every property required, and no unions."""
     assert "anyOf" not in schema and not isinstance(schema.get("type"), list), f"{path} uses a union type"
+    if schema.get("type") == "object" and schema.get("additionalProperties") is True:
+        # A deliberately open object (estimate's run input): no fields of its own, and never in a strict tool
+        assert not schema.get("properties") and not BY_NAME[path.split(".")[0]].strict, f"{path} is open"
+        return
     if schema.get("type") == "object":
         assert schema.get("additionalProperties") is False, f"{path} isn't closed"
         assert sorted(schema.get("required", [])) == sorted(schema.get("properties", {})), f"{path} has optional properties"
@@ -90,7 +94,7 @@ def _sample(schema: dict):
         return schema["enum"][0]
     kind = schema["type"]
     if kind == "object":
-        return {k: _sample(v) for k, v in schema["properties"].items()}
+        return {k: _sample(v) for k, v in schema.get("properties", {}).items()}
     if kind == "array":
         return [_sample(schema["items"])]
     return {"string": "x", "integer": 1, "number": 0.5, "boolean": True}[kind]
@@ -209,7 +213,7 @@ def test_bad_input_is_answered_without_running():
 
     turn = SimpleNamespace(run_tool=AsyncMock(), quote=AsyncMock())
     uses = [
-        {"type": "tool_use", "id": "a", "name": "get_feature", "input": {"model": "nano", "sae": "ozera:nano:1", "feature": "12"}},
+        {"type": "tool_use", "id": "a", "name": "get_feature", "input": {"model": "nano", "sae": "ozera:nano:1", "corpus": "", "feature": "12"}},
         {"type": "tool_use", "id": "b", "name": "explain_feature", "input": {"model": "nano"}},
     ]
     events = []
@@ -218,5 +222,5 @@ def test_bad_input_is_answered_without_running():
     turn.quote.assert_not_called()
     assert quotes == {}
     assert answered["a"]["is_error"] and "feature must be a whole number" in json.loads(answered["a"]["content"])["error"]
-    assert answered["b"]["is_error"] and "missing sae, feature" in json.loads(answered["b"]["content"])["error"]
+    assert answered["b"]["is_error"] and "missing sae, feature, explainer" in json.loads(answered["b"]["content"])["error"]
     assert chips["a"]["status"] == "error" and chips["a"]["chip"].startswith("Feature 12")

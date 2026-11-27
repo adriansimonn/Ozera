@@ -37,3 +37,7 @@ torch==2.9.1+cpu
 numpy==2.4.1
 matplotlib==3.10.8
 tiktoken==0.12.0
+
+# Open-weight models' tokenizers on the backend (token counts and pair checks before a GPU starts);
+# without it those fall back to estimates and the workers' own checks
+tokenizers==0.23.3

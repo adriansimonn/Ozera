@@ -247,12 +247,12 @@ async def run_task(client, uid: int, model_id: str, text: str, snapshot: dict) -
     if chat.status == "awaiting_approval" and chat.pending:
         # Skip every run, and let the turn go on (nothing charged runs)
         paused = [r["name"] for r in chat.pending["runs"]]
-        pending, decisions, errors = await assistant.check_approval(db, chat, uid, {r["id"]: "skip" for r in chat.pending["runs"]})
+        pending, decisions, errors, skipped = await assistant.check_approval(db, chat, uid, {r["id"]: "skip" for r in chat.pending["runs"]})
         assistant.claim_approval(db, chat)
         resumed = assistant.resume(db, chat, uid, pending)
         db.close()
         resumed_recorder = Recorder(resumed)
-        await assistant.run(resumed, events, client=client, approval=(pending, decisions, errors))
+        await assistant.run(resumed, events, client=client, approval=(pending, decisions, errors, skipped))
         recorder.calls += resumed_recorder.calls
         while not events.empty():
             out.append(events.get_nowait())

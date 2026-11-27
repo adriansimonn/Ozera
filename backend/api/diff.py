@@ -56,6 +56,7 @@ from services.credit_service import (
     charge_flat,
     check_sufficient_balance,
 )
+from services import lab_runs
 from services.custom_models import ModelRef, list_custom_model_names, resolve_model
 from services.model_specs import BASE_MODEL_CONFIGS, ModelSpecs, model_specs
 
@@ -420,7 +421,7 @@ async def run_layers_for(db: Session, current_user: User, body: LayersRequest) -
     except Exception as e:
         raise _run_errors("model diff")(e)
 
-    return {
+    out = {
         **_wire(result),
         **_names(pair),
         "chat_template": body.chat_template,
@@ -429,6 +430,9 @@ async def run_layers_for(db: Session, current_user: User, body: LayersRequest) -
         "seed": body.texts.seed,
         "cost": cost,
     }
+    # Kept for a while so the assistant can read it again for free (services/lab_runs.py), without the per-token map
+    out["run_id"] = lab_runs.keep(current_user.id, "diff", {**out, "token_distance": None, "view": "layers"})
+    return out
 
 
 @router.post("/directions", response_model=DirectionsResponse)
@@ -477,7 +481,7 @@ async def run_directions_for(db: Session, current_user: User, body: DirectionsRe
         raise _run_errors("model diff")(e)
 
     control_seed = result.pop("seed", body.seed)
-    return {
+    out = {
         **result,
         **_names(pair),
         "chat_template": body.chat_template,
@@ -487,6 +491,8 @@ async def run_directions_for(db: Session, current_user: User, body: DirectionsRe
         "control_seed": control_seed,
         "cost": cost,
     }
+    out["run_id"] = lab_runs.keep(current_user.id, "diff", {**out, "view": "directions"})
+    return out
 
 
 @router.post("/patch", response_model=PatchResponse)
@@ -532,10 +538,12 @@ async def run_patch_for(db: Session, current_user: User, body: PatchRequest) -> 
     except Exception as e:
         raise _run_errors("model diff")(e)
 
-    return {
+    out = {
         **{key: result[key] for key in ("donor", "kind", "num_layers", "tokens", "kl_base", "grid", "all_positions", "predictions")},
         **_names(pair),
         "chat_template": body.chat_template,
         "prompt": prompt,
         "cost": cost,
     }
+    out["run_id"] = lab_runs.keep(current_user.id, "diff", {**out, "view": "patch"})
+    return out

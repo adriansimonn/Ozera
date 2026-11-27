@@ -42,6 +42,8 @@ class Control:
     minimum: Optional[float] = None
     maximum: Optional[float] = None
     integer: bool = False
+    # What the page starts out with (the frontend's own initial value), where it has one worth knowing
+    default: Optional[object] = None
 
 
 @dataclass(frozen=True)
@@ -71,37 +73,62 @@ PAGES: dict[str, Page] = {
     "generate": Page("generate", "/generate", "Generate", True, (
         Control("prompt", "Prompt", "text"),
         Control("model", "Model", "text", "a model ID from list_models"),
-        Control("max_tokens", "Tokens", "number", minimum=1, maximum=300, integer=True),
-        Control("until_eos", "Generate until EOS", "toggle"),
-        Control("temperature", "Temperature", "number", minimum=0, maximum=2),
-        Control("top_k", "Top-k", "number", minimum=1, maximum=100, integer=True),
-        Control("mode", "Generation mode", "select", "visualize captures activations; tokens is text only", ("visualize", "tokens")),
+        Control("max_tokens", "Tokens", "number", minimum=1, maximum=300, integer=True, default=100),
+        Control("until_eos", "Generate until EOS", "toggle", default=False),
+        Control("temperature", "Temperature", "number", minimum=0, maximum=2, default=0.7),
+        Control("top_k", "Top-k", "number", minimum=1, maximum=100, integer=True, default=40),
+        Control("mode", "Generation mode", "select", "visualize captures activations; tokens is text only", ("visualize", "tokens"), default="visualize"),
         Control(
             "visualization", "Visualization", "select",
             "network (generation flow), attention (heatmap), lens (logit lens), attribution (logit attribution)",
             ("network", "attention", "lens", "attribution"),
         ),
-        Control("token", "Token", "number", "the position logit attribution shows (also selected by clicking a logit lens cell)", minimum=0, integer=True),
+        Control(
+            "token", "Token", "number",
+            "the position logit attribution shows, counted from 0: to see why the model wrote a word, the position just before it "
+            "(also selected by clicking a logit lens cell)", minimum=0, integer=True,
+        ),
+        Control("layer", "Layer", "number", "attention view: the layer whose heads are shown, from 0", minimum=0, integer=True, default=0),
+        Control("head", "Head", "number", "attention view: the head shown, from 0", minimum=0, integer=True, default=0),
         Control("activation", "Stored generation", "text", "an activation ID; opens that generation's visualizations (free)"),
         Control("generate_button", "Generate", "action", "reads Generate + Visualize in visualize mode"),
+        Control(
+            "export_button", "Export figure", "action",
+            "attention, lens and attribution views: the download icon; its dialog exports the view as PNG, PDF or SVG with a "
+            "preset (NeurIPS, ICLR, ICML, Nature or presentation)",
+        ),
     )),
-    "training": Page("training", "/training", "Custom Models", False),
+    "training": Page("training", "/training", "Custom Models", True, (
+        Control(
+            "dataset", "Dataset", "select",
+            "the text to train on: uploaded (the user's own uploaded file; only they can upload one, 10 KB to 50 MB of .txt) or a "
+            "built-in corpus", ("uploaded", "tinystories", "openwebtext", "shakespeare", "wikitext"),
+        ),
+        Control("architecture", "Architecture", "select", "the Ozera model trained from scratch", ("nano", "mini"), default="nano"),
+        Control("model_name", "Model name", "text", "1 to 64 letters, digits, _ or -; not a built-in model's name"),
+        Control("gpu", "GPU", "select", "what it trains on (priced per hour)", ("t4", "a10g", "a100"), default="a10g"),
+        Control("epochs", "Epochs", "number", "5 to 100, in steps of 5", minimum=5, maximum=100, integer=True, default=20),
+        Control("batch_size", "Batch size", "select", options=("8", "16", "32", "64"), default="32"),
+        Control("learning_rate", "Learning rate", "number", "0.00001 to 0.01", minimum=0.00001, maximum=0.01, default=0.0003),
+        Control("seq_len", "Sequence length", "select", "the trained model's context window", ("128", "256", "512"), default="256"),
+        Control("start_button", "Start Training", "action", "asks before replacing the user's current custom model"),
+    )),
     "attribution": Page("attribution", "/attribution", "Attribution", True, (
         Control("view", "View", "select", options=("sweep", "verify", "heads", "ablate", "continuation")),
         Control("model", "Model", "text", "a model ID from list_models"),
-        Control("task", "Task", "select", "a built-in task", tuple(TASKS)),
-        Control("pairs", "Pairs", "number", "how many pairs of the built-in task", minimum=1, maximum=MAX_PAIRS, integer=True),
+        Control("task", "Task", "select", "a built-in task", tuple(TASKS), default="ioi"),
+        Control("pairs", "Pairs", "number", "how many pairs of the built-in task", minimum=1, maximum=MAX_PAIRS, integer=True, default=40),
         Control("rows", "Your pairs", "pairs", "your own pairs instead of a built-in task: a JSON array of {clean, corrupted, correct, incorrect}"),
-        Control("seed", "Seed", "number", "which pairs of the built-in task", minimum=0, integer=True),
-        Control("metric", "Metric", "select", "logit difference (pairs with answers) or KL from the clean run", ("logit_diff", "kl")),
+        Control("seed", "Seed", "number", "which pairs of the built-in task", minimum=0, integer=True, default=0),
+        Control("metric", "Metric", "select", "logit difference (pairs with answers) or KL from the clean run", ("logit_diff", "kl"), default="logit_diff"),
         Control("run_button", "Run sweep", "action"),
         Control("sites", "Show", "select", "sweep view: the activation its layer × position map shows", ("resid", "attn", "mlp")),
         Control("scope", "Positions of", "text", "sweep view: mean (the largest group of pairs whose tokens line up) or a pair's number, from 1"),
         Control("verify_cells", "Cells", "select", "verify view: the sweep's top heads and layers, the top cells of its position map, every head, or one pair's residual stream", ("top", "positions", "heads", "resid")),
         Control("verify_count", "Top", "select", "verify view: how many of the top cells", ("10", "20", "40")),
         Control("verify_button", "Verify", "action"),
-        Control("head", "Head", "text", "heads view: layer.head, e.g. 9.6"),
-        Control("components", "Components", "text", "ablate view: comma-separated, a head as layer.head, a layer's attention as a<layer>, its MLP as m<layer> (e.g. 9.6, 9.9, m10)"),
+        Control("head", "Head", "text", "heads view: layer.head, from 0 (2.3 is layer 2, head 3)"),
+        Control("components", "Components", "text", "ablate view: comma-separated, a head as layer.head, a layer's attention as a<layer>, its MLP as m<layer> (2.3, a4, m5: layers and heads the model has, from 0)"),
         Control("ablate_button", "Run ablation", "action"),
         Control("source_prompt", "Source prompt", "text", "continuation view: activations are copied from it (patch interventions)"),
         Control("target_prompt", "Target prompt", "text", "continuation view: generation runs on it"),
@@ -129,29 +156,46 @@ PAGES: dict[str, Page] = {
         Control("text", "Input text", "text"),
         Control("feature", "Feature", "number", "selected in Browse, or once the text is analyzed", minimum=0, integer=True),
         Control("analyze_button", "Analyze", "action"),
+        Control(
+            "load_repo", "Repository", "text",
+            "load view: a HuggingFace repo of SAEs, e.g. google/gemma-scope-2-270m-pt (Gemma Scope: Gemma models only) or "
+            "EleutherAI/sae-SmolLM2-135M-64x",
+        ),
+        Control(
+            "load_browse_button", "Browse", "action",
+            "load view: lists the repo's SAEs (one per layer, width and sparsity) for the user to load; listing and loading each "
+            "cost the SAE service's minimum",
+        ),
+        Control("job_features", "N", "number", "autointerp view's job form: how many of the most frequent features a job explains (it sets Features to Most frequent)", minimum=1, integer=True, default=1000),
+        Control(
+            "job_explainer", "Explainer", "select", "autointerp view: the Claude model that writes a job's explanations",
+            ("claude-haiku-4-5", "claude-sonnet-5-5", "claude-opus-5-5"), default="claude-sonnet-5-5",
+        ),
+        Control("job_button", "Run job", "action", "autointerp view: starts the job at the price shown beside it"),
     )),
     "probes": Page("probes", "/probes", "Probe Lab", True, (
         Control("view", "View", "select", options=("sweep", "score", "generalize", "steer", "ablate", "sae")),
         Control("model", "Model", "text", "a model ID from list_models"),
-        Control("dataset", "Dataset", "select", "a built-in dataset", _dataset_ids()),
+        Control("dataset", "Dataset", "select", "a built-in dataset", _dataset_ids(), default="truth"),
         Control("rows", "Your rows", "rows", "your own labeled examples instead of a built-in dataset (at least 10 per label)"),
         Control("label_names", "Label names", "labels", "with rows: label 0's name, then label 1's"),
         Control("dataset_name", "Dataset name", "text", "with rows"),
-        Control("chat_template", "Chat template", "toggle", "instruct models only"),
-        Control("test_fraction", "Test split", "select", options=("0.1", "0.2", "0.3", "0.4")),
-        Control("seed", "Seed", "number", minimum=0, integer=True),
-        Control("pooling", "Pooling", "select", options=("mean", "last", "max")),
-        Control("method", "Method", "select", "logistic regression or difference in means", ("logreg", "diff_means")),
+        Control("chat_template", "Chat template", "toggle", "instruct models only", default=False),
+        Control("test_fraction", "Test split", "select", options=("0.1", "0.2", "0.3", "0.4"), default="0.2"),
+        Control("seed", "Seed", "number", minimum=0, integer=True, default=0),
+        Control("pooling", "Pooling", "select", "sweep view: the pooling whose AUROC-by-layer curve is charted", options=("mean", "last", "max"), default="mean"),
+        Control("method", "Method", "select", "sweep view: logistic regression or difference in means", ("logreg", "diff_means"), default="logreg"),
         Control("layer", "Layer", "number", "the residual stream position shown (0 is the embeddings)", minimum=0, integer=True),
         Control("train_button", "Train probes", "action"),
+        Control("save_button", "Save probe", "action", "sweep view: saves the probe at the Pooling, Method and Layer chosen (a name box sits beside it)"),
         Control("probe", "Probe", "text", "the score, steer, ablate and sae views' probe: sweep (the sweep's selection) or a saved probe's ID"),
         Control("direction", "Direction", "select", "a sweep probe's direction in the steer, ablate and sae views", ("diff_means", "logreg")),
         Control("score_text", "Text to score", "text", "score view"),
         Control("score_button", "Score text", "action"),
         Control("steer_prompt", "Steering prompt", "text", "steer view"),
         Control("steer_alphas", "Strengths", "text", "steer view: comma-separated, e.g. -4, -2, 2, 4"),
-        Control("steer_max_tokens", "Max tokens", "number", "steer view", minimum=1, maximum=200, integer=True),
-        Control("steer_temperature", "Temperature", "number", "steer view", minimum=0, maximum=2),
+        Control("steer_max_tokens", "Max tokens", "number", "steer view", minimum=1, maximum=200, integer=True, default=40),
+        Control("steer_temperature", "Temperature", "number", "steer view", minimum=0, maximum=2, default=0),
         Control("steer_generated_only", "Steer generated tokens only", "toggle", "steer view"),
         Control("steer_ablate", "Also ablate", "toggle", "steer view"),
         Control("steer_button", "Steer", "action"),
@@ -169,15 +213,15 @@ PAGES: dict[str, Page] = {
         Control("view", "View", "select", options=("shape", "layers", "similarity", "compare", "steer", "sae", "atlas")),
         Control("model", "Model", "text", "a model ID from list_models"),
         Control("run", "Runs", "text", "a kept run's run_id from the page state"),
-        Control("concept", "Concept", "select", "a built-in concept", _concept_ids()),
+        Control("concept", "Concept", "select", "a built-in concept", _concept_ids(), default="months"),
         Control("concept_name", "Concept name", "text", "your own concept (setting any of these switches to it)"),
         Control("structure", "Structure", "select", "your own concept", ("cyclic", "ordinal", "categorical")),
         Control("values", "Values", "text", "your own concept: one per line, in order (value | group for grouped categorical ones)"),
         Control("templates", "Templates", "text", "your own concept: one per line, each with {x} once"),
         Control("eval_templates", "Eval prompts", "text", "your own concept, for steering: one per line, each with {x}"),
-        Control("read", "Read at", "select", "the value's last token, the mean over its tokens, or the template's last token", ("value_last", "value_mean", "template_last")),
-        Control("chat_template", "Chat template", "toggle", "instruct models only"),
-        Control("seed", "Seed", "number", minimum=0, integer=True),
+        Control("read", "Read at", "select", "the value's last token, the mean over its tokens, or the template's last token", ("value_last", "value_mean", "template_last"), default="value_last"),
+        Control("chat_template", "Chat template", "toggle", "instruct models only", default=False),
+        Control("seed", "Seed", "number", minimum=0, integer=True, default=0),
         Control("layer", "Layer", "number", "the residual stream position shown", minimum=0, integer=True),
         Control("run_button", "Run", "action"),
         Control("compare_with", "Compare with", "text", "compare view: another kept run's run_id (or the same one for its own layers)"),
@@ -202,11 +246,11 @@ PAGES: dict[str, Page] = {
             "either model of a pair: an open-weight model's ID (compared with its base or instruct sibling), or a custom "
             "model's name (compared with the Ozera model of its shape)",
         ),
-        Control("sample", "Sample", "select", "a built-in text sample", tuple(builtin_samples())),
-        Control("count", "Texts", "number", "how many texts of the built-in sample", minimum=MIN_TEXTS, maximum=MAX_TEXTS, integer=True),
-        Control("seed", "Seed", "number", "which texts of the built-in sample", minimum=0, integer=True),
+        Control("sample", "Sample", "select", "a built-in text sample", tuple(builtin_samples()), default="prose"),
+        Control("count", "Texts", "number", "how many texts of the built-in sample", minimum=MIN_TEXTS, maximum=MAX_TEXTS, integer=True, default=48),
+        Control("seed", "Seed", "number", "which texts of the built-in sample", minimum=0, integer=True, default=0),
         Control("texts", "Your texts", "text", f"your own texts instead of a built-in sample: one per line, at least {MIN_TEXTS}"),
-        Control("chat_template", "Chat template", "toggle", "pairs with an instruct model only: both models read each text as a user message in its chat template"),
+        Control("chat_template", "Chat template", "toggle", "pairs with an instruct model only: both models read each text as a user message in its chat template", default=False),
         Control("run_button", "Compare layers", "action"),
         Control("metric", "Measure", "select", "layers view: what the layer profile shows", ("distance", "cka", "procrustes", "cosine")),
         Control("layer", "Layer", "number", "the residual stream position shown and decomposed (0 is the embeddings)", minimum=0, integer=True),
@@ -217,7 +261,14 @@ PAGES: dict[str, Page] = {
         Control("sites", "Patch", "select", "patch view: the activation patched", ("resid", "attn", "mlp")),
         Control("patch_button", "Run patching", "action", "patch view"),
     )),
-    "settings": Page("settings", "/settings", "Settings", False),
+    "settings": Page("settings", "/settings", "Settings", True, (
+        Control("theme", "Background", "select", "the app's theme (UI preferences tab); saved to the user's settings at once", ("dark", "light", "system")),
+        Control(
+            "default_page", "Default landing page", "select", "the page Open app lands on (UI preferences tab); saved at once",
+            ("generate", "attribution", "circuits", "sae", "probes", "geometry", "diff", "training"),
+        ),
+        Control("add_credits_button", "Add Credits", "action", "credit balance tab: buys credits through Stripe ($5 to $500); only the user can"),
+    )),
 }
 
 PAGE_IDS = tuple(PAGES)
@@ -257,13 +308,36 @@ _CONTROL_ID = re.compile(
     + "|".join(re.escape(k) for k in sorted(_LABELS, key=len, reverse=True))
     + r")(?![\w-])`?(?:\*\*)?"
 )
-# The end of streamed text that may be the start of a control ID
-_HELD = re.compile(r"[\w.`*]+\Z")
+# The end of streamed text that may be the start of a control ID, a tool name or a run ID
+_HELD = re.compile(r"\s*[\w.`*()-]*\Z")
 
-
+# Tool names in the assistant's text, written as code (`get_run`, `get_run()`): the user sees pages
+# and buttons, not tools, so each reads as what it does. The prompt asks for that; this catches the rest.
+_TOOL_WORDS = {
+    "ablate_components": "a component ablation", "ablate_probe": "a probe ablation", "analyze_sae": "an SAE analysis",
+    "build_atlas": "an atlas build", "compare_geometry": "a comparison of the two runs", "compare_probe_sae": "a probe and SAE comparison",
+    "count_tokens": "a token count", "diff_directions": "the directions view's run", "diff_layers": "a layer comparison",
+    "diff_patch": "a cross-model patch", "estimate": "an estimate", "explain_feature": "an explanation of the feature",
+    "generalize_probes": "a generalization matrix", "generate": "a generation", "generation_test": "a generation test",
+    "geometry_sae": "a read of the concept through an SAE", "get_activation": "a read of the stored generation",
+    "get_atlas": "a read of the atlas", "get_balance": "a balance check", "get_circuit": "a read of the graph",
+    "get_community": "a read of the community", "get_feature": "a read of the feature", "get_probe": "a read of the saved probe",
+    "get_run": "a read of the kept run", "get_transactions": "a read of your transactions", "highlight": "a pointer to the control",
+    "intervene_circuit": "an intervention on the graph", "list_jobs": "a look at your jobs", "list_models": "the model list",
+    "list_probes": "your saved probes", "list_saes": "the SAE list", "navigate": "opening the page",
+    "run_attribution": "an attribution sweep", "run_geometry": "a geometry run", "run_patching": "a patched continuation",
+    "save_probe": "saving the probe", "score_probe": "probe scoring", "search_features": "a feature search",
+    "set_inputs": "filling the page", "start_autointerp_job": "an autointerp job", "steer_geometry": "steering along the concept",
+    "steer_probe": "probe steering", "test_hypothesis": "a hypothesis test", "trace_circuit": "a circuit trace",
+    "train_probe": "a probe sweep", "verify_attribution": "exact patching",
+}
+_TOOL_NAME = re.compile(r"`(" + "|".join(sorted(_TOOL_WORDS, key=len, reverse=True)) + r")(?:\(\))?`")
 def control_names(text: str) -> str:
-    """Text with the control IDs in it written as their labels (e.g. **Run**)."""
-    return _CONTROL_ID.sub(lambda m: f"**{_LABELS[m.group(1)]}**", text) if text else text
+    """Text as the user should read it: control IDs as their labels (**Run**), and tool names as what they do."""
+    if not text:
+        return text
+    text = _CONTROL_ID.sub(lambda m: f"**{_LABELS[m.group(1)]}**", text)
+    return _TOOL_NAME.sub(lambda m: _TOOL_WORDS[m.group(1)], text)
 
 
 class ControlNames:

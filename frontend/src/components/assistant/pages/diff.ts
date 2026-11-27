@@ -40,6 +40,7 @@ const rounded = (values: (number | null)[]) => values.map((v) => round(v))
 function layersSummary(run: LayersRun) {
   const top = peak(run.distance)
   return {
+    run_id: run.run_id ?? null,
     pair: { base: run.base, other: run.other },
     texts: run.texts_name,
     num_texts: run.num_texts,
@@ -73,6 +74,7 @@ function layersSummary(run: LayersRun) {
 function directionsSummary(run: DirectionsRun) {
   const tested = new Map(run.test.components.map((t) => [t.index, t]))
   return {
+    run_id: run.run_id ?? null,
     pair: { base: run.base, other: run.other },
     position: run.layer,
     texts: run.texts_name,
@@ -99,6 +101,7 @@ function patchSummary(run: PatchRun) {
     .sort((a, b) => a.kl - b.kl)
     .slice(0, 5)
   return {
+    run_id: run.run_id ?? null,
     pair: { base: run.base, other: run.other },
     donor: run.donor,
     patched: run.kind,

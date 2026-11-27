@@ -94,8 +94,15 @@ function runSummary(run: GeometryRun, position: number, dims: number) {
       best_layer: best,
       best_r2: round(h.r2[d]?.[best] ?? null),
       best_shuffled_max: round(h.shuffled_max[d]?.[best] ?? null),
+      best_margin: Number.isFinite(margin) ? round(margin) : null,
+      best_r2_fold_sd: round(h.r2_fold_sd?.[d]?.[best] ?? null),
+      // The same fit at position 0: how much of the layout comes with the tokens
+      embeddings_r2: round(h.r2[d]?.[0] ?? null),
+      embeddings_shuffled_max: round(h.shuffled_max[d]?.[0] ?? null),
     }
   })
+  // Ranked by margin over the shuffles, as run_geometry's result ranks them
+  hypotheses.sort((a, b) => (b.best_margin ?? -Infinity) - (a.best_margin ?? -Infinity))
   return {
     run_id: run.run_id ?? null,
     concept: run.concept.name,
@@ -109,8 +116,29 @@ function runSummary(run: GeometryRun, position: number, dims: number) {
     participation_ratio: round(run.participation_ratio[position] ?? null, 2),
     components_90: run.components_90[position] ?? null,
     between_fraction: round(run.between_fraction[position] ?? null),
+    finding: shapeFinding(hypotheses),
     hypotheses,
   }
+}
+
+/** Which layout the run supports, by the rule run_geometry's own finding uses (services/assistant_runs.py). */
+function shapeFinding(
+  ranked: { hypothesis: string; best_layer: number; best_margin: number | null; best_r2_fold_sd: number | null }[],
+): string | null {
+  if (!ranked.length) return null
+  const fitting = ranked.filter((h) => (h.best_margin ?? 0) > 0)
+  if (!fitting.length) return 'No layout is supported: no hypothesis beats its shuffled baseline at any position'
+  const first = fitting[0]
+  if (fitting.length === 1) {
+    return `${first.hypothesis} is the only layout that beats its shuffles (margin ${first.best_margin} at position ${first.best_layer})`
+  }
+  const second = fitting[1]
+  const spread = Math.max(first.best_r2_fold_sd ?? 0, second.best_r2_fold_sd ?? 0, 0.01)
+  if ((first.best_margin ?? 0) - (second.best_margin ?? 0) <= 2 * spread) {
+    return `${first.hypothesis} and ${second.hypothesis} both fit, with margins too close to rank (${first.best_margin} and ${second.best_margin}, fold SD up to ${round(spread)})`
+  }
+  const others = fitting.slice(1).map((h) => `${h.hypothesis} also beats its shuffles (margin ${h.best_margin})`)
+  return `${first.hypothesis} fits best (margin ${first.best_margin} over its shuffles at position ${first.best_layer}); ${others.join(', ')}`
 }
 
 /** A newline-separated list from set_inputs, as the concept panel's text (one item per line). */

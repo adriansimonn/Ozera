@@ -16,6 +16,8 @@ import { apiClient, GpuType } from '../api/client'
 import { useAuthStore } from '../stores/authStore'
 import { VAR } from '../styles/appTheme'
 import { Spinner } from '../components/common/Spinner'
+import { useAssistantPage } from '../hooks/useAssistantPage'
+import { trainingListBridge } from '../components/assistant/pages/training'
 
 type LeftMode = 'training' | 'upload'
 
@@ -126,6 +128,13 @@ export default function DefaultTrainingPage() {
     ...models.map(m => ({ ...m, type: 'trained' as const })),
     ...uploadedModels.map(m => ({ ...m, type: 'uploaded' as const })),
   ]
+
+  // The assistant sees what the page lists: the user's custom models, recent jobs and the one running
+  useAssistantPage('training', trainingListBridge({
+    models: allCustomModels.map((m) => ({ name: m.name, type: m.type, base: 'base_config' in m ? (m as { base_config?: string }).base_config : null })),
+    jobs: jobs.map((j) => ({ model_name: j.model_name, status: j.status })),
+    running: progress ? { epoch: progress.current_epoch, epochs: progress.total_epochs, status: progress.status } : null,
+  }))
 
   const formatDate = (dateStr: string) => {
     const date = new Date(dateStr)

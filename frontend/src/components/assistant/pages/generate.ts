@@ -19,8 +19,11 @@ export const GENERATE_CONTROLS: ControlSpec[] = [
   { id: 'mode' },
   { id: 'visualization' },
   { id: 'token' },
+  { id: 'layer' },
+  { id: 'head' },
   { id: 'activation' },
   { id: 'generate_button' },
+  { id: 'export_button' },
 ]
 
 const VISUALIZATIONS: VisualizationType[] = ['network', 'attention', 'lens', 'attribution']
@@ -90,7 +93,9 @@ export interface VisualizationBridgeArgs {
   visualization: VisualizationType
   setVisualization: (v: VisualizationType) => void
   layer: number
+  setLayer: (layer: number) => void
   head: number
+  setHead: (head: number) => void
   tokenIndex: number
   setTokenIndex: (index: number) => void
 }
@@ -109,6 +114,11 @@ export function visualizationBridge(a: VisualizationBridgeArgs): BridgeParts {
       if (visualization && (VISUALIZATIONS as string[]).includes(visualization)) a.setVisualization(visualization as VisualizationType)
       const token = asNumber(fields.token)
       if (token != null) a.setTokenIndex(Math.round(token))
+      // The attention view's layer and head (the page clamps them to the model's)
+      const layer = asNumber(fields.layer)
+      if (layer != null) a.setLayer(Math.round(layer))
+      const head = asNumber(fields.head)
+      if (head != null) a.setHead(Math.round(head))
       const activation = asString(fields.activation)
       if (activation) a.openActivation(activation.trim())
     },

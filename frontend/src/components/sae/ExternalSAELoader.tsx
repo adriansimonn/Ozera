@@ -4,6 +4,8 @@
  */
 
 import { useState, useCallback, useEffect } from 'react'
+import { useAssistantPage } from '../../hooks/useAssistantPage'
+import { saeLoadPart } from '../assistant/pages/sae'
 import {
   
   
@@ -92,6 +94,17 @@ export function ExternalSAELoader({
       }
     }).catch(() => {})
   }, [loadedSAEs]) // Re-check when SAE list changes
+
+  // The assistant can fill the repository and read what Browse listed
+  useAssistantPage('sae', saeLoadPart({
+    repoId,
+    setRepoId: (repo) => {
+      setTab('huggingface')
+      setRepoId(repo)
+    },
+    listed: browseResult && !browseResult.error ? browseResult.available.filter((s) => !s.error) : null,
+    loaded: loadedSAEs.length,
+  }))
 
   const handleBrowseRepo = useCallback(async () => {
     if (!repoId.trim()) return
@@ -285,11 +298,13 @@ export function ExternalSAELoader({
                 placeholder="org/repo-name (e.g. EleutherAI/sae-SmolLM2-135M-64x)"
                 className="oz-input"
                 disabled={browsing || loading}
+                data-assist="sae.load_repo"
               />
               <button
                 onClick={handleBrowseRepo}
                 disabled={browsing || loading || !repoId.trim()}
                 className={`oz-btn${browsing ? '' : ' oz-btn--arrow'}`}
+                data-assist="sae.load_browse_button"
               >
                 {browsing && <Spinner />}
                 Browse

@@ -85,6 +85,8 @@ interface ResultBase {
   texts_name: string
   seed: number
   cost: number
+  /** The run's ID while the server keeps it (a few hours): the assistant reads the run again by it */
+  run_id?: string | null
 }
 
 /**
@@ -200,4 +202,5 @@ export interface PatchRun {
   all_positions: number[]
   predictions: { donor: Prediction[]; recipient: Prediction[] }
   cost: number
+  run_id?: string | null
 }

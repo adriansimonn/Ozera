@@ -700,8 +700,11 @@ def test_the_assistant_traces_reads_and_intervenes(api, monkeypatch):
     assert not tested.error, tested.content
     assert dict(quoted.details)["Change"] == "ablated (× 0)" and dict(quoted.details)["Nodes"].startswith("2: f:1:2:5, f:0:1:7")
     out = tested.content
-    assert out["nodes"] == ["f:1:2:5", "f:0:1:7"] and out["target_logit"] == {"before": 8.0, "after": 3.0, "change": -5.0}
-    assert out["control_changes"] == {"activation": [-0.5] * 5, "site": [-0.5] * 5} and out["larger_than_every_control"] == {"activation": True, "site": True}
+    assert [n["node"] for n in out["nodes"]] == ["f:1:2:5", "f:0:1:7"] and out["target_logit"] == {"before": 8.0, "after": 3.0, "change": -5.0}
+    # The ablated nodes come described (what they promote, where they sit), not as bare IDs
+    assert out["nodes"][0]["at"] == " capital" and out["nodes"][0]["promotes"] == [" Paris"]
+    assert {kind: c["changes"] for kind, c in out["controls"].items()} == {"activation": [-0.5] * 5, "site": [-0.5] * 5}
+    assert out["beats_every_control"] and out["margin_over_largest_control"] == 4.5
     assert out["top_prediction_after"] == " London" and tested.charged == pytest.approx(quoted.estimate)
     assert tested.result["page"] == "circuits" and tested.result["data"]["response"]["job_id"] == graph["graph_id"]
     assert worker.interventions[-1]["nodes"] == [[1, 2, 5], [0, 1, 7]]

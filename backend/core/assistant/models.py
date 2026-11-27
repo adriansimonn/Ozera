@@ -2,8 +2,10 @@
 The assistant's models and limits (ASSISTANT_PLAN.md).
 
 Each chat runs on one model, picked by the user: Sonnet 5.5 by default, Opus 5.5 or Haiku 5.5.
-All three run adaptive thinking at effort low (Opus 5.5's thinking can't be turned off; low keeps
-replies quick and cheap on all three). Refusals fall back server-side on Opus and Sonnet
+All three run adaptive thinking (Opus 5.5's can't be turned off). Sonnet 5.5, the default, runs at
+effort medium: on the assistant benchmark (2026-11-27) it passed 52 of 97 chats at
+medium against 45 and 46 at low and 55 at high, at low's cost (high cost about 17% more). Opus
+5.5 and Haiku 5.5 stay at low, which keeps replies quick and cheap; neither was measured. Refusals fall back server-side on Opus and Sonnet
 (`fallbacks: "default"`, which picks the target by refusal category); Haiku 5.5 has no
 fallback. A refused attempt and its fallback are both billed, so a call's hold covers the call
 on its own model and again on the dearest model it can fall back to.
@@ -35,7 +37,7 @@ HAIKU = "claude-haiku-5-5"
 
 # In the model picker's order
 MODELS = {
-    SONNET: AssistantModel(SONNET, "Claude Sonnet 5.5", "low", "default", ("claude-sonnet-5",)),
+    SONNET: AssistantModel(SONNET, "Claude Sonnet 5.5", "medium", "default", ("claude-sonnet-5",)),
     OPUS: AssistantModel(OPUS, "Claude Opus 5.5", "low", "default", ("claude-opus-5", "claude-opus-4-8")),
     HAIKU: AssistantModel(HAIKU, "Claude Haiku 5.5", "low", None, (), free=True),
 }
@@ -66,10 +68,11 @@ FREE_MESSAGES_PER_DAY = 10
 # Long chats (core/assistant/context.py): once a call's prompt would pass CLEAR_TRIGGER_TOKENS,
 # the oldest tool results are cleared server-side until it's about CLEAR_TARGET_TOKENS. The
 # current turn's results and the KEEP_TOOL_RESULTS newest are never cleared. The trigger
-# leaves room under CHAT_TOKEN_CAP for a call's worth of new results.
+# leaves room under CHAT_TOKEN_CAP for a call's worth of new results. Both count the static
+# prefix (about 44,000 tokens, see below), so the target leaves a chat about 20,000 of its own.
 CONTEXT_BETA = "context-management-2025-06-27"
-CLEAR_TRIGGER_TOKENS = 60_000
-CLEAR_TARGET_TOKENS = 35_000
+CLEAR_TRIGGER_TOKENS = 85_000
+CLEAR_TARGET_TOKENS = 65_000
 KEEP_TOOL_RESULTS = 4
 
 # A chat's mode: manual (every tool call waits for the user's approval) or auto (tool calls run
@@ -90,22 +93,25 @@ BLOCK_MARGIN_TOKENS = 32
 # retry-after (at most RETRY_WAIT_SECONDS) and try again, this many times
 RATE_LIMIT_RETRIES = 3
 RETRY_WAIT_SECONDS = 30
+# A call whose connection is lost before its first event is made again this many times, after this wait
+CONNECTION_RETRIES = 1
+CONNECTION_RETRY_SECONDS = 1
 # Seconds a call may take before it's given up on
 CALL_TIMEOUT_SECONDS = 300
 # A chat marked running for longer than this has a turn that died with its process (each call
 # and run refreshes the mark; runs can take minutes)
 TURN_STALE_SECONDS = 1800
 
-# Per-turn estimates for the model picker, from the pilot (scripts/assistant_pilot.py, 2026-11-12:
-# 30 single-question turns in fresh chats, 2 calls each at the median): tokens a turn writes to
-# the cache, reads from it, and generates. Turns later in a chat read more, and cost more.
-# Scaled 2026-11-13 for the lab tools, which grew the static prefix from 8,086 counted tokens to
-# about 12,100 (by characters, at the old prefix's tokens per character): the 2 reads grew by 4,000
-# each. Count it again (and rerun the pilot) to replace these.
-TYPICAL_TURN_TOKENS = {"written": 700, "read": 24_200, "output": 550}
-# A first call's input bound: the static prefix (about 12,100 tokens, plus its margin) and a
-# short message with its snapshot (the pilot's median first bound was 8,978 with an 8,086 prefix)
-TYPICAL_FIRST_PROMPT_TOKENS = 13_000
+# Per-turn estimates for the model picker and the note on what a message costs. Measured
+# 2026-11-27 on the assistant benchmark's chats (Sonnet 5.5): the static prefix
+# (the system prompt and the 46 tools) is 44,018 tokens, and a turn takes two or three calls,
+# each reading it from the cache: about 90,000 tokens read, 3,000 written (the message with its
+# page state, and tool results) and 600 generated. Turns later in a chat read more, and cost more.
+# Count the prefix again (a call's usage reports it) when the guide or the tools change much.
+TYPICAL_TURN_TOKENS = {"written": 3000, "read": 90_000, "output": 600}
+# A first call's input bound: the static prefix (with its margin) and a short message with its
+# page state
+TYPICAL_FIRST_PROMPT_TOKENS = 46_000
 
 
 def model(model_id: str) -> AssistantModel:

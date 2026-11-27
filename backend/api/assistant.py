@@ -244,7 +244,7 @@ async def approve(
     if not assistant.available():
         raise HTTPException(status_code=503, detail="The assistant isn't configured on this server")
     try:
-        pending, decisions, errors = await assistant.check_approval(db, chat, current_user.id, body.decisions)
+        pending, decisions, errors, skipped = await assistant.check_approval(db, chat, current_user.id, body.decisions)
     except assistant.NothingPending:
         raise HTTPException(status_code=409, detail="Nothing in this chat is waiting for approval")
     except assistant.PricesChanged:
@@ -265,7 +265,7 @@ async def approve(
         db.commit()
         assistant.release_turn(chat.id, "awaiting_approval")
         raise
-    return _stream_turn(chat_id, turn, (pending, decisions, errors))
+    return _stream_turn(chat_id, turn, (pending, decisions, errors, skipped))
 
 
 @router.post("/chats/{chat_id}/stop")

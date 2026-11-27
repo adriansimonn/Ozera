@@ -60,6 +60,29 @@ HEAD_PATCH_TYPES = ('attention', 'attn_output')
 NEURON_PATCH_TYPES = ('mlp', 'ff_output')
 
 
+
+def decode_pieces(decode, token_ids) -> list[str]:
+    """
+    Each token's text, one per token. A character of several bytes can be split over tokens,
+    none of which decodes on its own: those tokens get "" and the token that completes the
+    character gets all of it, so the pieces still join into the text.
+    """
+    pieces: list[str] = []
+    pending: list[int] = []
+    for token_id in token_ids:
+        pending.append(token_id)
+        text = decode(pending)
+        if text and "\ufffd" not in text:
+            pieces.append(text)
+            pending = []
+        elif len(pending) >= 4:
+            # Not a split character after all (the bytes of one never span more than four tokens)
+            pieces.append(text)
+            pending = []
+        else:
+            pieces.append("")
+    return pieces
+
 class PatchError(ValueError):
     """A patch can't be applied as requested. The message says why, for the user."""
 
@@ -398,7 +421,7 @@ class PatchingEngine:
             # Convert to flat dict format
             activations = self._flatten_ozera_activations(raw_activations)
             tokens = input_ids[0].cpu().tolist()
-            decoded_tokens = [tokenizer.decode([t]) for t in tokens]
+            decoded_tokens = decode_pieces(tokenizer.decode, tokens)
             num_layers = model.config.num_layers
 
         captured = CapturedActivations(
@@ -495,7 +518,7 @@ class PatchingEngine:
             )
             baseline_output = baseline_result['text']
             baseline_tokens = baseline_result['tokens']
-            baseline_decoded = [model_loader.tokenizer.decode([t]) for t in baseline_tokens]
+            baseline_decoded = decode_pieces(model_loader.tokenizer.decode, baseline_tokens)
         else:
             model = self._ozera_model(model_loader)
 
@@ -511,7 +534,7 @@ class PatchingEngine:
                 )
             baseline_tokens = gen_ids[0].cpu().tolist()
             baseline_output = tokenizer.decode(baseline_tokens)
-            baseline_decoded = [tokenizer.decode([t]) for t in baseline_tokens]
+            baseline_decoded = decode_pieces(tokenizer.decode, baseline_tokens)
 
         # Generate with patches
         patched_output, patched_tokens, patched_decoded = self._generate_with_patches(
@@ -762,7 +785,7 @@ class PatchingEngine:
 
             output = result['text']
             tokens = result['tokens']
-            decoded = [model_loader.tokenizer.decode([t]) for t in tokens]
+            decoded = decode_pieces(model_loader.tokenizer.decode, tokens)
 
             return output, tokens, decoded
 
@@ -994,7 +1017,7 @@ class PatchingEngine:
 
         tokens = generated_ids[0].cpu().tolist()
         output = tokenizer.decode(tokens)
-        decoded = [tokenizer.decode([t]) for t in tokens]
+        decoded = decode_pieces(tokenizer.decode, tokens)
         return output, tokens, decoded
 
     def _compute_effect_summary(

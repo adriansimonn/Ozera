@@ -17,6 +17,70 @@ export const SAE_CONTROLS: ControlSpec[] = [
   { id: 'analyze_button' },
 ]
 
+// The load view's part (ExternalSAELoader) and the autointerp view's job form (AutointerpView)
+export const SAE_LOAD_CONTROLS: ControlSpec[] = [{ id: 'load_repo' }, { id: 'load_browse_button' }]
+export const SAE_JOB_CONTROLS: ControlSpec[] = [{ id: 'job_features' }, { id: 'job_explainer' }, { id: 'job_button' }]
+
+const ids = (specs: ControlSpec[]) => specs.map((c) => c.id)
+
+/** The load view: the repository to browse, and the SAEs it listed (what the user can load from it). */
+export function saeLoadPart(a: {
+  repoId: string
+  setRepoId: (repo: string) => void
+  listed: { hookpoint: string; layer?: number; width?: number; l0?: number; site?: string }[] | null
+  loaded: number
+}): BridgeParts {
+  return {
+    controls: ids(SAE_LOAD_CONTROLS),
+    tools: [],
+    snapshot: () => ({
+      load_view: {
+        repository: a.repoId || null,
+        listed: a.listed
+          ? a.listed.slice(0, 40).map((s) => ({ sae: s.hookpoint, layer: s.layer, width: s.width, l0: s.l0 != null ? round(s.l0, 1) : undefined, site: s.site }))
+          : null,
+        more_listed: a.listed && a.listed.length > 40 ? a.listed.length - 40 : undefined,
+        loaded_saes: a.loaded,
+      },
+    }),
+    apply: (fields: Fields) => {
+      const repo = asString(fields.load_repo)
+      if (repo == null) return false
+      a.setRepoId(repo.trim())
+    },
+  }
+}
+
+/** The autointerp view's job form: how many features, and which model explains them. */
+export function saeJobPart(a: {
+  features: string
+  setFeatures: (n: string) => void
+  explainer: string | null
+  setExplainer: (model: string) => void
+  explainers: string[]
+  estimate: { features: number; estimated_cost: number } | null
+}): BridgeParts {
+  return {
+    controls: ids(SAE_JOB_CONTROLS),
+    tools: [],
+    snapshot: () => ({
+      autointerp_job: {
+        features: Number(a.features) || null,
+        explainer: a.explainer,
+        to_explain: a.estimate?.features ?? null,
+        estimate_usd: a.estimate ? round(a.estimate.estimated_cost, 2) : null,
+      },
+    }),
+    apply: (fields: Fields) => {
+      const features = asNumber(fields.job_features)
+      const explainer = asString(fields.job_explainer)
+      if (features == null && explainer == null) return false
+      if (features != null) a.setFeatures(String(Math.max(1, Math.round(features))))
+      if (explainer && a.explainers.includes(explainer)) a.setExplainer(explainer)
+    },
+  }
+}
+
 const MODES = ['analyze', 'browse', 'dashboard', 'compare', 'autointerp', 'load'] as const
 type Mode = (typeof MODES)[number]
 

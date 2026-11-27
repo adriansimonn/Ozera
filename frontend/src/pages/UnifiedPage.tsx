@@ -106,7 +106,9 @@ export default function DefaultUnifiedPage({ onShowPurchaseCredits }: UnifiedPag
     visualization: selectedVisualization,
     setVisualization: setSelectedVisualization,
     layer: selectedLayer,
+    setLayer: (layer) => setSelectedLayer(Math.max(0, Math.min(numLayers - 1, layer))),
     head: selectedHead,
+    setHead: (head) => setSelectedHead(Math.max(0, Math.min(numHeads - 1, head))),
     tokenIndex: selectedTokenIndex,
     setTokenIndex: (index) => selectToken(Math.max(0, Math.min((summary?.num_tokens ?? 1) - 1, index))),
   }))
@@ -401,7 +403,7 @@ export default function DefaultUnifiedPage({ onShowPurchaseCredits }: UnifiedPag
                   {activationData && selectedVisualization !== 'network' && (
                     <div className="df-controls">
                       {selectedVisualization === 'attention' && (
-                        <div className="df-control-item">
+                        <div className="df-control-item" data-assist="generate.layer">
                           <span className="df-ctrl-label">Layer</span>
                           <button
                             onClick={() => setSelectedLayer(Math.max(0, selectedLayer - 1))}
@@ -422,7 +424,7 @@ export default function DefaultUnifiedPage({ onShowPurchaseCredits }: UnifiedPag
                       )}
 
                       {selectedVisualization === 'attention' && (
-                        <div className="df-control-item">
+                        <div className="df-control-item" data-assist="generate.head">
                           <span className="df-ctrl-label">Head</span>
                           <button
                             onClick={() => setSelectedHead(Math.max(0, selectedHead - 1))}

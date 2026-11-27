@@ -42,7 +42,7 @@ from core.attribution.budget import (
     estimate_verify_seconds,
 )
 from core.attribution.metric import spearman
-from core.attribution.pairs import OzeraVocabulary, prepare
+from core.attribution.pairs import prepare
 from core.attribution.tasks import INDUCTION_LENGTH, TASKS, build_pairs, normalize_rows, parse_upload, task_summary
 from core.open_source import OPEN_SOURCE_MODELS, get_gpu_tier
 from core.probes.budget import MAX_RUN_SECONDS
@@ -51,7 +51,7 @@ from db import get_db
 from middleware.auth_middleware import get_current_user, get_optional_current_user
 from middleware.rate_limit import limiter
 from models.database import TransactionType, User
-from services import lab_runs
+from services import lab_runs, tokenization
 from services.credit_service import (
     InsufficientBalanceError,
     calculate_attribution_cost,
@@ -180,25 +180,26 @@ def _sizes(model_id: str, specs: ModelSpecs, spec: dict) -> _Sizes:
     """
     How many pairs and tokens a run reads.
 
-    Ozera models share the GPT-2 tokenizer, so their pairs are tokenized and checked here,
-    before any GPU starts. Open-weight models' tokenizers are only on the workers: their
-    sizes are estimated from characters, and the worker checks the pairs before its first pass.
+    Pairs are tokenized and checked here, before any GPU starts, wherever the backend has the
+    model's tokenizer: always for Ozera models (they share the GPT-2 tokenizer), and for an
+    open-weight model once its tokenizer is loaded (services/tokenization.py; callers await
+    tokenization.ensure first). Without it an open-weight model's sizes are estimated from
+    characters, and the worker checks the pairs before its first pass. An open-weight model's
+    induction pairs are drawn on the worker, so their size is always the task's own.
 
     Raises:
-        HTTPException: 400 when none of an Ozera model's pairs can be used
+        HTTPException: 400 when none of the pairs can be used
     """
-    if model_id not in OPEN_SOURCE_MODELS:
-        from core.tokenizer import get_tokenizer
-
-        vocabulary = OzeraVocabulary(get_tokenizer(), min(MAX_PROMPT_TOKENS, specs.max_seq_len or MAX_PROMPT_TOKENS), specs.vocab_size)
+    if spec.get("induction") and model_id in OPEN_SOURCE_MODELS:
+        n = spec["induction"]["n"]
+        return _Sizes(n, n * 2 * INDUCTION_LENGTH, False, [])
+    vocabulary = tokenization.vocabulary(model_id, specs.max_seq_len, specs.vocab_size)
+    if vocabulary is not None:
         try:
             pairs, dropped = prepare(vocabulary, spec)
         except AttributionInputError as e:
             raise HTTPException(status_code=400, detail=str(e))
         return _Sizes(len(pairs), sum(pair.tokens for pair in pairs), True, dropped)
-    if spec.get("induction"):
-        n = spec["induction"]["n"]
-        return _Sizes(n, n * 2 * INDUCTION_LENGTH, False, [])
     rows = spec["rows"]
     return _Sizes(len(rows), estimate_tokens(sum(len(row["clean"]) for row in rows), len(rows)), False, [])
 
@@ -255,6 +256,7 @@ async def estimate_for(db: Session, current_user: User, body: EstimateRequest) -
     resolve_model(db, current_user.id, body.model)
     specs = await _model_specs(db, current_user.id, body.model)
     spec, _ = _worker_spec(body.pairs)
+    await tokenization.ensure(body.model)
     sizes = _sizes(body.model, specs, spec)
     cells = body.cells or []
     seconds = _seconds(body.kind, body.model, specs, sizes, _cell_tokens(cells, sizes), body.methods or ABLATION_METHODS)
@@ -317,6 +319,7 @@ async def run_sweep_for(db: Session, current_user: User, body: SweepRequest) -> 
     model = resolve_model(db, current_user.id, body.model)
     specs = await _model_specs(db, current_user.id, body.model)
     spec, name = _worker_spec(body.pairs)
+    await tokenization.ensure(body.model)
     _check_run(db, current_user.id, body.model, _seconds("sweep", body.model, specs, _sizes(body.model, specs, spec)))
 
     try:
@@ -345,7 +348,9 @@ async def run_sweep_for(db: Session, current_user: User, body: SweepRequest) -> 
     }
     # Kept for a while so the assistant can verify and ablate what it found (services/lab_runs.py);
     # without the attention patterns, which only the page shows
-    out["run_id"] = lab_runs.keep(current_user.id, "attribution", {**out, "attention": None}, pairs=body.pairs.model_dump())
+    kept = {**out, "attention": None}
+    # The kept copy carries its own ID (verify and ablate report the sweep they read by it)
+    out["run_id"] = kept["run_id"] = lab_runs.keep(current_user.id, "attribution", kept, pairs=body.pairs.model_dump())
     out["attention"] = None if attention is None else {
         "pairs": attention["pairs"],
         "patterns": [base64.b64encode(pattern["data"]).decode("ascii") for pattern in attention["patterns"]],
@@ -379,6 +384,7 @@ async def verify_for(db: Session, current_user: User, body: VerifyRequest) -> di
     specs = await _model_specs(db, current_user.id, body.model)
     spec, _ = _worker_spec(body.pairs)
     _check_shape(specs, [cell.layer for cell in body.cells], [cell.head for cell in body.cells])
+    await tokenization.ensure(body.model)
     sizes = _sizes(body.model, specs, spec)
     _check_run(db, current_user.id, body.model, _seconds("verify", body.model, specs, sizes, _cell_tokens(body.cells, sizes)))
 
@@ -444,6 +450,7 @@ async def ablate_for(db: Session, current_user: User, body: AblateRequest) -> di
     if any(c.kind == "head" and c.head is None for c in body.components):
         raise HTTPException(status_code=400, detail="A head component names its head")
     methods = [method for method in ABLATION_METHODS if method in body.methods]
+    await tokenization.ensure(body.model)
     sizes = _sizes(body.model, specs, spec)
     _check_run(db, current_user.id, body.model, _seconds("ablate", body.model, specs, sizes, methods=methods))
 

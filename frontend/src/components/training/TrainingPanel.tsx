@@ -13,6 +13,8 @@ import { useThemeColors } from '../../hooks/useTheme'
 import { Dropdown } from '../common/Dropdown'
 import { Spinner } from '../common/Spinner'
 import { isReservedModelName, sanitizeModelName } from '../../data/defaultModels'
+import { useAssistantPage } from '../../hooks/useAssistantPage'
+import { trainingFormBridge } from '../assistant/pages/training'
 
 // Dataset sources - "uploaded" is user's uploaded dataset, "upload-new" shows upload UI, others are generic datasets
 type DatasetSource = 'uploaded' | 'upload-new' | string
@@ -97,6 +99,30 @@ export const TrainingPanel: React.FC<TrainingPanelProps> = ({
 
   // Overwrite confirmation modal
   const [showOverwriteModal, setShowOverwriteModal] = useState(false)
+
+  // The assistant can fill this form and read the page's estimate; only the user starts a job
+  useAssistantPage('training', trainingFormBridge({
+    datasetSource,
+    setDatasetSource: (source) => setDatasetSource(source as DatasetSource),
+    uploaded: uploadedDataset ? { name: uploadedDataset.name, tokens: uploadedDataset.num_tokens } : null,
+    corpora: genericDatasets.map((d) => d.id),
+    architecture: modelConfig,
+    setArchitecture: setModelConfig,
+    modelName,
+    setModelName: (name) => setModelName(sanitizeModelName(name)),
+    gpu: gpuType,
+    setGpu: setGpuType,
+    epochs,
+    setEpochs,
+    batchSize,
+    setBatchSize,
+    learningRate,
+    setLearningRate,
+    seqLen,
+    setSeqLen,
+    estimate: estimate ? { estimated_minutes: estimate.estimated_minutes, estimated_cost_usd: estimate.estimated_cost_usd, warning: estimate.warning } : null,
+    starting,
+  }))
 
   // Get the current dataset ID based on source
   const currentDatasetId = datasetSource === 'uploaded'
@@ -240,7 +266,7 @@ export const TrainingPanel: React.FC<TrainingPanelProps> = ({
         <h2 className="oz-title">Dataset</h2>
 
         {/* Dataset source selector */}
-        <div style={{ marginBottom: '12px' }}>
+        <div style={{ marginBottom: '12px' }} data-assist="training.dataset">
           <Dropdown
             value={datasetSource}
             onChange={(v) => setDatasetSource(v)}
@@ -288,7 +314,7 @@ export const TrainingPanel: React.FC<TrainingPanelProps> = ({
 
         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
           {/* Architecture */}
-          <div>
+          <div data-assist="training.architecture">
             <label style={{ display: 'block', color: tc.textMuted, fontSize: '13.5px', marginBottom: '4px' }}>
               Architecture
             </label>
@@ -297,14 +323,14 @@ export const TrainingPanel: React.FC<TrainingPanelProps> = ({
               onChange={(v) => setModelConfig(v as 'nano' | 'mini')}
               disabled={disabled || starting}
               options={[
-                { value: 'nano', label: 'Nano (~4M params)' },
+                { value: 'nano', label: 'Nano (~12M params)' },
                 { value: 'mini', label: 'Mini (~51M params)' },
               ]}
             />
           </div>
 
           {/* Model Name */}
-          <div>
+          <div data-assist="training.model_name">
             <label style={{ display: 'block', color: isReservedName ? tc.danger : tc.textMuted, fontSize: '13.5px', marginBottom: '4px' }}>
               Model name
             </label>
@@ -330,7 +356,7 @@ export const TrainingPanel: React.FC<TrainingPanelProps> = ({
       <div className="oz-section">
         <h2 className="oz-title">GPU selection</h2>
 
-        <div className="tp-gpus">
+        <div className="tp-gpus" data-assist="training.gpu">
           {gpuPricing.map((gpu) => {
             const isSelected = gpuType === gpu.gpu_type
             const tokensPerSec = modelConfig === 'nano' ? gpu.nano_tokens_per_sec : gpu.mini_tokens_per_sec
@@ -376,7 +402,7 @@ export const TrainingPanel: React.FC<TrainingPanelProps> = ({
 
         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
           {/* Epochs */}
-          <div>
+          <div data-assist="training.epochs">
             <label style={{ display: 'block', color: tc.textMuted, fontSize: '13.5px', marginBottom: '4px' }}>
               Epochs: {epochs}
             </label>
@@ -393,7 +419,7 @@ export const TrainingPanel: React.FC<TrainingPanelProps> = ({
           </div>
 
           {/* Batch Size */}
-          <div>
+          <div data-assist="training.batch_size">
             <label style={{ display: 'block', color: tc.textMuted, fontSize: '13.5px', marginBottom: '4px' }}>
               Batch size
             </label>
@@ -411,7 +437,7 @@ export const TrainingPanel: React.FC<TrainingPanelProps> = ({
           </div>
 
           {/* Learning Rate */}
-          <div>
+          <div data-assist="training.learning_rate">
             <label style={{ display: 'block', color: tc.textMuted, fontSize: '13.5px', marginBottom: '4px' }}>
               Learning rate: {learningRate.toExponential(0)}
             </label>
@@ -428,7 +454,7 @@ export const TrainingPanel: React.FC<TrainingPanelProps> = ({
           </div>
 
           {/* Sequence Length */}
-          <div>
+          <div data-assist="training.seq_len">
             <label style={{ display: 'block', color: tc.textMuted, fontSize: '13.5px', marginBottom: '4px' }}>
               Sequence length
             </label>
@@ -498,6 +524,7 @@ export const TrainingPanel: React.FC<TrainingPanelProps> = ({
           onClick={handleStartTraining}
           disabled={disabled || starting || !isValid}
           className={`oz-btn oz-btn--block${starting ? '' : ' oz-btn--arrow'}`}
+          data-assist="training.start_button"
         >
           {starting ? (
             <>

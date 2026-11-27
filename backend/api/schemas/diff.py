@@ -125,6 +125,7 @@ class _Result(BaseModel):
     texts_name: str
     seed: int
     cost: float
+    run_id: Optional[str] = Field(default=None, description="The run's ID while the server keeps it (a few hours), for the assistant to read it again by")
 
 
 class LayersResponse(_Result):
@@ -255,3 +256,4 @@ class PatchResponse(BaseModel):
     all_positions: list[float]
     predictions: Predictions
     cost: float
+    run_id: Optional[str] = Field(default=None, description="The run's ID while the server keeps it (a few hours)")

@@ -278,7 +278,21 @@ export interface SteerProbeResponse {
   max_tokens: number
   temperature: number
   generations: SteeredGeneration[]
+  /** The same strengths along random directions (as long as the probe's, orthogonal to it), when the run asked for them */
+  controls?: ControlGeneration[]
   cost: number
+}
+
+export interface ControlGeneration {
+  /** Which control direction (from 0) */
+  control: number
+  alpha: number
+  text: string
+  generated_tokens: number
+  perplexity: number | null
+  probe_score: number | null
+  first_divergence: number | null
+  tokens_changed: number
 }
 
 export interface SteeringEstimate {

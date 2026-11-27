@@ -168,7 +168,7 @@ def shape_tests(
         {
           "dims": [m], "folds": int, "shuffles": int,
           "hypotheses": [{"id", "label", "dims" (the layout's dimensions),
-                          "r2", "shuffled_mean", "shuffled_max": [per m][per position]}],
+                          "r2", "shuffled_mean", "shuffled_max", "r2_fold_sd": [per m][per position]}],
         }
     """
     P, n, d = X.shape
@@ -192,8 +192,11 @@ def shape_tests(
 
     ss_res = torch.zeros(P, len(dims), Q, dtype=torch.float64, device=device)
     ss_tot = torch.zeros(Q, dtype=torch.float64, device=device)
+    # Each fold's own residuals, for the spread of the true order's R² over folds
+    fold_res, fold_tot = [], []
     folds = template_folds(int(templates.max()) + 1, seed)
     for fold in folds:
+        res_before = ss_res.clone()
         test = torch.isin(templates, torch.tensor(fold, device=device))
         train = ~test
         means = class_means(X, values, k, mask=train)
@@ -212,7 +215,10 @@ def shape_tests(
             residual = A[:, test] @ W - Y[test]
             ss_res[:, i] += (residual.double() ** 2).sum(dim=1)
         # Layouts are centered and every template holds every value, so the targets' mean is 0
-        ss_tot += (Y[test].double() ** 2).sum(dim=0)
+        tot = (Y[test].double() ** 2).sum(dim=0)
+        ss_tot += tot
+        fold_res.append(ss_res - res_before)
+        fold_tot.append(tot)
 
     column_h = torch.tensor([h for h, _ in columns], device=device)
     column_s = torch.tensor([s for _, s in columns], device=device)
@@ -224,11 +230,17 @@ def shape_tests(
             r2.append(1 - ss_res[:, :, cols].sum(dim=2) / ss_tot[cols].sum().clamp_min(1e-30))
         r2 = torch.stack(r2).transpose(1, 2)  # [1 + shuffles, len(dims), P]
         shuffled = r2[1:]
+        # The true order's R² on each fold alone: its standard deviation says how far one fit moves with the templates
+        true_order = (column_h == h) & (column_s == 0)
+        by_fold = torch.stack([
+            1 - res[:, :, true_order].sum(dim=2) / tot[true_order].sum().clamp_min(1e-30) for res, tot in zip(fold_res, fold_tot)
+        ]).transpose(1, 2)  # [folds, len(dims), P]
         results.append({
             "id": hypothesis["id"],
             "label": hypothesis["label"],
             "dims": int(hypothesis["layout"].shape[1]),
             "r2": r2[0].float().tolist(),
+            "r2_fold_sd": by_fold.std(dim=0).float().tolist() if len(folds) > 1 else None,
             "shuffled_mean": shuffled.mean(dim=0).float().tolist(),
             "shuffled_max": shuffled.max(dim=0).values.float().tolist(),
         })

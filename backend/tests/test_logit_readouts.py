@@ -225,6 +225,13 @@ def test_the_assistant_reads_both_where_the_model_generated(ozera):
         assert abs(abs(position["wrote"][0][1]) - float(largest)) < 0.006
     # The last position has no next token: its top prediction stands in, so it always settles
     assert predictions[-1]["next"] is None and predictions[-1]["settles"] is not None
+    # The loss on the prompt's own tokens comes from the unrounded probabilities (a rounded 0.0 would read as 27.6 nats)
+    import math
+
+    exact = [-math.log(max(float(rows["target_prob"][-1, i]), 1e-12)) for i in range(prompt_tokens - 1)]
+    loss = outcome.content["text_loss"]
+    assert loss["tokens_scored"] == prompt_tokens - 1 and abs(loss["nats_per_token"] - sum(exact) / len(exact)) < 0.002
+    assert loss["standard_error"] > 0 and abs(loss["largest_token_losses"][0]["nats"] - max(exact)) < 0.006
     assert "settles" in outcome.content["note"] and "wrote" in outcome.content["note"]
 
 

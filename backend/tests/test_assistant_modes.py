@@ -160,7 +160,11 @@ def test_allowed_calls_run_and_the_turn_goes_on():
     events: list[dict] = []
     end = asyncio.run(resume_turn(turn, turn.paused, {"a": "run", "b": "skip"}, client, events.append, asyncio.Event()))
     assert end.status == "done" and turn.ran == ["get_balance"]
-    results = {b["tool_use_id"]: b for b in turn.rows[-2]["content"]}
+    from core.assistant.prompt import RESULTS_REMINDER
+
+    # The results end with the reply reminder
+    assert turn.rows[-2]["content"][-1] == {"type": "text", "text": RESULTS_REMINDER}
+    results = {b["tool_use_id"]: b for b in turn.rows[-2]["content"] if b["type"] == "tool_result"}
     assert "skipped" in results["b"]["content"] and "is_error" not in results["a"]
 
 
@@ -213,3 +217,91 @@ def test_a_budget_stop_ends_the_turn_as_budget():
     turn = Stopping(auto=True)
     end = asyncio.run(run_turn(turn, Client(READS), lambda e: None, stop))
     assert end.status == "budget"
+
+
+class Lost:
+    """A scripted stream that loses its connection: before its first event, or after message_start."""
+
+    def __init__(self, cause: Exception, started: bool = False):
+        self.cause, self.started = cause, started
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    def __aiter__(self):
+        return self._events()
+
+    async def _events(self):
+        import anthropic
+        import httpx
+
+        if self.started:
+            usage = SimpleNamespace(input_tokens=100, output_tokens=0, cache_creation_input_tokens=0, cache_read_input_tokens=0, cache_creation=None)
+            yield SimpleNamespace(type="message_start", message=SimpleNamespace(usage=usage, model="claude-haiku-5-5"))
+        raise anthropic.APIConnectionError(request=httpx.Request("POST", "https://api.anthropic.com/v1/messages")) from self.cause
+
+
+class Billed(MemTurn):
+    """A turn that records how each call's hold ended."""
+
+    def __init__(self):
+        super().__init__(auto=True)
+        self.ends: list = []
+
+    def settle(self, held, attempts, known=True):
+        self.ends.append(("settle", [(m, u.cache_write_1h_tokens, u.input_tokens, u.output_tokens) for m, u in attempts], known))
+        return 0.0
+
+    def keep(self, held, why):
+        self.ends.append(("keep",))
+        return 0.0
+
+    def release(self, held):
+        self.ends.append(("release",))
+        return 0.0
+
+
+class Flaky(Client):
+    def stream(self, **params):
+        self.requests.append(params)
+        nxt = self.replies.pop(0)
+        return nxt if isinstance(nxt, Lost) else Stream(nxt)
+
+
+def test_a_connection_lost_before_the_reply_is_made_again(monkeypatch):
+    import httpx
+
+    import core.assistant.loop as loop
+
+    monkeypatch.setattr(loop, "CONNECTION_RETRY_SECONDS", 0)
+    # Never connected: nothing was billed, and the call is made again
+    turn = Billed()
+    client = Flaky(Lost(httpx.ConnectError("refused")), reply({"type": "text", "text": "Done"}))
+    end, events = turn_of(turn, client)
+    assert end.status == "done" and len(client.requests) == 2
+    assert turn.ends[0] == ("release",) and turn.ends[1][0] == "settle" and turn.ends[1][2] is True
+    assert [e["type"] for e in events].count("call") == 1 and {"type": "status", "status": "busy", "seconds": 0} in events
+    # Sent and then lost: charged its input at the bound (no usage was reported), and made again
+    turn = Billed()
+    end, _ = turn_of(turn, Flaky(Lost(httpx.ReadError("reset")), reply({"type": "text", "text": "Done"})))
+    kind, attempts, known = turn.ends[0]
+    assert end.status == "done" and kind == "settle" and known is False
+    assert attempts[0][0] == "claude-haiku-5-5" and attempts[0][1] >= 8100 and attempts[0][2:] == (0, 0)
+    # Lost twice: the turn ends, each attempt charged its bound
+    turn = Billed()
+    end, _ = turn_of(turn, Flaky(Lost(httpx.ReadError("reset")), Lost(httpx.ReadError("reset"))))
+    assert end.status == "error" and end.detail == {"message": "The connection to Claude was lost"} and len(turn.ends) == 2
+
+
+def test_a_connection_lost_mid_reply_isnt_retried():
+    import httpx
+
+    turn = Billed()
+    client = Flaky(Lost(httpx.ReadError("reset"), started=True), reply({"type": "text", "text": "Done"}))
+    end, _ = turn_of(turn, client)
+    # Its input is known from message_start and its output is at most max_tokens
+    assert end.status == "error" and len(client.requests) == 1
+    assert turn.ends == [("settle", [("claude-haiku-5-5", 0, 100, MAX_TOKENS)], True)]
