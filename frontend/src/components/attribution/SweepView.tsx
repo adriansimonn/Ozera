@@ -7,6 +7,7 @@
 import type { AttributionLab } from '../../hooks/useAttributionLab'
 import type { AttributionRun, PositionKind } from '../../types/attribution'
 import { POSITION_KINDS } from '../../types/attribution'
+import type { DataFigureRequest } from '../../types/export'
 import { Dropdown } from '../common/Dropdown'
 import { Findings, Placeholder, Segmented, StatTiles, type Finding } from '../lab/chartKit'
 import { useLabColors } from '../lab/labTheme'
@@ -24,7 +25,7 @@ import {
   tokenLabel,
 } from './attributionUtils'
 import { EffectHeatmap } from './EffectHeatmap'
-import { FigureExport } from './FigureExport'
+import { FigureExport } from '../export/FigureExport'
 
 function findings(run: AttributionRun, verifiedHeads: number): Finding[] {
   const out: Finding[] = []
@@ -40,6 +41,35 @@ function findings(run: AttributionRun, verifiedHeads: number): Finding[] {
   return out
 }
 
+const LAYER_SERIES = ['Attention', 'MLP'] as const
+// Bars a figure holds (backend/api/export.py MAX_FIGURE_BARS)
+const FIGURE_BARS = 64
+
+/** The Layers chart as a figure: two bars per layer with their standard errors, or two lines when that's too many bars. */
+function layersFigure(run: AttributionRun, title: string, unit: string): DataFigureRequest {
+  const layers = Array.from({ length: run.num_layers }, (_, layer) => layer)
+  const at = (grid: number[][] | undefined, k: number, layer: number) => grid?.[k]?.[layer] ?? 0
+  const common = { title, x_label: 'Layer', y_label: `Estimated effect (${unit})` }
+  if (layers.length * LAYER_SERIES.length > FIGURE_BARS) {
+    return {
+      ...common,
+      kind: 'lines',
+      series: LAYER_SERIES.map((label, k) => ({
+        label,
+        values: layers.map((layer) => at(run.layers, k, layer)),
+        errors: layers.map((layer) => at(run.layers_se, k, layer)),
+      })),
+    }
+  }
+  return {
+    ...common,
+    kind: 'bars',
+    bars: layers.flatMap((layer) =>
+      LAYER_SERIES.map((series, k) => ({ label: String(layer), series, value: at(run.layers, k, layer), error: at(run.layers_se, k, layer) })),
+    ),
+  }
+}
+
 /** Each layer's whole attention and MLP output: two bars per layer, either side of zero. */
 function LayerBars({ run }: { run: AttributionRun }) {
   const colors = useLabColors()
@@ -50,10 +80,7 @@ function LayerBars({ run }: { run: AttributionRun }) {
   const left = 34
   const half = (width - left - 8) / 2
   const zero = left + half
-  const series = [
-    { name: 'Attention', color: colors.series[0], values: run.layers[0], errors: run.layers_se[0] },
-    { name: 'MLP', color: colors.series[1], values: run.layers[1], errors: run.layers_se[1] },
-  ]
+  const series = LAYER_SERIES.map((name, k) => ({ name, color: colors.series[k], values: run.layers[k], errors: run.layers_se[k] }))
   const labelEvery = Math.max(1, Math.ceil(layers / (layers * rowH / 13)))
   return (
     <div>
@@ -197,6 +224,7 @@ export function SweepView({ lab }: { lab: AttributionLab }) {
         <section className="pl-panel">
           <div className="pl-card-title">
             <h3 title="Estimated effect of patching a layer's whole attention or MLP output, mean over pairs">Layers</h3>
+            <FigureExport filename={`attribution-layers-${run.model}`} figure={() => layersFigure(run, `Attribution patching, layers: ${name}`, unit)} />
           </div>
           <LayerBars run={run} />
         </section>
@@ -207,12 +235,14 @@ export function SweepView({ lab }: { lab: AttributionLab }) {
           <h3 title={KIND_TITLES[lab.sites]}>By position</h3>
           <FigureExport
             filename={`attribution-${lab.sites}-${run.model}`}
+            disabled={!scope || grid.length === 0}
             figure={() => ({
               kind: 'heatmap',
               title: `Attribution patching, ${KIND_LABELS[lab.sites].toLowerCase()}: ${name} (${scopeLabel})`,
               values: grid,
               row_labels: grid.map((_, layer) => String(layer)),
               column_labels: columnLabels,
+              marked_columns: (scope?.changed ?? []).flatMap((changed, p) => (changed && p < (grid[0]?.length ?? 0) ? [p] : [])),
               x_label: 'Position',
               y_label: 'Layer',
               value_label: `Estimated effect (${unit})`,

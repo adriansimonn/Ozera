@@ -10,7 +10,7 @@ import { ABLATION_METHODS } from '../../types/attribution'
 import { Findings, Placeholder, RunBar, type Finding } from '../lab/chartKit'
 import { useElementWidth, useLabColors } from '../lab/labTheme'
 import { METHOD_LABELS, METHOD_TITLES, componentName, effect, effectUnit, estimateText, headName } from './attributionUtils'
-import { FigureExport } from './FigureExport'
+import { FigureExport } from '../export/FigureExport'
 
 const QUICK_HEADS = 5
 
@@ -142,7 +142,7 @@ function Result({ lab, response, runId }: { lab: AttributionLab; response: Ablat
                   const mean = r.random.length ? r.random.reduce((a, b) => a + b, 0) / r.random.length : null
                   return [
                     { label: `${METHOD_LABELS[m]}: chosen`, value: r.value, error: r.se },
-                    ...(mean != null ? [{ label: `${METHOD_LABELS[m]}: random`, value: mean, marks: r.random }] : []),
+                    ...(mean != null ? [{ label: `${METHOD_LABELS[m]}: random`, value: mean, marks: r.random, muted: true }] : []),
                   ]
                 }),
               })}

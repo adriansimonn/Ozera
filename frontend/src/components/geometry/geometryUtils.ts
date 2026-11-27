@@ -1,6 +1,6 @@
 /**
  * Pure helpers for the Geometry Lab: value colors, cosine matrices, picking a layer, labels,
- * chart paths, and encoding coordinates to send back for comparisons.
+ * chart paths, the 3D scenes' view, and encoding coordinates to send back for comparisons.
  */
 
 import type { LabColors } from '../lab/labTheme'
@@ -235,21 +235,37 @@ export function encodeWire(values: number[][] | number[][][], shape: number[]): 
   return { encoding: 'base64_float32', values: btoa(binary), shape }
 }
 
-/** Save an on-screen SVG chart as a standalone .svg file (its fills and strokes are attributes). */
-export function downloadSvg(svg: SVGSVGElement, filename: string, background: string): void {
-  const clone = svg.cloneNode(true) as SVGSVGElement
-  clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg')
-  clone.setAttribute('font-family', 'system-ui, -apple-system, "Segoe UI", sans-serif')
-  const rect = document.createElementNS('http://www.w3.org/2000/svg', 'rect')
-  rect.setAttribute('width', '100%')
-  rect.setAttribute('height', '100%')
-  rect.setAttribute('fill', background)
-  clone.insertBefore(rect, clone.firstChild)
-  const blob = new Blob([new XMLSerializer().serializeToString(clone)], { type: 'image/svg+xml' })
-  const url = URL.createObjectURL(blob)
-  const a = document.createElement('a')
-  a.href = url
-  a.download = filename
-  a.click()
-  URL.revokeObjectURL(url)
+/**
+ * How far from the origin a plane of two components shows: the class means with room to spare,
+ * and most examples (a few far ones may fall outside).
+ */
+export function planeExtent(means: number[][], points: number[][], a: number, b: number): number {
+  const meanExtent = Math.max(...means.flatMap((m) => [Math.abs(m[a] ?? 0), Math.abs(m[b] ?? 0)]), 1e-6) * 1.2
+  const pointExtents = points.flatMap((p) => [Math.abs(p[a]), Math.abs(p[b])]).sort((x, y) => x - y)
+  const pointExtent = pointExtents.length ? pointExtents[Math.floor(pointExtents.length * 0.97)] * 1.05 : 0
+  return Math.max(meanExtent, pointExtent)
+}
+
+// 3D scenes
+
+/** Where the 3D scenes' camera starts (it looks at the origin, PC2 up) */
+export const SCENE_CAMERA: [number, number, number] = [1.55, 1.15, 1.95]
+
+/** A view of a scene as a figure takes it: Matplotlib's elevation and azimuth in degrees */
+export interface SceneView {
+  elev: number
+  azim: number
+}
+
+/**
+ * The view from a camera at `eye` looking at `target`, with PC1–3 as x, y, z: the elevation
+ * above the PC1–PC2 plane and the azimuth within it (Matplotlib's convention, z up).
+ */
+export function sceneView(eye: number[], target: number[] = [0, 0, 0]): SceneView {
+  const [dx, dy, dz] = [0, 1, 2].map((i) => (eye[i] ?? 0) - (target[i] ?? 0))
+  const round = (degrees: number) => Math.round(degrees * 10) / 10
+  return {
+    elev: round((Math.atan2(dz, Math.hypot(dx, dy)) * 180) / Math.PI),
+    azim: round((Math.atan2(dy, dx) * 180) / Math.PI),
+  }
 }

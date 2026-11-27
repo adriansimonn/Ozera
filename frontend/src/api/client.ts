@@ -147,7 +147,7 @@ import type {
   ChatInfo,
 } from '../types/assistant'
 import type {
-  PresetInfo,
+  ExportPreset,
   AttentionHeatmapExportRequest,
   MultiHeadHeatmapExportRequest,
   LogitAttributionExportRequest,
@@ -1991,15 +1991,11 @@ class OzeraAPIClient {
   // ============= Figure Export =============
 
   /**
-   * Get available publication presets.
+   * The venue presets a figure can be exported for, in the order they're offered.
    */
-  async getExportPresets(): Promise<Record<string, PresetInfo>> {
+  async getExportPresets(): Promise<ExportPreset[]> {
     const response = await fetchWithTimeout(`${this.baseUrl}/export/presets`)
-
-    if (!response.ok) {
-      throw new Error(`Failed to get export presets: ${response.statusText}`)
-    }
-
+    if (!response.ok) throw await responseError(response, 'Failed to load the export presets')
     return response.json()
   }
 
@@ -2092,7 +2088,7 @@ class OzeraAPIClient {
   }
 
   /**
-   * Export a chart's data as a publication-ready figure (the Attribution, Circuit Tracing and Model Diff pages' charts).
+   * Export a chart's data as a publication-ready figure (every lab's charts).
    * Returns the file as a Blob for download.
    */
   async exportDataFigure(request: DataFigureRequest): Promise<Blob> {

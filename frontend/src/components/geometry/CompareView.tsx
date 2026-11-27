@@ -6,16 +6,17 @@
  * each other. Computed on the backend's CPU from the runs' coordinates (free).
  */
 
-import { useEffect, useMemo, useRef, useState, type PointerEvent } from 'react'
-import { Download } from 'lucide-react'
+import { useEffect, useMemo, useState, type PointerEvent } from 'react'
 import { apiClient } from '../../api/client'
 import type { GeometryLab, StoredRun } from '../../hooks/useGeometryLab'
 import type { CompareResult, GeometryRun } from '../../types/geometry'
 import { Dropdown } from '../common/Dropdown'
 import { Spinner } from '../common/Spinner'
+import { FigureExport } from '../export/FigureExport'
 import { ChartTooltip, Findings, Placeholder, Segmented, StatTiles, type Finding } from '../lab/chartKit'
 import { pointerIn, useElementWidth, useLabColors } from '../lab/labTheme'
-import { closedPath, downloadSvg, encodeWire, formatValue, layerName, linePath, positionLabel, sameValues, valueColors } from './geometryUtils'
+import { compareFigure, figureName, overlayFigure } from './geometryFigures'
+import { closedPath, encodeWire, formatValue, layerName, linePath, positionLabel, sameValues, valueColors } from './geometryUtils'
 import { useAssistantPage } from '../../hooks/useAssistantPage'
 import { comparePart } from '../assistant/pages/geometry'
 
@@ -129,6 +130,9 @@ function CompareBody({ lab, run, runId }: { lab: GeometryLab; run: GeometryRun; 
     await lab.rerunOn(sibling)
   }
   const runOptions = candidates.map((r) => ({ value: String(r.id), label: r.id === runId ? `${r.label} (this run)` : r.label }))
+  const model = lab.modelName(run.model)
+  const otherModel = lab.modelName(other.run.model)
+  const versus = other.run.model !== run.model ? ['vs', other.run.model] : []
 
   return (
     <div className="gl-compare">
@@ -203,11 +207,23 @@ function CompareBody({ lab, run, runId }: { lab: GeometryLab; run: GeometryRun; 
           <section className="pl-panel">
             <div className="pl-card-title">
               <h3>By layer of the other run</h3>
+              <FigureExport
+                filename={figureName(run.concept.name, 'alignment', layerName(position), run.model, ...versus)}
+                figure={() => compareFigure(result, `Alignment of ${layerName(position).toLowerCase()}: ${run.concept.name} · ${model}`, otherModel)}
+              />
             </div>
             <CompareChart result={result} positions={other.run.num_layers + 1} selected={at} onSelect={setOverlayAt} />
           </section>
           <section className="pl-panel">
-            <Overlay result={result} run={run} fills={fills} labelA={`${layerName(position)} (aligned)`} labelB={layerName(at)} />
+            <Overlay
+              result={result}
+              run={run}
+              fills={fills}
+              labelA={`${layerName(position)} (aligned)`}
+              labelB={layerName(at)}
+              title={`Overlay: ${run.concept.name} · ${model}${versus.length ? ` onto ${otherModel}` : ''}`}
+              filename={figureName(run.concept.name, 'overlay', layerName(position), 'on', layerName(at), run.model, ...versus)}
+            />
           </section>
         </div>
       )}
@@ -333,10 +349,25 @@ function CompareChart({ result, positions, selected, onSelect }: { result: Compa
   )
 }
 
-function Overlay({ result, run, fills, labelA, labelB }: { result: CompareResult; run: GeometryRun; fills: string[]; labelA: string; labelB: string }) {
+function Overlay({
+  result,
+  run,
+  fills,
+  labelA,
+  labelB,
+  title,
+  filename,
+}: {
+  result: CompareResult
+  run: GeometryRun
+  fills: string[]
+  labelA: string
+  labelB: string
+  title: string
+  filename: string
+}) {
   const colors = useLabColors()
   const { ref, width } = useElementWidth<HTMLDivElement>(420)
-  const svgRef = useRef<SVGSVGElement>(null)
   const [hover, setHover] = useState<{ v: number; which: 'a' | 'b'; px: number; py: number } | null>(null)
   const { a, b } = result.overlay
   const k = b.length
@@ -371,17 +402,9 @@ function Overlay({ result, run, fills, labelA, labelB }: { result: CompareResult
     <div ref={ref} className="pl-chart">
       <div className="pl-card-title">
         <h3 title="Both on the other run's top two components; this run's class means rotated and scaled onto them">Overlay</h3>
-        <button
-          type="button"
-          className="pl-icon-button"
-          title="Download SVG"
-          aria-label="Download SVG"
-          onClick={() => svgRef.current && downloadSvg(svgRef.current, `${run.concept.name}-overlay.svg`.replace(/[^\w.-]+/g, '_'), colors.surface)}
-        >
-          <Download className="pl-icon" />
-        </button>
+        <FigureExport filename={filename} figure={() => overlayFigure(result, run.concept, title, labelA, labelB)} />
       </div>
-      <svg ref={svgRef} width={width} height={PLANE_HEIGHT} role="img" aria-label={`${labelA} aligned onto ${labelB}`}>
+      <svg width={width} height={PLANE_HEIGHT} role="img" aria-label={`${labelA} aligned onto ${labelB}`}>
         <rect x={PLANE_MARGIN.left} y={PLANE_MARGIN.top} width={innerW} height={innerH} fill="none" stroke={colors.grid} />
         {b.map((p, v) => (
           <line key={v} x1={px(a[v][0])} y1={py(a[v][1])} x2={px(p[0])} y2={py(p[1])} stroke={colors.baseline} strokeWidth={1} />

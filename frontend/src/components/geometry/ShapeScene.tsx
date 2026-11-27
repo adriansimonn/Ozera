@@ -7,10 +7,11 @@
  * only when the data, the camera or the hover changes.
  */
 
-import { useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useLayoutEffect, useMemo, useRef, useState, type ElementRef, type MutableRefObject } from 'react'
 import * as THREE from 'three'
 import { Canvas, createPointerEvents, useThree, type ThreeEvent } from '@react-three/fiber'
 import { Html, Line, OrbitControls } from '@react-three/drei'
+import { SCENE_CAMERA, sceneView, type SceneView } from './geometryUtils'
 
 // The page's CSS zoom (index.css) scales bounding boxes and offsetX/Y but not layout sizes, so
 // the canvas is sized from layout (offsetSize) and picks by the pointer's fraction of its box
@@ -47,6 +48,8 @@ export interface ShapeSceneProps {
   muted: string
   surface: string
   height?: number
+  /** Kept up to date with the camera's view as it moves (for a figure of what the scene shows) */
+  view?: MutableRefObject<SceneView | null>
 }
 
 // Values labeled at most (every nth value beyond this)
@@ -125,7 +128,13 @@ export default function ShapeScene({
   muted,
   surface,
   height = 380,
+  view,
 }: ShapeSceneProps) {
+  const controls = useRef<ElementRef<typeof OrbitControls>>(null)
+  // A new scene's camera starts where every scene's does
+  useLayoutEffect(() => {
+    if (view) view.current = sceneView(SCENE_CAMERA)
+  }, [view])
   const [hoverPoint, setHoverPoint] = useState<number | null>(null)
   const [hoverMean, setHoverMean] = useState<number | null>(null)
   const k = means.length
@@ -143,7 +152,7 @@ export default function ShapeScene({
 
   return (
     <div style={{ height, position: 'relative', cursor: hoverPoint != null || hoverMean != null ? 'pointer' : 'grab' }}>
-      <Canvas frameloop="demand" dpr={[1, 2]} resize={CANVAS_RESIZE} events={zoomAwareEvents} camera={{ position: [1.55, 1.15, 1.95], fov: 45, near: 0.01, far: 100 }}>
+      <Canvas frameloop="demand" dpr={[1, 2]} resize={CANVAS_RESIZE} events={zoomAwareEvents} camera={{ position: SCENE_CAMERA, fov: 45, near: 0.01, far: 100 }}>
         <ambientLight intensity={0.85} />
         <directionalLight position={[3, 5, 4]} intensity={0.7} />
 
@@ -198,7 +207,18 @@ export default function ShapeScene({
           </Html>
         )}
 
-        <OrbitControls makeDefault enableDamping dampingFactor={0.12} minDistance={0.8} maxDistance={20} />
+        <OrbitControls
+          ref={controls}
+          makeDefault
+          enableDamping
+          dampingFactor={0.12}
+          minDistance={0.8}
+          maxDistance={20}
+          onChange={() => {
+            const c = controls.current
+            if (view && c) view.current = sceneView(c.object.position.toArray(), c.target.toArray())
+          }}
+        />
       </Canvas>
       <style>{`
         .gl-scene-tip {

@@ -94,8 +94,8 @@ PAGES: dict[str, Page] = {
         Control("generate_button", "Generate", "action", "reads Generate + Visualize in visualize mode"),
         Control(
             "export_button", "Export figure", "action",
-            "attention, lens and attribution views: the download icon; its dialog exports the view as PNG, PDF or SVG with a "
-            "preset (NeurIPS, ICLR, ICML, Nature or presentation)",
+            "attention, lens and attribution views: the download icon; its dialog exports the view as a figure (PNG, PDF, SVG or "
+            "TIFF) at a venue's width and type (conferences, journals, slides)",
         ),
     )),
     "training": Page("training", "/training", "Custom Models", True, (

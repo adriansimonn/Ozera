@@ -8,15 +8,16 @@
  * prompt gives for any value. Results are kept per run.
  */
 
-import { useEffect, useMemo, useRef, useState, type PointerEvent, type ReactNode } from 'react'
-import { Download } from 'lucide-react'
+import { useEffect, useMemo, useState, type PointerEvent, type ReactNode } from 'react'
 import { apiClient } from '../../api/client'
 import { runConceptSpec, type GeometryLab } from '../../hooks/useGeometryLab'
 import type { GeometryRun, PerPosition, SteerEstimate, SteerMethodId, SteerMethodResult, SteerRequest, SteerResult, TopToken } from '../../types/geometry'
 import { Dropdown } from '../common/Dropdown'
+import { FigureExport } from '../export/FigureExport'
 import { ChartTooltip, Findings, Placeholder, RunBar, Segmented, StatTiles, type Finding, type Tile, type TooltipRow } from '../lab/chartKit'
 import { pointerIn, useElementWidth, useLabColors } from '../lab/labTheme'
-import { READ_LABELS, downloadSvg, formatPercent, formatValue, layerName, linePath, sequentialColor, valueColors } from './geometryUtils'
+import { atLayer, figureName, pathFigure, probFigure, stepFigure } from './geometryFigures'
+import { READ_LABELS, formatPercent, formatValue, layerName, linePath, sequentialColor, valueColors } from './geometryUtils'
 import { useAssistantPage } from '../../hooks/useAssistantPage'
 import { steerPart } from '../assistant/pages/geometry'
 
@@ -391,7 +392,7 @@ function SteerBody({ lab, run, result, onResult }: { lab: GeometryLab; run: Geom
         {error && <div className="pl-error-note">{error}</div>}
       </section>
 
-      {result && <SteerResults run={run} result={result} running={running} />}
+      {result && <SteerResults run={run} result={result} running={running} model={lab.modelName(result.model)} />}
 
       <style>{`
         .geometry-lab .gl-value-pick { min-width: 150px; }
@@ -404,7 +405,7 @@ function SteerBody({ lab, run, result, onResult }: { lab: GeometryLab; run: Geom
   )
 }
 
-function SteerResults({ run, result, running }: { run: GeometryRun; result: SteerResult; running: boolean }) {
+function SteerResults({ run, result, running, model }: { run: GeometryRun; result: SteerResult; running: boolean; model: string }) {
   const colors = useLabColors()
   const fills = useMemo(() => valueColors(run.concept, colors), [run, colors])
   const { values, methods, reference } = result
@@ -459,7 +460,11 @@ function SteerResults({ run, result, running }: { run: GeometryRun; result: Stee
     ],
     extra: <div className="pl-tooltip-text" style={{ marginTop: '0.3rem', whiteSpace: 'normal' }}>Top: {topText(reference.top[i])}</div>,
   })
-  const base = `${run.concept.name}-${result.model}-${layerName(result.position)}-${values[result.source]}-${values[result.target]}`.replace(/[^\w.-]+/g, '_')
+  // Figures' filenames and titles: what, the walk, where, the concept and model
+  const fileName = (what: string) => figureName(run.concept.name, what, values[result.source], values[result.target], layerName(result.position), result.model)
+  const titled = (what: string) => `${what} ${atLayer(result.position)}: ${run.concept.name} · ${model}`
+  const hellingerTop = Math.min(1, Math.max(0.1, Math.ceil(Math.max(...nonNull(methods.manifold.hellinger), ...nonNull(methods.linear.hellinger), spread ?? 0) * 12) / 10))
+  const curves = (key: 'mass' | 'hellinger') => METHODS.map(({ id, label }) => ({ key: id, label, values: methods[id][key], color: methodColor[id] }))
 
   return (
     <div style={{ opacity: running ? 0.55 : 1 }} aria-busy={running}>
@@ -496,7 +501,8 @@ function SteerResults({ run, result, running }: { run: GeometryRun; result: Stee
               probs={methods[id].probs}
               largest={largest}
               info={stepInfo(id)}
-              filename={`${base}-${id}`}
+              filename={fileName(`steer-${id}`)}
+              figureTitle={titled(`${label} steering`)}
               ariaLabel={`${label} steering: probability of each value's token at each step`}
             />
           </section>
@@ -507,10 +513,23 @@ function SteerResults({ run, result, running }: { run: GeometryRun; result: Stee
         <section className="pl-panel">
           <div className="pl-card-title">
             <h3 title="Total probability on the values' tokens at each step">Value mass</h3>
+            <FigureExport
+              filename={fileName('steer-mass')}
+              figure={() =>
+                stepFigure(
+                  result,
+                  titled('Value mass'),
+                  "Probability on the values' tokens",
+                  curves('mass'),
+                  unsteeredMass != null ? { label: `Unsteered (${formatPercent(unsteeredMass)})`, value: unsteeredMass } : null,
+                  1,
+                )
+              }
+            />
           </div>
           <StepChart
             result={result}
-            series={METHODS.map(({ id, label }) => ({ key: id, label, values: methods[id].mass, color: methodColor[id] }))}
+            series={curves('mass')}
             refs={unsteeredMass != null ? [{ value: unsteeredMass, label: `unsteered ${formatPercent(unsteeredMass)}` }] : []}
             format={formatPercent}
             top={1}
@@ -519,17 +538,30 @@ function SteerResults({ run, result, running }: { run: GeometryRun; result: Stee
             <h3 title="Hellinger distance from each step's next-token distribution to the nearest one the unedited prompt gives for any value">
               Hellinger to nearest value
             </h3>
+            <FigureExport
+              filename={fileName('steer-hellinger')}
+              figure={() =>
+                stepFigure(
+                  result,
+                  titled('Hellinger distance'),
+                  'Hellinger distance to the nearest value',
+                  curves('hellinger'),
+                  spread != null ? { label: `Values ${formatValue(spread)} apart`, value: spread } : null,
+                  hellingerTop,
+                )
+              }
+            />
           </div>
           <StepChart
             result={result}
-            series={METHODS.map(({ id, label }) => ({ key: id, label, values: methods[id].hellinger, color: methodColor[id] }))}
+            series={curves('hellinger')}
             refs={spread != null ? [{ value: spread, label: `values ${formatValue(spread)} apart` }] : []}
             format={(v) => formatValue(v)}
-            top={Math.min(1, Math.max(0.1, Math.ceil(Math.max(...nonNull(methods.manifold.hellinger), ...nonNull(methods.linear.hellinger), spread ?? 0) * 12) / 10))}
+            top={hellingerTop}
           />
         </section>
         <section className="pl-panel">
-          <PathPlane run={run} result={result} fills={fills} methodColor={methodColor} filename={`${base}-path`} />
+          <PathPlane run={run} result={result} fills={fills} methodColor={methodColor} filename={fileName('steer-path')} figureTitle={titled('Steering path')} />
         </section>
       </div>
 
@@ -542,7 +574,8 @@ function SteerResults({ run, result, running }: { run: GeometryRun; result: Stee
           probs={reference.probs}
           largest={largest}
           info={referenceInfo}
-          filename={`${base}-unsteered`}
+          filename={figureName(run.concept.name, 'steer-unsteered', result.model)}
+          figureTitle={`Unsteered: ${run.concept.name} · ${model}`}
           ariaLabel="Unsteered: probability of each value's token with the prompt filled with each value"
           rowAxis="Prompt value"
         />
@@ -574,6 +607,7 @@ function ProbHeatmap({
   largest,
   info,
   filename,
+  figureTitle,
   ariaLabel,
   rowAxis = 'Step',
 }: {
@@ -586,12 +620,12 @@ function ProbHeatmap({
   largest: number
   info: (row: number) => { title: string; rows: TooltipRow[]; extra: ReactNode }
   filename: string
+  figureTitle: string
   ariaLabel: string
   rowAxis?: string
 }) {
   const colors = useLabColors()
   const { ref, width } = useElementWidth<HTMLDivElement>(420)
-  const svgRef = useRef<SVGSVGElement>(null)
   const [hover, setHover] = useState<{ i: number; j: number; px: number; py: number } | null>(null)
   const rows = probs.length
   const cols = columns.length
@@ -629,18 +663,10 @@ function ProbHeatmap({
           {color && <span className="pl-legend-line" style={{ background: color, display: 'inline-block' }} />}
           {title}
         </h3>
-        <button
-          type="button"
-          className="pl-icon-button"
-          title="Download SVG"
-          aria-label="Download SVG"
-          onClick={() => svgRef.current && downloadSvg(svgRef.current, `${filename}.svg`, colors.surface)}
-        >
-          <Download className="pl-icon" />
-        </button>
+        <FigureExport filename={filename} figure={() => probFigure(figureTitle, probs, rowLabels, columns, largest, rowAxis)} />
       </div>
       <div ref={ref} className="pl-chart">
-        <svg ref={svgRef} width={width} height={height} role="img" aria-label={ariaLabel}>
+        <svg width={width} height={height} role="img" aria-label={ariaLabel}>
           <g transform={`translate(${HEAT_MARGIN.left},${HEAT_MARGIN.top})`}>
             {probs.map((row, i) =>
               row.map((v, j) => (
@@ -821,16 +847,17 @@ function PathPlane({
   fills,
   methodColor,
   filename,
+  figureTitle,
 }: {
   run: GeometryRun
   result: SteerResult
   fills: string[]
   methodColor: Record<SteerMethodId, string>
   filename: string
+  figureTitle: string
 }) {
   const colors = useLabColors()
   const { ref, width } = useElementWidth<HTMLDivElement>(420)
-  const svgRef = useRef<SVGSVGElement>(null)
   const [hover, setHover] = useState<{ target: PlaneTarget; px: number; py: number } | null>(null)
   const values = result.values
   const k = values.length
@@ -907,17 +934,9 @@ function PathPlane({
         <h3 title="The class means and the edited activations on the class means' top two components (the Shape view's plane at this layer)">
           Path · PC1 × PC2
         </h3>
-        <button
-          type="button"
-          className="pl-icon-button"
-          title="Download SVG"
-          aria-label="Download SVG"
-          onClick={() => svgRef.current && downloadSvg(svgRef.current, `${filename}.svg`, colors.surface)}
-        >
-          <Download className="pl-icon" />
-        </button>
+        <FigureExport filename={filename} figure={() => pathFigure(result, run.concept, plot, figureTitle)} />
       </div>
-      <svg ref={svgRef} width={width} height={PLANE_HEIGHT} role="img" aria-label={`The walk from ${values[result.source]} to ${values[result.target]} on the class means' top two components`}>
+      <svg width={width} height={PLANE_HEIGHT} role="img" aria-label={`The walk from ${values[result.source]} to ${values[result.target]} on the class means' top two components`}>
         <rect x={PLANE_MARGIN.left} y={PLANE_MARGIN.top} width={innerW} height={innerH} fill="none" stroke={colors.grid} />
         <path d={path(plot.curve)} fill="none" stroke={colors.text} strokeWidth={1.25} opacity={0.35} />
         {plot.eval.map((p, v) => (

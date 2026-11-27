@@ -4,12 +4,14 @@
  */
 
 import { useState } from 'react'
+import type { DataFigureRequest } from '../../types/export'
 import type { Pooling, ProbeMethod, ProbeRunResult, SavedProbe } from '../../types/probes'
 import { apiClient } from '../../api/client'
 import { Dropdown } from '../common/Dropdown'
+import { FigureExport } from '../export/FigureExport'
 import { Placeholder, RunBar } from '../lab/chartKit'
 import { divergingColor, inkOn, useLabColors } from '../lab/labTheme'
-import { METHOD_SHORT, POOLING_LABELS, formatScore, inlineProbe } from './probeUtils'
+import { METHOD_SHORT, POOLING_LABELS, fit, formatScore, inlineProbe, scoreAxisLabel } from './probeUtils'
 import { useAssistantPage } from '../../hooks/useAssistantPage'
 import { scorePart, type ScoredResult } from '../assistant/pages/probes'
 
@@ -117,10 +119,34 @@ export function TokenHeatmap({
   const result = view?.response.results[0]
   const scale = result ? view!.scale || Math.max(...result.scores.map(Math.abs), 1e-6) : 1
 
+  // Tokens the probe doesn't pool over are left bare (faded here)
+  const figure = (): DataFigureRequest => {
+    const tokens = result?.tokens ?? []
+    const inSpan = (i: number) => result != null && i >= result.span[0] && i < result.span[1]
+    return {
+      kind: 'tokens',
+      title: result && view ? fit(`Token scores, pooled ${formatScore(result.score)} (${view.labelNames[result.score > 0 ? 1 : 0]}): ${view.description}`, 200) : '',
+      value_label: view ? scoreAxisLabel(view.labelNames) : 'Probe score',
+      diverging: true,
+      vmin: -scale,
+      vmax: scale,
+      texts: tokens.length
+        ? [{ tokens, values: tokens.map((_, i) => (inSpan(i) && Number.isFinite(result!.scores[i]) ? result!.scores[i] : null)) }]
+        : [],
+    }
+  }
+
   return (
     <div className="pl-heatmap">
       <div className="pl-card-title">
         <h3>Token heatmap</h3>
+        {result && view && (
+          <FigureExport
+            filename={`probe-tokens-${view.response.pooling}-${view.response.model}-${view.response.layer}`}
+            figure={figure}
+            disabled={result.tokens.length === 0}
+          />
+        )}
       </div>
 
       {options.length === 0 ? (

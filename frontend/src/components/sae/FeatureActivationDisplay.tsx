@@ -10,6 +10,13 @@ import { sequentialScale } from '../../styles/appTheme'
 import { MONO } from '../home/homeKit'
 import { pointerIn } from '../lab/labTheme'
 import type { FeatureLabels } from '../../hooks/useFeatureLabels'
+import { FigureExport } from '../export/FigureExport'
+import type { DataFigureRequest } from '../../types/export'
+import type { SaeFigureName } from './saeFigureName'
+
+// The most columns an exported heatmap takes (the export endpoint's MAX_FIGURE_COLUMNS)
+const FIGURE_COLUMNS = 400
+
 interface FeatureActivation {
   feature_idx: number
   activation_value: number
@@ -44,6 +51,8 @@ interface FeatureActivationDisplayProps {
   className?: string
   /** Autointerp labels of the features shown */
   labels?: FeatureLabels
+  /** The SAE, for an exported figure's title and file name (no export without it) */
+  figureName?: SaeFigureName | null
 }
 
 interface SelectedCell {
@@ -67,6 +76,7 @@ export function FeatureActivationDisplay({
   showTopK = 50,
   className = '',
   labels,
+  figureName,
 }: FeatureActivationDisplayProps) {
   const tc = useThemeColors()
   const svgRef = useRef<SVGSVGElement>(null)
@@ -81,6 +91,8 @@ export function FeatureActivationDisplay({
     () => activations.most_active_features.slice(0, showTopK),
     [activations.most_active_features, showTopK]
   )
+  const exportable = !!figureName && featuresToShow.length > 0 && activations.tokens.length > 0
+  const tooLong = activations.tokens.length > FIGURE_COLUMNS
 
   // Update dimensions based on container size
   useEffect(() => {
@@ -116,9 +128,7 @@ export function FeatureActivationDisplay({
     const numFeatures = featuresToShow.length
 
     // Extract data for selected features
-    const matrix = featuresToShow.map(featIdx =>
-      activations.feature_activation_matrix.map(pos => pos[featIdx] || 0)
-    )
+    const matrix = featureRows(activations, featuresToShow)
 
     // Create scales
     const xScale = d3.scaleBand()
@@ -253,10 +263,10 @@ export function FeatureActivationDisplay({
       .attr('fill', tc.textMuted)
       .text('Feature index')
 
-    // Add color legend
+    // Add color legend (left of the export button when there is one)
     const legendWidth = 150
     const legendHeight = 8
-    const legendX = dimensions.width - legendWidth - 30
+    const legendX = dimensions.width - legendWidth - 30 - (exportable ? 40 : 0)
     const legendY = 20
 
     const legendScale = d3.scaleLinear()
@@ -298,7 +308,7 @@ export function FeatureActivationDisplay({
       .selectAll('text')
       .attr('fill', tc.textMuted)
 
-  }, [activations, featuresToShow, selectedCell, dimensions, tc.text, tc.textMuted, tc.border, tc.borderStrong, tc.mark, tc.isLight])
+  }, [activations, featuresToShow, selectedCell, dimensions, exportable, tc.text, tc.textMuted, tc.border, tc.borderStrong, tc.mark, tc.isLight])
 
   // Tooltip positioning
   const getTooltipStyle = () => {
@@ -342,11 +352,23 @@ export function FeatureActivationDisplay({
         </div>
       </div>
 
-      <svg
-        ref={svgRef}
-        width="100%"
-        height={dimensions.height}
-      />
+      <div className="fad-chart">
+        <svg
+          ref={svgRef}
+          width="100%"
+          height={dimensions.height}
+        />
+        {exportable && figureName && (
+          <div className="fad-export">
+            <FigureExport
+              filename={`sae-activations-${figureName.file}`}
+              disabled={tooLong}
+              label={tooLong ? `Export figure (${FIGURE_COLUMNS} tokens at most)` : undefined}
+              figure={() => activationFigure(activations, featuresToShow, figureName)}
+            />
+          </div>
+        )}
+      </div>
 
       {hoveredCell && (
         <div
@@ -392,7 +414,39 @@ export function FeatureActivationDisplay({
           letter-spacing: -0.02em;
           line-height: 1.2;
         }
+        /* The export button sits in the chart's top right, level with the color legend */
+        .feature-activation-display .fad-chart {
+          position: relative;
+        }
+        .feature-activation-display .fad-export {
+          position: absolute;
+          top: 10px;
+          right: 24px;
+        }
       `}</style>
     </div>
   )
+}
+
+/** Each shown feature's activation at every position. */
+function featureRows(activations: SequenceFeatureActivations, features: number[]): number[][] {
+  return features.map((f) => (activations.feature_activation_matrix ?? []).map((pos) => pos?.[f] || 0))
+}
+
+/** The heatmap as shown: features by token, below zero drawn as zero, from zero to the largest. */
+function activationFigure(activations: SequenceFeatureActivations, features: number[], name: SaeFigureName): DataFigureRequest {
+  const values = featureRows(activations, features).map((row) => row.map((v) => Math.max(0, v)))
+  return {
+    kind: 'heatmap',
+    title: `Feature activations: ${name.title}`,
+    values,
+    row_labels: features.map((f) => `F${f}`),
+    column_labels: (values[0] ?? []).map((_, p) => activations.tokens[p] ?? ''),
+    x_label: 'Token position',
+    y_label: 'Feature index',
+    value_label: 'Activation',
+    diverging: false,
+    vmin: 0,
+    colormap: 'Oranges',
+  }
 }

@@ -8,7 +8,9 @@
 import { useMemo, useState, type PointerEvent } from 'react'
 import { useAutointerpSummary, type AutointerpAtlasRef } from '../../hooks/useAutointerp'
 import type { SummaryResponse } from '../../types/autointerp'
+import type { DataFigureRequest } from '../../types/export'
 import { Dropdown } from '../common/Dropdown'
+import { FigureExport } from '../export/FigureExport'
 import { ChartTooltip, Findings, Placeholder, StatTiles, type Finding, type Tile } from '../lab/chartKit'
 import { pointerIn, useElementWidth, useLabColors, type LabColors } from '../lab/labTheme'
 import { formatScore, modelName } from './labels'
@@ -128,6 +130,29 @@ function Histogram({ summary, colors }: { summary: SummaryResponse; colors: LabC
   )
 }
 
+/** The histogram as an exported figure: each set's share of its scores in every bin, in percent. */
+function scoreFigure(summary: SummaryResponse, name: { title: string }): DataFigureRequest {
+  const percent = (values: number[]) => shares(values).shares.map((s) => s * 100)
+  const pair =
+    summary.pairs.length > 1 && summary.explainer && summary.scorer
+      ? ` (${modelName(summary.explainer)} explains, ${modelName(summary.scorer)} scores)`
+      : ''
+  return {
+    kind: 'histogram',
+    title: `Autointerp scores: ${name.title}${pair}`,
+    edges: Array.from({ length: BINS + 1 }, (_, i) => i / BINS),
+    histograms: [
+      { label: `Features (${summary.scores.length})`, counts: percent(summary.scores) },
+      ...(summary.control_scores.length > 0
+        ? [{ label: `Random-direction controls (${summary.control_scores.length})`, counts: percent(summary.control_scores) }]
+        : []),
+    ],
+    references: [{ label: 'Chance', value: 0.5, axis: 'x' }],
+    x_label: 'Score',
+    y_label: 'Share (%)',
+  }
+}
+
 /** A bar with rounded top corners, anchored square to its baseline. */
 function roundedTop(x: number, y: number, w: number, h: number, r: number): string {
   const radius = Math.min(r, h)
@@ -154,7 +179,7 @@ function findings(summary: SummaryResponse): Finding[] {
   return out
 }
 
-export function ScoreSummary({ atlasRef }: { atlasRef: AutointerpAtlasRef }) {
+export function ScoreSummary({ atlasRef, figureName }: { atlasRef: AutointerpAtlasRef; figureName?: { title: string; file: string } }) {
   const colors = useLabColors()
   const [pair, setPair] = useState<{ explainer: string; scorer: string } | null>(null)
   const query = useAutointerpSummary(atlasRef, pair)
@@ -206,6 +231,11 @@ export function ScoreSummary({ atlasRef }: { atlasRef: AutointerpAtlasRef }) {
       )}
       <StatTiles tiles={tiles} />
       <Findings items={findings(summary)} />
+      {figureName && summary.scores.length > 0 && (
+        <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: '0.25rem' }}>
+          <FigureExport filename={`autointerp-scores-${figureName.file}`} figure={() => scoreFigure(summary, figureName)} />
+        </div>
+      )}
       <Histogram summary={summary} colors={colors} />
       {summary.bands.length > 0 && (
         <table className="pl-table ai-bands" style={{ marginTop: '1rem' }}>

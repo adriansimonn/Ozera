@@ -58,6 +58,8 @@ export default function DefaultProbesPage({ onShowPurchaseCredits }: ProbesPageP
 
       <LabKitStyles />
       <LabPageStyles />
+      {/* A chart header's controls next to its export button */}
+      <style>{`.probe-lab .pl-title-tools { display: flex; align-items: center; gap: 0.5rem; }`}</style>
     </div>
   )
 }

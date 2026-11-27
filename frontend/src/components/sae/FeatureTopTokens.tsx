@@ -7,6 +7,8 @@ import { useEffect, useRef, useState } from 'react'
 import * as d3 from 'd3'
 import { useThemeColors } from '../../hooks/useTheme'
 import { MONO } from '../home/homeKit'
+import { FigureExport } from '../export/FigureExport'
+import type { SaeFigureName } from './saeFigureName'
 
 interface TokenActivationExample {
   token: string
@@ -36,12 +38,15 @@ interface FeatureTopTokensProps {
   interpretation: FeatureInterpretation
   maxExamples?: number
   className?: string
+  /** The SAE, for an exported figure's title and file name (no export without it) */
+  figureName?: SaeFigureName | null
 }
 
 export function FeatureTopTokens({
   interpretation,
   maxExamples = 10,
   className = '',
+  figureName,
 }: FeatureTopTokensProps) {
   const tc = useThemeColors()
   const chartRef = useRef<SVGSVGElement>(null)
@@ -164,7 +169,22 @@ export function FeatureTopTokens({
       <div className="ftt-grid">
         {/* Token frequency chart */}
         <div>
-          <div className="ftt-label">Token distribution</div>
+          <div className="ftt-chart-head">
+            <div className="ftt-label">Token distribution</div>
+            {figureName && topTokens.length > 0 && (
+              <FigureExport
+                filename={`sae-tokens-F${interpretation.feature_idx}-${figureName.file}`}
+                figure={() => ({
+                  kind: 'bars',
+                  title: `Token distribution: feature ${interpretation.feature_idx} · ${figureName.title}`,
+                  bars: topTokens.map(([token, share]) => ({ label: token, value: share * 100 })),
+                  x_label: 'Share of top activations (%)',
+                  horizontal: true,
+                  show_values: true,
+                })}
+              />
+            )}
+          </div>
           <svg ref={chartRef} width="100%" height={Math.min(300, topTokens.length * 24 + 20)} />
         </div>
 
@@ -236,6 +256,20 @@ export function FeatureTopTokens({
         .feature-top-tokens .ftt-label {
           margin-bottom: 0.6rem;
           font-size: 0.85rem;
+        }
+        /* The chart's label with its export button, the row as tall as the label alone */
+        .feature-top-tokens .ftt-chart-head {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 0.75rem;
+          margin-bottom: 0.6rem;
+        }
+        .feature-top-tokens .ftt-chart-head .ftt-label {
+          margin-bottom: 0;
+        }
+        .feature-top-tokens .ftt-chart-head .oz-export-btn {
+          margin: -0.5rem 0;
         }
         .feature-top-tokens .ftt-stat-value {
           margin-top: 0.2rem;

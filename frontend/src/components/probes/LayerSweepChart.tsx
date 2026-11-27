@@ -5,16 +5,22 @@
  */
 
 import { useState, type KeyboardEvent, type PointerEvent } from 'react'
+import type { DataFigureRequest } from '../../types/export'
 import { PROBE_METHODS, type PerPosition, type Pooling, type ProbeMethod, type ProbeRunResult } from '../../types/probes'
+import { FigureExport } from '../export/FigureExport'
 import { ChartTooltip, Segmented, type TooltipRow } from '../lab/chartKit'
 import { pointerIn, useElementWidth, useLabColors } from '../lab/labTheme'
 import {
   METHOD_LABELS,
   METHOD_SHORT,
+  POOLING_LABELS,
+  anyValue,
+  fit,
   formatMetric,
   formatPercent,
   metricKey,
   metricValues,
+  perPosition,
   positionLabel,
   type EvalSet,
   type SweepMetric,
@@ -102,21 +108,50 @@ export function LayerSweepChart({ run, pooling, method, metric, evalSet, positio
     ...(control ? [{ key: colors.baseline, label: `control (${METHOD_SHORT[method]})`, value: formatMetric(control[i]) }] : []),
   ]
 
+  // The embeddings line is left out: it's the methods' first point, and a second gray reference reads like chance
+  const figure = (): DataFigureRequest => {
+    const shown = `${evalSet === 'test' ? 'Test' : 'OOD'} ${metric === 'auroc' ? 'AUROC' : 'accuracy'}`
+    return {
+      kind: 'lines',
+      title: fit(`${shown} by layer (${POOLING_LABELS[pooling].toLowerCase()} pooling): ${run.dataset.name} · ${run.model}`, 200),
+      x_label: 'Layer',
+      y_label: shown,
+      column_labels: Array.from({ length: positions }, (_, i) => positionLabel(i)),
+      series: [
+        ...series.map((s) => ({ label: METHOD_LABELS[s.method], values: perPosition(s.values, positions) })),
+        ...(control ? [{ label: 'Control (shuffled labels)', values: perPosition(control, positions), style: 'dashed' as const }] : []),
+      ],
+      references: [
+        ...(chance != null ? [{ label: metric === 'auroc' ? 'Chance' : 'Majority class', value: chance }] : []),
+        { label: 'Selected layer', value: position, axis: 'x' as const },
+      ],
+      y_min: yMin,
+      y_max: yMax,
+    }
+  }
+
   return (
     <div className="pl-sweep" data-assist="probes.layer">
       <div className="pl-card-title">
         <h3>
           {metricName} by layer · {setName}
         </h3>
-        <Segmented
-          ariaLabel="Chart or table"
-          value={view}
-          onChange={setView}
-          options={[
-            { value: 'chart', label: 'Chart' },
-            { value: 'table', label: 'Table' },
-          ]}
-        />
+        <div className="pl-title-tools">
+          <Segmented
+            ariaLabel="Chart or table"
+            value={view}
+            onChange={setView}
+            options={[
+              { value: 'chart', label: 'Chart' },
+              { value: 'table', label: 'Table' },
+            ]}
+          />
+          <FigureExport
+            filename={`probe-sweep-${metric}-${evalSet}-${pooling}-${run.model}`}
+            figure={figure}
+            disabled={!anyValue(...series.map((s) => s.values))}
+          />
+        </div>
       </div>
 
       {view === 'chart' ? (

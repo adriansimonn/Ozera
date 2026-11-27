@@ -108,6 +108,12 @@ export function AutointerpView({ sae, onShowPurchaseCredits }: { sae: SaeRef | n
     )
   } else {
     const fileName = `autointerp-${atlas.model}-${atlas.corpus.id}-${atlas.sae_name}`.replace(/[^\w.-]+/g, '_')
+    // An exported figure's SAE and model (an Ozera SAE's name holds its model), and its file name
+    const saeName = atlas.sae_name ?? ''
+    const figureName = {
+      title: !saeName ? atlas.model : saeName.includes(atlas.model) ? saeName : `${saeName} · ${atlas.model}`,
+      file: `${atlas.model}-L${atlas.layer}-${atlas.corpus.id}`,
+    }
     body = (
       <>
         <div className="ai-head">
@@ -139,7 +145,7 @@ export function AutointerpView({ sae, onShowPurchaseCredits }: { sae: SaeRef | n
           <div hidden={view !== 'features'}>
             <ExplanationTable atlasRef={atlasRef} fileName={fileName} selected={feature} onSelect={openFeature} />
           </div>
-          <div hidden={view !== 'summary'}>{view === 'summary' || status.data?.explained ? <ScoreSummary atlasRef={atlasRef} /> : null}</div>
+          <div hidden={view !== 'summary'}>{view === 'summary' || status.data?.explained ? <ScoreSummary atlasRef={atlasRef} figureName={figureName} /> : null}</div>
           <div hidden={view !== 'feature'}>
             <FeatureView atlasRef={atlasRef} feature={feature} onFeature={setFeature} width={atlas.width} onShowPurchaseCredits={onShowPurchaseCredits} />
           </div>

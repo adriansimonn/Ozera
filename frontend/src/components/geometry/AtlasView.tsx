@@ -7,12 +7,13 @@
  * features and contexts, and opens a community in the Shape view as a concept.
  */
 
-import { lazy, Suspense, useEffect, useMemo, useRef, useState, type PointerEvent } from 'react'
-import { Download,  X } from 'lucide-react'
+import { lazy, Suspense, useEffect, useMemo, useRef, useState, type MutableRefObject, type PointerEvent } from 'react'
+import { X } from 'lucide-react'
 import { apiClient } from '../../api/client'
 import { useCommunityNames } from '../../hooks/useAutointerp'
 import type { GeometryLab } from '../../hooks/useGeometryLab'
 import type { CommunityName } from '../../types/autointerp'
+import type { DataFigureRequest } from '../../types/export'
 import type { ProbeSaeInfo } from '../../types/probes'
 import type {
   AtlasCommunity,
@@ -30,11 +31,13 @@ import type {
   GeometryEstimate,
 } from '../../types/geometry'
 import { Dropdown } from '../common/Dropdown'
+import { FigureExport } from '../export/FigureExport'
 import { ChartTooltip, Findings, Placeholder, RunBar, Segmented, StatTiles, type Finding, type Tile } from '../lab/chartKit'
 import { pointerIn, useElementWidth, useLabColors, type LabColors } from '../lab/labTheme'
 import { FeatureLink } from '../lab/FeatureLink'
 import { formatWidth, refKey } from '../lab/saeLinks'
-import { STRUCTURE_LABELS, downloadSvg, estimateText, formatPercent, formatValue } from './geometryUtils'
+import { atlasMapFigure, communityFigure, contextsFigure, explainedFigure, featureCentroids, figureName } from './geometryFigures'
+import { SCENE_CAMERA, STRUCTURE_LABELS, estimateText, formatPercent, formatValue, sceneView, type SceneView } from './geometryUtils'
 import { useAssistantPage } from '../../hooks/useAssistantPage'
 import { atlasPart } from '../assistant/pages/geometry'
 
@@ -461,6 +464,8 @@ function AtlasResults({ lab, summary }: { lab: GeometryLab; summary: AtlasSummar
     setSelected(id)
     setFeature(null)
   }
+  // What figures name the atlas by
+  const source = `${summary.sae_name} · ${lab.modelName(summary.model)}`
 
   return (
     <>
@@ -474,7 +479,7 @@ function AtlasResults({ lab, summary }: { lab: GeometryLab; summary: AtlasSummar
 
       <div className="pl-results-grid">
         <section className="pl-panel">
-          <AtlasMap summary={summary} byId={byId} names={names} selected={selected} onSelect={pick} onFeature={setFeature} />
+          <AtlasMap summary={summary} byId={byId} names={names} selected={selected} onSelect={pick} onFeature={setFeature} source={source} />
         </section>
         <section className="pl-panel">
           <CommunityTable summary={summary} ranked={ranked} names={names} selected={selected} onSelect={pick} />
@@ -491,10 +496,21 @@ function AtlasResults({ lab, summary }: { lab: GeometryLab; summary: AtlasSummar
           name={names.get(selected) ?? null}
           onClose={() => pick(null)}
           onFeature={setFeature}
+          source={source}
         />
       )}
       {feature != null && (
-        <FeatureDetail key={feature} atlasRef={atlasRef} feature={feature} byId={byId} names={names} onFeature={setFeature} onCommunity={pick} onClose={() => setFeature(null)} />
+        <FeatureDetail
+          key={feature}
+          atlasRef={atlasRef}
+          feature={feature}
+          byId={byId}
+          names={names}
+          onFeature={setFeature}
+          onCommunity={pick}
+          onClose={() => setFeature(null)}
+          source={source}
+        />
       )}
     </>
   )
@@ -515,6 +531,7 @@ function AtlasMap({
   selected,
   onSelect,
   onFeature,
+  source,
 }: {
   summary: AtlasSummary
   byId: Map<number, AtlasCommunitySummary>
@@ -522,10 +539,11 @@ function AtlasMap({
   selected: number | null
   onSelect: (id: number | null) => void
   onFeature: (f: number) => void
+  /** The SAE and model, for a figure's title */
+  source: string
 }) {
   const colors = useLabColors()
   const { ref, width } = useElementWidth<HTMLDivElement>(480)
-  const svgRef = useRef<SVGSVGElement>(null)
   const [hover, setHover] = useState<{ i: number; px: number; py: number } | null>(null)
   const height = Math.min(Math.max(width * 0.85, 280), 520)
   const { features, xy } = summary.map
@@ -619,18 +637,21 @@ function AtlasMap({
         >
           Map · decoder rows
         </h3>
-        <button
-          type="button"
-          className="pl-icon-button"
-          title="Download SVG"
-          aria-label="Download SVG"
-          onClick={() => svgRef.current && downloadSvg(svgRef.current, `atlas-map-${summary.model}-L${summary.layer}.svg`, colors.surface)}
-        >
-          <Download className="pl-icon" />
-        </button>
+        <FigureExport
+          filename={figureName('atlas-map', `layer-${summary.layer}`, summary.model)}
+          figure={() =>
+            atlasMapFigure(
+              summary,
+              communityOf,
+              legend.map((c) => ({ id: c.id, label: names.get(c.id)?.name ?? words(c, 2) })),
+              `Decoder rows (${summary.map.method === 'umap' ? 'UMAP' : 'PCA'}): ${source}`,
+            )
+          }
+          disabled={features.length === 0}
+        />
       </div>
       <div ref={ref} className="pl-chart">
-        <svg ref={svgRef} width={width} height={height} role="img" aria-label="Map of the SAE's decoder rows, colored by community">
+        <svg width={width} height={height} role="img" aria-label="Map of the SAE's decoder rows, colored by community">
           <rect x={0.5} y={0.5} width={width - 1} height={height - 1} fill="none" stroke={colors.grid} />
           {layers.map((layer, i) => (
             <path key={i} d={layer.d.join('')} stroke={layer.color} strokeWidth={layer.width} strokeOpacity={layer.opacity} strokeLinecap="round" fill="none" />
@@ -783,6 +804,7 @@ function CommunityDetail({
   name,
   onClose,
   onFeature,
+  source,
 }: {
   lab: GeometryLab
   atlasRef: AtlasRef
@@ -792,11 +814,27 @@ function CommunityDetail({
   name: CommunityName | null
   onClose: () => void
   onFeature: (f: number) => void
+  /** The SAE and model, for a figure's title */
+  source: string
 }) {
   const colors = useLabColors()
   const [detail, setDetail] = useState<AtlasCommunity | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [estimate, setEstimate] = useState<GeometryEstimate | null>(null)
+  // Where the 3D scene's camera is (until it's moved, where it starts)
+  const view = useRef<SceneView | null>(null)
+  // Figures' titles and filenames
+  const called = name?.name ?? `Community #${community.id}`
+  const fileName = (what: string) => figureName('atlas-community', community.id, what, `layer-${summary.layer}`, summary.model)
+  // A feature (by index) as the 3D scene labels it, and as the features table lists it
+  const sceneName = (f: number) => {
+    const top = detail?.features[f]?.top
+    return top != null ? visible(top) : `#${detail?.features[f]?.id ?? f}`
+  }
+  const tableName = (f: number) => {
+    const top = detail?.features[f]?.top
+    return `#${detail?.features[f]?.id ?? f}${top != null ? ` ${visible(top)}` : ''}`
+  }
 
   useEffect(() => {
     let cancelled = false
@@ -870,12 +908,31 @@ function CommunityDetail({
                   <h3 title="Tokens where any of its features fires, their activations projected onto the span of its decoder rows, on the top three principal components; colored by its most active feature there">
                     Tokens · PC1–3
                   </h3>
+                  <FigureExport
+                    filename={fileName('pc1-3')}
+                    figure={() =>
+                      communityFigure(
+                        detail.geometry as NonNullable<AtlasCommunity['geometry']>,
+                        sceneName,
+                        `${called}, PC1–3: ${source}`,
+                        view.current ?? sceneView(SCENE_CAMERA),
+                      )
+                    }
+                  />
                 </div>
-                <CommunityScene detail={detail} colors={colors} />
+                <CommunityScene detail={detail} colors={colors} view={view} />
               </div>
               <div>
-                <ExplainedBars geometry={detail.geometry} filename={`atlas-community-${community.id}-explained`} />
-                <PcPlane detail={detail} filename={`atlas-community-${community.id}-pc12`} />
+                <ExplainedBars
+                  geometry={detail.geometry}
+                  filename={fileName('explained')}
+                  figureTitle={`${called} against random groups: ${source}`}
+                />
+                <PcPlane
+                  detail={detail}
+                  filename={fileName('pc1-pc2')}
+                  figure={() => communityFigure(detail.geometry as NonNullable<AtlasCommunity['geometry']>, tableName, `${called}, PC1 × PC2: ${source}`, null)}
+                />
               </div>
             </div>
           )}
@@ -923,6 +980,17 @@ function CommunityDetail({
           <div style={{ marginTop: '1rem' }}>
             <div className="pl-card-title">
               <h3 title="Its features' strongest contexts (each feature's own activation shaded)">Contexts</h3>
+              <FigureExport
+                filename={fileName('contexts')}
+                figure={() =>
+                  contextsFigure(
+                    detail.examples.slice(0, CONTEXTS_SHOWN),
+                    (c) => `#${c.feature}`,
+                    `${called}, contexts: ${source}`,
+                  )
+                }
+                disabled={detail.examples.length === 0}
+              />
             </div>
             {detail.examples.slice(0, CONTEXTS_SHOWN).map((c, i) => (
               <ContextLine key={i} context={c} colors={colors} label={`#${c.feature}`} onLabel={() => onFeature(c.feature)} />
@@ -934,24 +1002,15 @@ function CommunityDetail({
   )
 }
 
-function CommunityScene({ detail, colors }: { detail: AtlasCommunity; colors: LabColors }) {
+function CommunityScene({ detail, colors, view }: { detail: AtlasCommunity; colors: LabColors; view: MutableRefObject<SceneView | null> }) {
   const geometry = detail.geometry as NonNullable<AtlasCommunity['geometry']>
   // Each feature's centroid, labeled by the token it's most active on
   const { means, labels, meanColors } = useMemo(() => {
-    const sums = new Map<number, [number, number, number, number]>()
-    geometry.points.forEach(([x, y, z], i) => {
-      const f = geometry.point_feature[i]
-      const s = sums.get(f) ?? [0, 0, 0, 0]
-      sums.set(f, [s[0] + x, s[1] + y, s[2] + (z ?? 0), s[3] + 1])
-    })
-    const order = [...sums.keys()].sort((a, b) => a - b)
+    const centroids = featureCentroids(geometry)
     return {
-      means: order.map((f) => {
-        const [x, y, z, n] = sums.get(f) as [number, number, number, number]
-        return [x / n, y / n, z / n]
-      }),
-      labels: order.map((f) => (detail.features[f]?.top != null ? visible(detail.features[f].top as string) : `#${detail.features[f]?.id}`)),
-      meanColors: order.map((f) => colors.series[f % colors.series.length]),
+      means: centroids.map((c) => c.at),
+      labels: centroids.map(({ feature: f }) => (detail.features[f]?.top != null ? visible(detail.features[f].top as string) : `#${detail.features[f]?.id}`)),
+      meanColors: centroids.map(({ feature: f }) => colors.series[f % colors.series.length]),
     }
   }, [geometry, detail.features, colors])
   const pointColor = useMemo(() => (i: number) => colors.series[geometry.point_feature[i] % colors.series.length], [geometry, colors])
@@ -977,6 +1036,7 @@ function CommunityScene({ detail, colors }: { detail: AtlasCommunity; colors: La
         muted={colors.baseline}
         surface={colors.surface}
         height={340}
+        view={view}
       />
     </Suspense>
   )
@@ -984,10 +1044,9 @@ function CommunityScene({ detail, colors }: { detail: AtlasCommunity; colors: La
 
 const BARS_HEIGHT = 120
 
-function ExplainedBars({ geometry, filename }: { geometry: NonNullable<AtlasCommunity['geometry']>; filename: string }) {
+function ExplainedBars({ geometry, filename, figureTitle }: { geometry: NonNullable<AtlasCommunity['geometry']>; filename: string; figureTitle: string }) {
   const colors = useLabColors()
   const { ref, width } = useElementWidth<HTMLDivElement>(320)
-  const svgRef = useRef<SVGSVGElement>(null)
   const margin = { top: 8, right: 8, bottom: 20, left: 34 }
   const innerW = Math.max(width - margin.left - margin.right, 60)
   const innerH = BARS_HEIGHT - margin.top - margin.bottom
@@ -999,18 +1058,10 @@ function ExplainedBars({ geometry, filename }: { geometry: NonNullable<AtlasComm
     <div>
       <div className="pl-card-title">
         <h3 title="Explained variance ratio of each principal component, next to frequency-matched random groups of as many features">Explained · vs random</h3>
-        <button
-          type="button"
-          className="pl-icon-button"
-          title="Download SVG"
-          aria-label="Download SVG"
-          onClick={() => svgRef.current && downloadSvg(svgRef.current, `${filename}.svg`, colors.surface)}
-        >
-          <Download className="pl-icon" />
-        </button>
+        <FigureExport filename={filename} figure={() => explainedFigure(geometry, figureTitle)} disabled={n === 0} />
       </div>
       <div ref={ref} className="pl-chart">
-        <svg ref={svgRef} width={width} height={BARS_HEIGHT} role="img" aria-label="Explained variance per component against random groups">
+        <svg width={width} height={BARS_HEIGHT} role="img" aria-label="Explained variance per component against random groups">
           {[0, 0.5, 1].map((t) => (
             <g key={t}>
               <line x1={margin.left} x2={margin.left + innerW} y1={y(t)} y2={y(t)} stroke={colors.grid} />
@@ -1056,10 +1107,9 @@ function ExplainedBars({ geometry, filename }: { geometry: NonNullable<AtlasComm
 
 const PLANE_HEIGHT = 220
 
-function PcPlane({ detail, filename }: { detail: AtlasCommunity; filename: string }) {
+function PcPlane({ detail, filename, figure }: { detail: AtlasCommunity; filename: string; figure: () => DataFigureRequest }) {
   const colors = useLabColors()
   const { ref, width } = useElementWidth<HTMLDivElement>(320)
-  const svgRef = useRef<SVGSVGElement>(null)
   const geometry = detail.geometry as NonNullable<AtlasCommunity['geometry']>
   const extent = Math.max(...geometry.points.flatMap((p) => [Math.abs(p[0]), Math.abs(p[1])]), 1e-6) * 1.08
   const size = Math.min(width, PLANE_HEIGHT)
@@ -1068,19 +1118,11 @@ function PcPlane({ detail, filename }: { detail: AtlasCommunity; filename: strin
   return (
     <div style={{ marginTop: '0.75rem' }}>
       <div className="pl-card-title">
-        <h3 title="The same tokens on PC1 × PC2 (the figure export)">PC1 × PC2</h3>
-        <button
-          type="button"
-          className="pl-icon-button"
-          title="Download SVG"
-          aria-label="Download SVG"
-          onClick={() => svgRef.current && downloadSvg(svgRef.current, `${filename}.svg`, colors.surface)}
-        >
-          <Download className="pl-icon" />
-        </button>
+        <h3 title="The same tokens on PC1 × PC2">PC1 × PC2</h3>
+        <FigureExport filename={filename} figure={figure} disabled={geometry.points.length === 0} />
       </div>
       <div ref={ref} className="pl-chart">
-        <svg ref={svgRef} width={width} height={size} role="img" aria-label="The community's tokens on its first two principal components">
+        <svg width={width} height={size} role="img" aria-label="The community's tokens on its first two principal components">
           <line x1={ox - size / 2} x2={ox + size / 2} y1={size / 2} y2={size / 2} stroke={colors.grid} />
           <line x1={ox} x2={ox} y1={0} y2={size} stroke={colors.grid} />
           {geometry.points.map(([x, y], i) => (
@@ -1200,6 +1242,7 @@ function FeatureDetail({
   onFeature,
   onCommunity,
   onClose,
+  source,
 }: {
   atlasRef: AtlasRef
   feature: number
@@ -1208,6 +1251,8 @@ function FeatureDetail({
   onFeature: (f: number) => void
   onCommunity: (c: number) => void
   onClose: () => void
+  /** The SAE and model, for a figure's title */
+  source: string
 }) {
   const colors = useLabColors()
   const [data, setData] = useState<AtlasFeature | null>(null)
@@ -1270,6 +1315,11 @@ function FeatureDetail({
           )}
           <div className="pl-card-title">
             <h3 title="The contexts it's most active on (one per sequence), its activation on each token shaded">Top contexts</h3>
+            <FigureExport
+              filename={figureName('atlas-feature', feature, 'contexts', atlasRef.model)}
+              figure={() => contextsFigure(data.examples, (c) => formatValue(c.act, 2), `Feature #${feature}, top contexts: ${source}`)}
+              disabled={data.examples.length === 0}
+            />
           </div>
           {data.examples.map((c, i) => (
             <ContextLine key={i} context={c} colors={colors} />

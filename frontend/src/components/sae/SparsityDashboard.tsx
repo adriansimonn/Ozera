@@ -7,6 +7,22 @@ import { useEffect, useRef } from 'react'
 import * as d3 from 'd3'
 import { AlertTriangle } from 'lucide-react'
 import { useThemeColors } from '../../hooks/useTheme'
+import { FigureExport } from '../export/FigureExport'
+import type { SaeFigureName } from './saeFigureName'
+
+// The frequency histogram's bins, of equal width over 0 to 1
+const FREQUENCY_BINS = 50
+
+/** How many features fall in each bin of activation frequency (the last bin takes 1). */
+function frequencyCounts(frequencies: number[]): number[] {
+  const bins = Array(FREQUENCY_BINS).fill(0)
+  const binSize = 1 / FREQUENCY_BINS
+  frequencies.forEach(f => {
+    const binIdx = Math.min(Math.floor(f / binSize), FREQUENCY_BINS - 1)
+    if (binIdx >= 0) bins[binIdx]++
+  })
+  return bins
+}
 
 interface SparsityMetrics {
   avg_l0: number
@@ -55,12 +71,15 @@ interface SparsityDashboardProps {
   metrics: SAEQualityMetrics
   trainingProgress?: TrainingProgress[]
   className?: string
+  /** The SAE, for an exported figure of the frequency histogram (no export without it) */
+  figureName?: SaeFigureName | null
 }
 
 export function SparsityDashboard({
   metrics,
   trainingProgress = [],
   className = '',
+  figureName,
 }: SparsityDashboardProps) {
   const tc = useThemeColors()
   const frequencyChartRef = useRef<SVGSVGElement>(null)
@@ -80,15 +99,11 @@ export function SparsityDashboard({
     const innerHeight = height - margin.top - margin.bottom
 
     const frequencies = metrics.feature_health.feature_frequency_distribution
-    const numBins = 50
+    const numBins = FREQUENCY_BINS
     const binSize = 1 / numBins
 
     // Create histogram
-    const bins = Array(numBins).fill(0)
-    frequencies.forEach(f => {
-      const binIdx = Math.min(Math.floor(f / binSize), numBins - 1)
-      bins[binIdx]++
-    })
+    const bins = frequencyCounts(frequencies)
 
     const xScale = d3.scaleLinear()
       .domain([0, 1])
@@ -363,8 +378,23 @@ export function SparsityDashboard({
 
       {/* Charts */}
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: '1px', background: tc.border, borderTop: `1px solid ${tc.border}` }}>
-        <div style={{ background: tc.bg, padding: '1rem' }}>
+        <div style={{ background: tc.bg, padding: '1rem', position: 'relative' }}>
           <svg ref={frequencyChartRef} width="100%" height={200} />
+          {figureName && feature_health.feature_frequency_distribution.length > 0 && (
+            <div style={{ position: 'absolute', top: '0.6rem', right: '0.75rem' }}>
+              <FigureExport
+                filename={`sae-frequency-${figureName.file}`}
+                figure={() => ({
+                  kind: 'histogram',
+                  title: `Feature activation frequency: ${figureName.title}`,
+                  edges: Array.from({ length: FREQUENCY_BINS + 1 }, (_, i) => (i * 100) / FREQUENCY_BINS),
+                  histograms: [{ label: 'Features', counts: frequencyCounts(feature_health.feature_frequency_distribution) }],
+                  x_label: 'Activation frequency (%)',
+                  y_label: 'Feature count',
+                })}
+              />
+            </div>
+          )}
         </div>
         <div style={{ background: tc.bg, padding: '1rem' }}>
           {trainingProgress.length > 0 ? (

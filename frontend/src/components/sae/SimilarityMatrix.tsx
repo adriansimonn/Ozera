@@ -10,6 +10,8 @@ import { Grid3x3, Info } from 'lucide-react'
 import { useThemeColors } from '../../hooks/useTheme'
 import { inkOnSequential, sequentialScale } from '../../styles/appTheme'
 import { MONO } from '../home/homeKit'
+import { FigureExport } from '../export/FigureExport'
+import type { DataFigureRequest } from '../../types/export'
 
 interface SimilarityMatrixProps {
   ckaMatrix: number[][]
@@ -23,6 +25,35 @@ interface SimilarityMatrixProps {
   subtitle?: string
   labelPrefix?: string
   className?: string
+  /** What the rows and columns are: layers (CKA between them) or two SAEs' features */
+  compares?: 'layers' | 'features'
+}
+
+/** The matrix as an exported figure: on the screen's scale (0 to 1), with values in cells as on screen. */
+function similarityFigure(p: Required<Pick<SimilarityMatrixProps, 'ckaMatrix' | 'layersA' | 'layersB' | 'modelA' | 'modelB' | 'activationTypeA' | 'activationTypeB' | 'labelPrefix' | 'compares'>>): DataFigureRequest {
+  const values = p.ckaMatrix.map((row) => row.map((v) => (Number.isFinite(v) ? v : null)))
+  const columns = values[0]?.length ?? 0
+  const label = (ids: number[], i: number) => (ids[i] != null ? `${p.labelPrefix}${ids[i]}` : '')
+  const same = p.modelA === p.modelB && p.activationTypeA === p.activationTypeB
+  const pair = same ? `${p.modelA} (${p.activationTypeA})` : `${p.modelA} vs ${p.modelB}`
+  return {
+    kind: 'heatmap',
+    title: p.compares === 'features' ? `Feature similarity: ${pair}` : `Layer similarity (CKA): ${pair}`,
+    values,
+    row_labels: values.map((_, i) => label(p.layersA, i)),
+    column_labels: Array.from({ length: columns }, (_, j) => label(p.layersB, j)),
+    y_label: `${p.modelA} (${p.activationTypeA})`,
+    x_label: `${p.modelB} (${p.activationTypeB})`,
+    // The screen's legend says CKA for both; a feature matrix holds cosines or correlations
+    value_label: p.compares === 'features' ? 'Similarity' : 'CKA similarity',
+    // CKA runs from 0 to 1; a feature matrix can hold negative values, which a scale from 0 would paint as 0
+    ...(values.some((row) => row.some((v) => v != null && v < 0))
+      ? { diverging: true, vmin: -1, vmax: 1 }
+      : { diverging: false, vmin: 0, vmax: 1 }),
+    // Written where the screen writes them (cells of 30 px: 16 rows and columns at most)
+    show_values: Math.min(40, 500 / Math.max(values.length, columns, 1)) >= 30,
+    square: values.length === columns,
+  }
 }
 
 export function SimilarityMatrix({
@@ -37,6 +68,7 @@ export function SimilarityMatrix({
   subtitle,
   labelPrefix = 'L',
   className = '',
+  compares = 'layers',
 }: SimilarityMatrixProps) {
   const tc = useThemeColors()
   const svgRef = useRef<SVGSVGElement>(null)
@@ -230,6 +262,16 @@ export function SimilarityMatrix({
           <h3 className="text-lg font-medium text-fg tracking-tight">
             {title || 'Layer Similarity Matrix'}
           </h3>
+          {ckaMatrix.length > 0 && (ckaMatrix[0]?.length ?? 0) > 0 && (
+            <span style={{ display: 'inline-flex', margin: '-0.4rem 0 -0.4rem auto' }}>
+              <FigureExport
+                filename={`sae-${compares === 'features' ? 'feature' : 'layer'}-similarity-${modelA}-${modelB}`}
+                figure={() =>
+                  similarityFigure({ ckaMatrix, layersA, layersB, modelA, modelB, activationTypeA, activationTypeB, labelPrefix, compares })
+                }
+              />
+            </span>
+          )}
         </div>
         <p className="text-[0.82rem] text-fg">
           {subtitle || (isSameModel

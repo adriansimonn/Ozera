@@ -7,6 +7,8 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react'
 import { ChevronLeft, ChevronRight, X } from 'lucide-react'
 import { apiClient } from '../../api/client'
+import type { DataFigureRequest } from '../../types/export'
+import { FigureExport } from '../export/FigureExport'
 import type { ProbeLab } from '../../hooks/useProbeLab'
 import type {
   GeneralizeResponse,
@@ -21,7 +23,18 @@ import { Dropdown } from '../common/Dropdown'
 import { ChartTooltip, Findings, RunBar, Segmented, type Finding, type TooltipRow } from '../lab/chartKit'
 import { FileButton } from './DatasetPanel'
 import { inkOn, pointerIn, transferColor, useElementWidth, useLabColors, type LabColors } from '../lab/labTheme'
-import { METHOD_LABELS, POOLING_LABELS, estimateText, formatMetric, formatPercent, positionLabel } from './probeUtils'
+import {
+  METHOD_LABELS,
+  METHOD_SHORT,
+  POOLING_LABELS,
+  estimateText,
+  fit,
+  formatMetric,
+  formatPercent,
+  perPosition,
+  positionLabel,
+  positionName,
+} from './probeUtils'
 import { useAssistantPage } from '../../hooks/useAssistantPage'
 import { generalizePart } from '../assistant/pages/probes'
 
@@ -521,6 +534,82 @@ function TransferMatrix({
   )
 }
 
+/** What a generalization run's figures are titled after: the method, the pooling, and the models. */
+function runName(result: GeneralizeResponse, method: ProbeMethod, modelName: (id: string) => string): string {
+  return `(${METHOD_SHORT[method]}, ${POOLING_LABELS[result.pooling].toLowerCase()} pooling): ${result.models.map(modelName).join(' + ')}`
+}
+
+/** The matrix as a heatmap: blue high and orange low about 0.5, each cell's text as shown, the diagonal outlined. */
+function transferMatrixFigure(
+  result: GeneralizeResponse,
+  method: ProbeMethod,
+  metric: MatrixMetric,
+  position: number,
+  modelName: (id: string) => string,
+): DataFigureRequest {
+  const conditions = conditionsOf(result)
+  const D = result.datasets.length
+  const multi = result.models.length > 1
+  const name = (c: Condition) =>
+    fit(multi ? `${result.datasets[c.dataset].name} · ${modelName(result.models[c.model])}` : result.datasets[c.dataset].name)
+  const values = conditions.map((_, i) =>
+    conditions.map((_, j) => {
+      const v = result[metric][method][i]?.[j]?.[position]
+      return v != null && Number.isFinite(v) ? v : null
+    }),
+  )
+  const shown = `Test ${metric === 'auroc' ? 'AUROC' : 'accuracy'}`
+  return {
+    kind: 'heatmap',
+    title: fit(`${shown} across datasets at ${positionName(position)} ${runName(result, method, modelName)}`, 200),
+    x_label: 'Tested on',
+    y_label: 'Trained on',
+    value_label: shown,
+    values,
+    row_labels: conditions.map(name),
+    column_labels: conditions.map(name),
+    colormap: 'RdBu',
+    center: 0.5,
+    vmin: 0,
+    vmax: 1,
+    square: true,
+    annotations: values.map((row, i) =>
+      row.map((v, j) => `${v == null ? '–' : v.toFixed(2)}${(result.overlap[conditions[i].dataset]?.[conditions[j].dataset] ?? 0) > 0 ? '†' : ''}`),
+    ),
+    outlined: conditions.map((_, i) => [i, i]),
+    // Two models: a line between their blocks
+    references: multi ? [{ value: D, axis: 'x' }, { value: D, axis: 'y' }] : [],
+  }
+}
+
+/** The means by layer as lines: the other model's line shares the other datasets' color, dashed as here. */
+function transferByLayerFigure(
+  result: GeneralizeResponse,
+  method: ProbeMethod,
+  metric: MatrixMetric,
+  position: number,
+  modelName: (id: string) => string,
+): DataFigureRequest {
+  const summary = layerSummaries(result, method, metric)
+  const positions = result.num_layers + 1
+  const shown = (Object.keys(SERIES_LABELS) as SeriesKey[]).filter((k) => summary[k].some((v) => v != null))
+  const all = shown.flatMap((k) => summary[k]).filter((v): v is number => v != null)
+  const yMin = Math.min(0.4, Math.floor(Math.min(...all, 1) * 10) / 10)
+  const slots: Record<SeriesKey, { slot: number; dash?: 'dashed' }> = { diagonal: { slot: 0 }, datasets: { slot: 1 }, models: { slot: 1, dash: 'dashed' } }
+  const label = `Mean test ${metric === 'auroc' ? 'AUROC' : 'accuracy'}`
+  return {
+    kind: 'lines',
+    title: fit(`${label} by layer ${runName(result, method, modelName)}`, 200),
+    x_label: 'Layer',
+    y_label: label,
+    column_labels: Array.from({ length: positions }, (_, i) => positionLabel(i)),
+    series: shown.map((k) => ({ label: SERIES_LABELS[k], values: perPosition(summary[k], positions), ...slots[k] })),
+    references: [...(yMin < 0.5 ? [{ label: 'Chance', value: 0.5 }] : []), { label: 'Selected layer', value: position, axis: 'x' as const }],
+    y_min: yMin,
+    y_max: 1,
+  }
+}
+
 function ScaleLegend() {
   const colors = useLabColors()
   const stops = [0, 0.25, 0.5, 0.75, 1].map((v) => `${transferColor(colors, v)} ${v * 100}%`).join(', ')
@@ -834,12 +923,22 @@ export function ProbeGeneralization({ lab, onShowPurchaseCredits }: { lab: Probe
             <h3>
               Test {metricName} · {position === 0 ? 'embeddings' : `layer ${position - 1}`}
             </h3>
+            <FigureExport
+              filename={`probe-transfer-${metric}-${method}-${result.pooling}-${result.model}-${positionLabel(position)}`}
+              figure={() => transferMatrixFigure(result, method, metric, position, modelName)}
+              disabled={result.datasets.length === 0}
+            />
           </div>
           <TransferMatrix result={result} method={method} metric={metric} position={position} modelName={modelName} />
           <ScaleLegend />
 
           <div className="pl-card-title" style={{ marginTop: '1rem' }}>
             <h3>Mean {metricName} by layer</h3>
+            <FigureExport
+              filename={`probe-transfer-by-layer-${metric}-${method}-${result.pooling}-${result.model}`}
+              figure={() => transferByLayerFigure(result, method, metric, position, modelName)}
+              disabled={result.datasets.length === 0}
+            />
           </div>
           <TransferByLayer result={result} method={method} metric={metric} position={position} onSelect={setPosition} />
         </div>

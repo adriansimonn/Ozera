@@ -199,31 +199,4 @@ export interface AblateResponse {
 }
 
 /** A chart's data, for a figure drawn by the backend (POST /export/figure). */
-export interface DataFigureRequest {
-  kind: 'heatmap' | 'scatter' | 'bars' | 'graph' | 'lines'
-  config?: import('./export').ExportConfig
-  title?: string
-  x_label?: string
-  y_label?: string
-  value_label?: string
-  values?: number[][]
-  row_labels?: string[]
-  column_labels?: string[]
-  x?: number[]
-  y?: number[]
-  errors?: number[]
-  note?: string
-  bars?: { label: string; value: number; error?: number | null; marks?: number[] }[]
-  baseline?: number
-  baseline_label?: string
-  /** lines: each line over the points column_labels name; a faint line is a part of the last solid one, a dashed one a reference */
-  series?: { label: string; values: (number | null)[]; style?: 'solid' | 'faint' | 'dashed' }[]
-  /** graph: an attribution graph's nodes by layer and position, and its edges as [source, target, weight, share] */
-  graph?: {
-    tokens: string[]
-    num_layers: number
-    target: string
-    nodes: { kind: string; layer: number | null; position: number; influence: number; support?: number; pinned?: boolean }[]
-    edges: number[][]
-  }
-}
+export type { DataFigureRequest } from './export'

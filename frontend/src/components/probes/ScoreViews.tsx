@@ -6,7 +6,8 @@
 import { useState, type PointerEvent } from 'react'
 import { ChartTooltip } from '../lab/chartKit'
 import { pointerIn, useElementWidth, useLabColors } from '../lab/labTheme'
-import { classHistogram, formatPercent, formatScore, rocCurve } from './probeUtils'
+import { operatingPoint, scoreBins } from './probeFigures'
+import { formatPercent, formatScore, rocCurve } from './probeUtils'
 
 interface ScoreViewProps {
   scores: number[]
@@ -35,8 +36,7 @@ export function ScoreHistogram({ scores, labels, labelNames }: ScoreViewProps) {
   const margin = { top: 12, right: 12, bottom: 34, left: 36 }
   const innerW = Math.max(width - margin.left - margin.right, 50)
   const innerH = height - margin.top - margin.bottom
-  const numBins = Math.max(10, Math.min(36, Math.round(Math.sqrt(scores.length) * 2.5)))
-  const bins = classHistogram(scores, labels, numBins)
+  const bins = scoreBins(scores, labels)
   if (bins.length === 0) return <div style={{ fontSize: '0.8rem' }}>No scores to show.</div>
 
   const lo = bins[0].x0
@@ -139,11 +139,7 @@ export function RocCurve({ scores, labels, color }: ScoreViewProps) {
   const y = (v: number) => margin.top + (1 - v) * side
   const path = points.map((p, i) => `${i ? 'L' : 'M'}${x(p.fpr).toFixed(1)},${y(p.tpr).toFixed(1)}`).join('')
 
-  // Where the probe operates: positive when its score is above 0
-  const positives = labels.filter((l) => l === 1).length
-  const negatives = labels.length - positives
-  const tpr0 = scores.filter((s, i) => s > 0 && labels[i] === 1).length / positives
-  const fpr0 = scores.filter((s, i) => s > 0 && labels[i] === 0).length / negatives
+  const { tpr: tpr0, fpr: fpr0 } = operatingPoint(scores, labels)
 
   const onPointerMove = (e: PointerEvent<SVGRectElement>) => {
     const { x: px, y: py } = pointerIn(e, e.currentTarget.ownerSVGElement as SVGSVGElement)

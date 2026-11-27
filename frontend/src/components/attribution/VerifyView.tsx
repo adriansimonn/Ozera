@@ -12,7 +12,7 @@ import { ChartTooltip, Findings, Placeholder, RunBar, Segmented, StatTiles, type
 import { pointerIn, useElementWidth, useLabColors } from '../lab/labTheme'
 import { KIND_LABELS, cellName, effect, effectUnit, estimateText, gridScale, tokenLabel } from './attributionUtils'
 import { EffectHeatmap } from './EffectHeatmap'
-import { FigureExport } from './FigureExport'
+import { FigureExport } from '../export/FigureExport'
 
 const MODES: { value: VerifyMode; label: string; title: string }[] = [
   { value: 'top', label: 'Top components', title: 'The sweep’s largest heads and whole attention and MLP layers, on every pair' },
@@ -188,6 +188,7 @@ function Result({ lab, result }: { lab: AttributionLab; result: VerifyResult }) 
       ? maps.exact[0].map((_, head) => String(head))
       : (pair as NonNullable<typeof pair>).clean_tokens.map(tokenLabel)
     : []
+  const marked = pair ? pair.clean_tokens.map((token, p) => token !== pair.corrupted_tokens[p]) : undefined
   const title = `Attribution vs. exact patching: ${run ? `${run.task_name} · ` : ''}${response.model}`
   const compared = response.cells.filter((c) => c.estimate != null)
 
@@ -228,6 +229,10 @@ function Result({ lab, result }: { lab: AttributionLab; result: VerifyResult }) 
                     values: maps[which],
                     row_labels: maps[which].map((_, layer) => String(layer)),
                     column_labels: columns,
+                    marked_columns: (marked ?? []).flatMap((differs, p) => (differs && p < columns.length ? [p] : [])),
+                    // The two maps share a scale, as on screen
+                    vmin: -scale,
+                    vmax: scale,
                     x_label: mode === 'heads' ? 'Head' : 'Position',
                     y_label: 'Layer',
                     value_label: `${which === 'estimate' ? 'Estimated' : 'Exact'} effect (${unit})`,
@@ -238,7 +243,7 @@ function Result({ lab, result }: { lab: AttributionLab; result: VerifyResult }) 
                 values={maps[which]}
                 scale={scale}
                 columnLabels={columns}
-                marked={pair ? pair.clean_tokens.map((token, p) => token !== pair.corrupted_tokens[p]) : undefined}
+                marked={marked}
                 columnTitle={mode === 'heads' ? 'Head' : 'Position'}
                 slanted={mode === 'resid'}
                 selected={mode === 'heads' && lab.selectedHead ? { row: lab.selectedHead.layer, column: lab.selectedHead.head } : null}
@@ -264,6 +269,7 @@ function Result({ lab, result }: { lab: AttributionLab; result: VerifyResult }) 
             <h3>Estimate against exact</h3>
             <FigureExport
               filename={`attribution-vs-patching-${response.model}`}
+              disabled={compared.length === 0}
               figure={() => ({
                 kind: 'scatter',
                 title,

@@ -506,6 +506,103 @@ html.oz-app-active[data-oz-bg='light'] {
   cursor: default;
 }
 
+/* ---- Figure export: the button by a chart, and its dialog ---- */
+
+.oz-app .oz-export-btn {
+  display: inline-flex;
+  flex-shrink: 0;
+  padding: 0.35rem;
+  background: none;
+  border: 1px solid transparent;
+  color: var(--oz-fg);
+  cursor: pointer;
+  transition:
+    border-color 0.2s ease,
+    color 0.2s ease;
+}
+
+.oz-app .oz-export-btn svg {
+  width: 16px;
+  height: 16px;
+  stroke-width: 2.25;
+}
+
+.oz-app .oz-export-btn:hover:not(:disabled) {
+  border-color: var(--oz-rule-strong);
+  color: var(--oz-mark);
+}
+
+.oz-app .oz-export-btn:disabled {
+  color: var(--oz-fg-faint);
+  cursor: not-allowed;
+}
+
+.oz-app .oz-export {
+  max-width: 34rem;
+}
+
+.oz-app .oz-export .oz-export__fields {
+  display: flex;
+  flex-direction: column;
+  gap: 1.25rem;
+}
+
+.oz-app .oz-export .oz-modal__actions {
+  margin-top: 1.75rem;
+}
+
+.oz-app .oz-export .oz-export-facts {
+  margin: 0.6rem 0 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.oz-app .oz-export .oz-export-facts + .oz-export-facts {
+  margin-top: 0.15rem;
+}
+
+.oz-app .oz-export .oz-export-more {
+  align-self: flex-start;
+  font-size: 0.85rem;
+}
+
+.oz-app .oz-export .oz-export-custom {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+}
+
+.oz-app .oz-export .oz-export-custom__sizes {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.75rem;
+}
+
+.oz-app .oz-export .oz-export-pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.75rem;
+}
+
+.oz-app .oz-export .oz-export-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  color: var(--oz-fg);
+  font-size: 0.85rem;
+  cursor: pointer;
+}
+
+.oz-app .oz-export .oz-export-title {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 1rem;
+}
+
+.oz-app .oz-export .oz-export-title .oz-export-check {
+  color: var(--oz-fg-dim);
+}
+
 /* ---- Chips: a row of choices, the chosen one filled ---- */
 
 .oz-app .oz-chips {

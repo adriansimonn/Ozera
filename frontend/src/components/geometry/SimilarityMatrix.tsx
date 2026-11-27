@@ -4,13 +4,14 @@
  * ("ringing"); the profile beside it averages the cosine at each distance in the order.
  */
 
-import { useMemo, useRef, useState, type PointerEvent } from 'react'
-import { Download } from 'lucide-react'
+import { useMemo, useState, type PointerEvent } from 'react'
 import type { GeometryLab } from '../../hooks/useGeometryLab'
 import type { GeometryRun } from '../../types/geometry'
+import { FigureExport } from '../export/FigureExport'
 import { ChartTooltip, Placeholder } from '../lab/chartKit'
 import { divergingColor, pointerIn, useElementWidth, useLabColors } from '../lab/labTheme'
-import { cosineMatrix, downloadSvg, layerName } from './geometryUtils'
+import { cosineFigure, cosineProfileFigure, figureName } from './geometryFigures'
+import { cosineMatrix, layerName } from './geometryUtils'
 
 const MARGIN = { top: 12, right: 12, bottom: 56, left: 64 }
 const MAX_SIZE = 560
@@ -46,7 +47,6 @@ export function SimilarityMatrix({ lab }: { lab: GeometryLab }) {
 function SimilarityBody({ lab, run }: { lab: GeometryLab; run: GeometryRun }) {
   const colors = useLabColors()
   const { ref, width } = useElementWidth<HTMLDivElement>(520)
-  const svgRef = useRef<SVGSVGElement>(null)
   const [hover, setHover] = useState<{ i: number; j: number; px: number; py: number } | null>(null)
   const { position } = lab
   const values = run.concept.values
@@ -67,7 +67,7 @@ function SimilarityBody({ lab, run }: { lab: GeometryLab; run: GeometryRun }) {
     const j = Math.floor(mx / cell)
     setHover(i >= 0 && j >= 0 && i < k && j < k ? { i, j, px: pointer.x, py: pointer.y } : null)
   }
-  const filename = `${run.concept.name}-${run.model}-${layerName(position)}-cosine`.replace(/[^\w.-]+/g, '_')
+  const model = lab.modelName(run.model)
 
   return (
     <div className="gl-similarity" style={{ opacity: lab.running ? 0.55 : 1 }}>
@@ -92,18 +92,13 @@ function SimilarityBody({ lab, run }: { lab: GeometryLab; run: GeometryRun }) {
         <section className="pl-panel">
           <div className="pl-card-title">
             <h3 title="Cosine similarity between the class means after removing their mean">Cosine · {layerName(position)}</h3>
-            <button
-              type="button"
-              className="pl-icon-button"
-              title="Download SVG"
-              aria-label="Download SVG"
-              onClick={() => svgRef.current && downloadSvg(svgRef.current, `${filename}.svg`, colors.surface)}
-            >
-              <Download className="pl-icon" />
-            </button>
+            <FigureExport
+              filename={figureName(run.concept.name, 'cosine', layerName(position), run.model)}
+              figure={() => cosineFigure(cos, run, position, model)}
+            />
           </div>
           <div ref={ref} className="pl-chart">
-            <svg ref={svgRef} width={size + MARGIN.left + MARGIN.right} height={size + MARGIN.top + MARGIN.bottom} role="img" aria-label={`Cosine similarity of ${k} class means at ${layerName(position)}`}>
+            <svg width={size + MARGIN.left + MARGIN.right} height={size + MARGIN.top + MARGIN.bottom} role="img" aria-label={`Cosine similarity of ${k} class means at ${layerName(position)}`}>
               <g transform={`translate(${MARGIN.left},${MARGIN.top})`}>
                 {cos.map((row, i) =>
                   row.map((value, j) => (
@@ -155,6 +150,10 @@ function SimilarityBody({ lab, run }: { lab: GeometryLab; run: GeometryRun }) {
               <h3 title={cyclic ? 'Mean cosine between values this far apart round the cycle' : 'Mean cosine between values this far apart in the order'}>
                 Cosine by distance
               </h3>
+              <FigureExport
+                filename={figureName(run.concept.name, 'cosine-by-distance', layerName(position), run.model)}
+                figure={() => cosineProfileFigure(profile, run, position, model)}
+              />
             </div>
             <Profile profile={profile} color={colors.series[0]} />
           </section>

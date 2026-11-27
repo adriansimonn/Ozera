@@ -7,14 +7,16 @@
 import { useEffect, useState, type PointerEvent } from 'react'
 import { apiClient } from '../../api/client'
 import type { ProbeLab } from '../../hooks/useProbeLab'
+import type { DataFigureRequest } from '../../types/export'
 import type { ProbeEstimate, ProbeSaeInfo, SaeFeature, SaeProbeResponse } from '../../types/probes'
 import { Dropdown } from '../common/Dropdown'
+import { FigureExport } from '../export/FigureExport'
 import type { CausalProbe } from './CausalPanel'
 import { ChartTooltip, Findings, RunBar, Segmented, StatTiles, type Finding, type TooltipRow } from '../lab/chartKit'
 import { pointerIn, useElementWidth, useLabColors } from '../lab/labTheme'
 import { FeatureLink } from '../lab/FeatureLink'
 import { formatWidth, refKey } from '../lab/saeLinks'
-import { estimateText, formatMetric, formatPercent, formatScore } from './probeUtils'
+import { METHOD_SHORT, estimateText, fit, formatMetric, formatPercent, formatScore, perPosition } from './probeUtils'
 import { useAssistantPage } from '../../hooks/useAssistantPage'
 import { saePart } from '../assistant/pages/probes'
 
@@ -260,6 +262,54 @@ function SparseTable({ result }: { result: SaeProbeResponse }) {
   )
 }
 
+/** What an SAE comparison's figures are titled after. */
+function saeRunName(result: SaeProbeResponse): string {
+  return `(${METHOD_SHORT[result.method]}, ${result.sae.info.name}): ${result.dataset.name} · ${result.model}`
+}
+
+/** The table's share bars as a figure, in the table's order (percent of the probe's class gap). */
+function featuresFigure(result: SaeProbeResponse, order: FeatureOrder): DataFigureRequest {
+  const { contributions } = result.alignment
+  const features = order === 'contribution' ? contributions.features : result.alignment.features
+  const gap = contributions.gap
+  return {
+    kind: 'bars',
+    title: fit(
+      `${order === 'contribution' ? 'Largest SAE feature contributions' : 'SAE features nearest the probe'} at layer ${result.layer} ${saeRunName(result)}`,
+      200,
+    ),
+    x_label: 'Share of the class gap (%)',
+    horizontal: true,
+    show_values: true,
+    bars: features.slice(0, 64).map((f) => ({ label: `#${f.feature}`, value: gap ? (100 * f.contribution) / gap : 0 })),
+  }
+}
+
+/** The sparse probes over k against the dense probe, drawn flat; OOD dashed in its probe's color, as here. */
+function sparseFigure(result: SaeProbeResponse): DataFigureRequest {
+  const ks = result.sparse?.ks ?? []
+  const metrics = result.sparse?.metrics ?? {}
+  const hasOod = metrics.ood_auroc != null && result.dense.ood_auroc != null
+  const flat = (v: number | null | undefined) => ks.map(() => (v != null && Number.isFinite(v) ? v : null))
+  const series = [
+    { label: 'SAE features, test', values: perPosition(metrics.test_auroc, ks.length), slot: 0 },
+    ...(hasOod ? [{ label: 'SAE features, OOD', values: perPosition(metrics.ood_auroc, ks.length), slot: 0, dash: 'dashed' as const }] : []),
+    { label: 'Dense probe, test', values: flat(result.dense.test_auroc), slot: 1 },
+    ...(hasOod ? [{ label: 'Dense probe, OOD', values: flat(result.dense.ood_auroc), slot: 1, dash: 'dashed' as const }] : []),
+  ]
+  const all = series.flatMap((s) => s.values).filter((v): v is number => v != null)
+  return {
+    kind: 'lines',
+    title: fit(`Sparse vs dense probe AUROC at layer ${result.layer} ${saeRunName(result)}`, 200),
+    x_label: 'SAE features used (k)',
+    y_label: 'AUROC',
+    column_labels: ks.map(String),
+    series,
+    y_min: Math.min(0.5, Math.floor(Math.min(...all, 1) * 10) / 10),
+    y_max: 1,
+  }
+}
+
 function saeFindings(result: SaeProbeResponse): Finding[] {
   const out: Finding[] = []
   const { fvu, info } = result.sae
@@ -465,15 +515,25 @@ export function SaePanel({ probe, lab, onShowPurchaseCredits }: { probe: CausalP
 
           <div className="pl-card-title">
             <h3>Features</h3>
-            <Segmented
-              ariaLabel="Order features by"
-              value={order}
-              onChange={setOrder}
-              options={[
-                { value: 'contribution', label: 'Contribution' },
-                { value: 'cosine', label: 'Cosine' },
-              ]}
-            />
+            <div className="pl-title-tools">
+              <Segmented
+                ariaLabel="Order features by"
+                value={order}
+                onChange={setOrder}
+                options={[
+                  { value: 'contribution', label: 'Contribution' },
+                  { value: 'cosine', label: 'Cosine' },
+                ]}
+              />
+              <FigureExport
+                filename={`probe-sae-features-${order}-${response.model}-${response.layer}`}
+                figure={() => featuresFigure(response, order)}
+                disabled={
+                  !response.alignment.contributions.gap ||
+                  (order === 'contribution' ? response.alignment.contributions.features : response.alignment.features).length === 0
+                }
+              />
+            </div>
           </div>
           <FeatureTable result={response} order={order} labelNames={response.dataset.label_names} />
           {order === 'cosine' && (
@@ -487,15 +547,22 @@ export function SaePanel({ probe, lab, onShowPurchaseCredits }: { probe: CausalP
             <>
               <div className="pl-card-title" style={{ marginTop: '1rem' }}>
                 <h3>Sparse vs dense probe · AUROC</h3>
-                <Segmented
-                  ariaLabel="Chart or table"
-                  value={view}
-                  onChange={setView}
-                  options={[
-                    { value: 'chart', label: 'Chart' },
-                    { value: 'table', label: 'Table' },
-                  ]}
-                />
+                <div className="pl-title-tools">
+                  <Segmented
+                    ariaLabel="Chart or table"
+                    value={view}
+                    onChange={setView}
+                    options={[
+                      { value: 'chart', label: 'Chart' },
+                      { value: 'table', label: 'Table' },
+                    ]}
+                  />
+                  <FigureExport
+                    filename={`probe-sae-sparse-${response.model}-${response.layer}`}
+                    figure={() => sparseFigure(response)}
+                    disabled={response.sparse.ks.length === 0}
+                  />
+                </div>
               </div>
               {view === 'chart' ? <SparseChart result={response} /> : <SparseTable result={response} />}
               <div className="pl-legend">

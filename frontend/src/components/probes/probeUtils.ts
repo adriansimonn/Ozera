@@ -212,6 +212,36 @@ export function saveRequest(
   }
 }
 
+// Figure exports
+
+/** Values at every sweep position: missing and non-finite values as gaps. */
+export function perPosition(values: (number | null | undefined)[] | null | undefined, positions: number): (number | null)[] {
+  return Array.from({ length: positions }, (_, i) => {
+    const v = values?.[i]
+    return v != null && Number.isFinite(v) ? v : null
+  })
+}
+
+/** Whether any value is a number (a figure of nothing but gaps isn't worth offering). */
+export function anyValue(...lists: (number | null | undefined)[][]): boolean {
+  return lists.some((values) => values.some((v) => v != null && Number.isFinite(v)))
+}
+
+/** The position's name in a title: "layer 5", or "the embeddings". */
+export function positionName(position: number): string {
+  return position === 0 ? 'the embeddings' : `layer ${position - 1}`
+}
+
+/** Text cut to what an export request takes (80 for a label, 200 for a title). */
+export function fit(text: string, limit = 80): string {
+  return text.length > limit ? `${text.slice(0, limit - 1)}…` : text
+}
+
+/** A probe score axis's title, saying which side is which class. */
+export function scoreAxisLabel(labelNames: [string, string]): string {
+  return fit(`Probe score (${fit(labelNames[1], 40)} above 0)`)
+}
+
 export function formatMetric(value: number | null | undefined, digits = 3): string {
   return value == null || Number.isNaN(value) ? '–' : value.toFixed(digits)
 }

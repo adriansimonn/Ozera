@@ -6,13 +6,15 @@
  */
 
 import { useEffect, useState, type KeyboardEvent, type PointerEvent } from 'react'
+import type { DataFigureRequest } from '../../types/export'
 import type { AblateProbeResponse, AblationCurve, PerPosition, ProbeEstimate } from '../../types/probes'
 import type { ProbeLab } from '../../hooks/useProbeLab'
 import { apiClient } from '../../api/client'
 import type { CausalProbe } from './CausalPanel'
+import { FigureExport } from '../export/FigureExport'
 import { ChartTooltip, Findings, RunBar, Segmented, StatTiles, type Finding, type TooltipRow } from '../lab/chartKit'
 import { pointerIn, useElementWidth, useLabColors, type LabColors } from '../lab/labTheme'
-import { estimateText, formatMetric, formatPercent, positionLabel } from './probeUtils'
+import { METHOD_SHORT, anyValue, estimateText, fit, formatMetric, formatPercent, perPosition, positionLabel } from './probeUtils'
 import { useAssistantPage } from '../../hooks/useAssistantPage'
 import { ablatePart } from '../assistant/pages/probes'
 
@@ -245,6 +247,38 @@ function AblationChart({ result }: { result: AblateProbeResponse }) {
   )
 }
 
+/**
+ * The curves as a figure: the same probes share the refit probes' color, dashed as here; the
+ * controls are a gray reference (their frozen probes are only in the table, as here).
+ */
+function ablationFigure(result: AblateProbeResponse): DataFigureRequest {
+  const positions = result.num_layers + 1
+  const values = (k: AblationCurve) => perPosition(result.curves[k], positions)
+  const all = (['clean', 'probe_frozen', 'probe_retrained', 'control_retrained'] as const)
+    .flatMap((k) => result.curves[k])
+    .filter((v): v is number => v != null)
+  const yMin = Math.min(0.4, Math.floor(Math.min(...all) * 10) / 10)
+  return {
+    kind: 'lines',
+    title: fit(`Test AUROC by layer, direction ablated (${METHOD_SHORT[result.method]}, layer ${result.layer}): ${result.dataset.name} · ${result.model}`, 200),
+    x_label: 'Layer',
+    y_label: 'Test AUROC',
+    column_labels: Array.from({ length: positions }, (_, i) => positionLabel(i)),
+    series: [
+      { label: CURVE_LABELS.clean, values: values('clean'), slot: 0 },
+      { label: CURVE_LABELS.probe_retrained, values: values('probe_retrained'), slot: 1 },
+      { label: CURVE_LABELS.probe_frozen, values: values('probe_frozen'), slot: 1, dash: 'dashed' },
+      { label: CURVE_LABELS.control_retrained, values: values('control_retrained'), style: 'dashed' },
+    ],
+    references: [
+      ...(yMin < 0.5 ? [{ label: 'Chance', value: 0.5 }] : []),
+      { label: 'Probe’s layer', value: result.layer + 1, axis: 'x' as const },
+    ],
+    y_min: yMin,
+    y_max: 1,
+  }
+}
+
 function AblationTable({ result }: { result: AblateProbeResponse }) {
   const colors = useLabColors()
   const keys: AblationCurve[] = ['clean', 'probe_frozen', 'probe_retrained', 'control_frozen', 'control_retrained']
@@ -407,15 +441,22 @@ export function AblationPanel({
 
           <div className="pl-card-title">
             <h3>Test AUROC by layer</h3>
-            <Segmented
-              ariaLabel="Chart or table"
-              value={view}
-              onChange={setView}
-              options={[
-                { value: 'chart', label: 'Chart' },
-                { value: 'table', label: 'Table' },
-              ]}
-            />
+            <div className="pl-title-tools">
+              <Segmented
+                ariaLabel="Chart or table"
+                value={view}
+                onChange={setView}
+                options={[
+                  { value: 'chart', label: 'Chart' },
+                  { value: 'table', label: 'Table' },
+                ]}
+              />
+              <FigureExport
+                filename={`probe-ablation-${response.method}-${response.model}-${response.layer}`}
+                figure={() => ablationFigure(response)}
+                disabled={!anyValue(...Object.values(response.curves))}
+              />
+            </div>
           </div>
           {view === 'chart' ? <AblationChart result={response} /> : <AblationTable result={response} />}
           <div className="pl-legend">

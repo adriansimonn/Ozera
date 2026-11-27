@@ -8,11 +8,11 @@
 import { useState, type KeyboardEvent, type PointerEvent } from 'react'
 import type { GeometryLab } from '../../hooks/useGeometryLab'
 import type { GeometryRun, PerPosition } from '../../types/geometry'
+import { FigureExport } from '../export/FigureExport'
 import { ChartTooltip, Placeholder, Segmented, type TooltipRow } from '../lab/chartKit'
 import { pointerIn, useElementWidth, useLabColors } from '../lab/labTheme'
+import { figureName, layerFigure, type LayerMetric } from './geometryFigures'
 import { formatPercent, formatValue, layerName, linePath, positionLabel } from './geometryUtils'
-
-type LayerMetric = 'shape' | 'neighbors' | 'dimension' | 'between'
 
 interface Series {
   key: string
@@ -208,15 +208,21 @@ function LayerChartBody({ lab, run }: { lab: GeometryLab; run: GeometryRun }) {
 
         <div className="pl-card-title">
           <h3>{data.title}</h3>
-          <Segmented
-            ariaLabel="Chart or table"
-            value={view}
-            onChange={setView}
-            options={[
-              { value: 'chart', label: 'Chart' },
-              { value: 'table', label: 'Table' },
-            ]}
-          />
+          <div className="gl-title-tools">
+            <Segmented
+              ariaLabel="Chart or table"
+              value={view}
+              onChange={setView}
+              options={[
+                { value: 'chart', label: 'Chart' },
+                { value: 'table', label: 'Table' },
+              ]}
+            />
+            <FigureExport
+              filename={figureName(run.concept.name, active === 'shape' ? `r2-${run.shapes?.dims[dimsIndex] ?? ''}-pcs` : active, 'by-layer', run.model)}
+              figure={() => layerFigure(run, active, data, focusId, dimsIndex, position, lab.modelName(run.model))}
+            />
+          </div>
         </div>
 
         <div ref={ref}>

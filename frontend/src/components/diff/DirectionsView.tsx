@@ -7,7 +7,7 @@
 import type { DiffLab } from '../../hooks/useDiffLab'
 import type { ComponentTest, DirectionsRun, TokenContext } from '../../types/diff'
 import { Dropdown } from '../common/Dropdown'
-import { FigureExport } from '../attribution/FigureExport'
+import { FigureExport } from '../export/FigureExport'
 import { Findings, Placeholder, RunBar, StatTiles, type Finding } from '../lab/chartKit'
 import { useElementWidth, useLabColors } from '../lab/labTheme'
 import { estimateText, pairName, percent, positionName, tokenLabel, value } from './diffUtils'
@@ -242,17 +242,15 @@ function Result({ lab, run }: { lab: DiffLab; run: DirectionsRun }) {
                 kind: 'bars',
                 title: `KL closed by each component at ${positionName(run.layer).toLowerCase()}: ${name}`,
                 y_label: 'Share of the KL closed',
-                baseline: run.test.full_closed ?? undefined,
-                baseline_label: 'Whole difference',
                 bars: [
                   ...run.test.components.flatMap((t) => {
                     const values = t.controls.map((c) => c.closed ?? 0)
                     return [
                       { label: `${t.index}`, value: t.closed ?? 0 },
-                      ...(values.length ? [{ label: `${t.index}: random`, value: values.reduce((a, b) => a + b, 0) / values.length, marks: values }] : []),
+                      ...(values.length ? [{ label: `${t.index}: random`, value: values.reduce((a, b) => a + b, 0) / values.length, marks: values, muted: true }] : []),
                     ]
                   }),
-                  { label: `Top ${run.test.joint.count}`, value: run.test.joint.closed ?? 0 },
+                  { label: `Top ${run.test.joint.count}`, value: run.test.joint.closed ?? 0, muted: true },
                 ],
               })}
             />

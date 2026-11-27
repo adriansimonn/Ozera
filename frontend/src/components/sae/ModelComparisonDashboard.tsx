@@ -664,6 +664,7 @@ export function ModelComparisonDashboard({
                 title="Feature Similarity Matrix"
                 subtitle="Pairwise similarity between top features of each SAE. Brighter = more similar."
                 labelPrefix="F"
+                compares="features"
               />
             )}
 

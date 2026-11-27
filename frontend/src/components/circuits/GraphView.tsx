@@ -6,12 +6,14 @@
 
 import type { CircuitLab } from '../../hooks/useCircuitLab'
 import type { CircuitGraph, GraphNode } from '../../types/circuits'
+import type { DataFigureRequest } from '../../types/export'
 import { Spinner } from '../common/Spinner'
-import { FigureExport } from '../attribution/FigureExport'
+import { FigureExport } from '../export/FigureExport'
 import { Findings, Placeholder, Segmented, StatTiles, type Finding } from '../lab/chartKit'
 import { useLabColors } from '../lab/labTheme'
 import { CircuitGraphChart } from './CircuitGraphChart'
 import {
+  OVERVIEW_EDGES,
   SHOWN_OPTIONS,
   errorShare,
   logits,
@@ -67,6 +69,26 @@ function EdgeList({ title, edges, lab, hint }: { title: string; edges: NodeEdge[
       </ul>
     </div>
   )
+}
+
+/** The "Fires on" strip as a figure: the prompt's tokens shaded by the feature's activation (bare where it's 0), its own position outlined. */
+function firesFigure(node: GraphNode, graph: CircuitGraph): DataFigureRequest {
+  const fires = node.fires ?? []
+  const name = nodeName(node)
+  return {
+    kind: 'tokens',
+    title: `Where ${name} fires (${graph.model})`,
+    value_label: `Activation of ${name}`,
+    diverging: false,
+    vmin: 0,
+    texts: [
+      {
+        tokens: graph.tokens.map(showToken),
+        values: graph.tokens.map((_, position) => ((fires[position] ?? 0) > 0 ? fires[position] : null)),
+        marked: node.position < graph.tokens.length ? [node.position] : [],
+      },
+    ],
+  }
 }
 
 /** The prompt's tokens, shaded by a feature's activation on each. */
@@ -166,8 +188,16 @@ function NodeDetail({ lab, graph }: { lab: CircuitLab; graph: CircuitGraph }) {
             </div>
           </div>
           <div>
-            <div className="pl-control-label" title="Its activation at every position of the prompt; this node’s position is outlined">
-              Fires on
+            <div className="ct-fires-title">
+              <div className="pl-control-label" title="Its activation at every position of the prompt; this node’s position is outlined">
+                Fires on
+              </div>
+              <FigureExport
+                filename={`circuit-fires-L${node.layer}-${node.feature}-${graph.model}`}
+                label="Export where it fires"
+                disabled={!node.fires?.length}
+                figure={() => firesFigure(node, graph)}
+              />
             </div>
             <Fires node={node} graph={graph} />
           </div>
@@ -287,7 +317,8 @@ export function GraphView({ lab }: { lab: CircuitLab }) {
                 const order = new Map(indices.map((index, i) => [index, i]))
                 const { source, target, weight, share } = graph.edges
                 const edges: number[][] = []
-                for (let i = 0; i < source.length && edges.length < 400; i++) {
+                // The edges the chart draws when no node is focused: the strongest among those shown
+                for (let i = 0; i < source.length && edges.length < OVERVIEW_EDGES; i++) {
                   const from = order.get(source[i])
                   const to = order.get(target[i])
                   if (from != null && to != null) edges.push([from, to, weight[i], share[i]])
@@ -328,6 +359,10 @@ export function GraphView({ lab }: { lab: CircuitLab }) {
           <FeatureTable lab={lab} graph={graph} />
         </section>
       </div>
+      <style>{`
+        .circuit-lab .ct-fires-title { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; margin-bottom: 0.15rem; }
+        .circuit-lab .ct-detail .ct-fires-title .pl-control-label { margin-bottom: 0; }
+      `}</style>
     </>
   )
 }

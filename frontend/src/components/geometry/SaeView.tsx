@@ -7,18 +7,19 @@
  * per run and SAE, and any two on the same values can be compared side by side.
  */
 
-import { useEffect, useMemo, useRef, useState, type PointerEvent } from 'react'
-import { Download } from 'lucide-react'
+import { useEffect, useMemo, useState, type PointerEvent } from 'react'
 import { apiClient } from '../../api/client'
 import { runConceptSpec, type GeometryLab } from '../../hooks/useGeometryLab'
 import type { ProbeSaeInfo } from '../../types/probes'
 import type { GeometryRun, GeometrySaeEstimate, GeometrySaeRequest, GeometrySaeResult, PerPosition, SaeShapeFit, SaeVerdict } from '../../types/geometry'
 import { Dropdown } from '../common/Dropdown'
+import { FigureExport } from '../export/FigureExport'
 import { ChartTooltip, Findings, Placeholder, RunBar, Segmented, StatTiles, type Finding, type Tile, type TooltipRow } from '../lab/chartKit'
 import { pointerIn, useElementWidth, useLabColors } from '../lab/labTheme'
 import { FeatureLink } from '../lab/FeatureLink'
 import { formatWidth, refKey, saeBrowserUrl } from '../lab/saeLinks'
-import { READ_LABELS, closedPath, downloadSvg, exampleText, formatPercent, formatValue, layerName, linePath, sameValues, sequentialColor } from './geometryUtils'
+import { atLayer, figureName, supportFigure, tuningFigure } from './geometryFigures'
+import { READ_LABELS, closedPath, exampleText, formatPercent, formatValue, layerName, linePath, sameValues, sequentialColor } from './geometryUtils'
 import { useAssistantPage } from '../../hooks/useAssistantPage'
 import { saePart } from '../assistant/pages/geometry'
 
@@ -470,7 +471,8 @@ function SaeResults({
           <SupportChart
             fit={fit}
             other={other && otherFit ? { fit: otherFit, label: other.label } : null}
-            filename={`${run.concept.name}-${result.model}-L${result.layer}-sae-r2`.replace(/[^\w.-]+/g, '_')}
+            filename={figureName(run.concept.name, 'sae-r2', fit.dims == null ? 'all-dims' : `${fit.dims}-pcs`, `layer-${result.layer}`, result.model)}
+            figureTitle={`Restricted-support R², ${dimsText(fit.dims)}: ${run.concept.name} · ${info.name}`}
           />
         </section>
         <section className="pl-panel">
@@ -516,10 +518,19 @@ interface SupportSeries {
 const CHART_HEIGHT = 320
 const CHART_MARGIN = { top: 14, right: 96, bottom: 34, left: 40 }
 
-function SupportChart({ fit, other, filename }: { fit: SaeShapeFit; other: { fit: SaeShapeFit; label: string } | null; filename: string }) {
+function SupportChart({
+  fit,
+  other,
+  filename,
+  figureTitle,
+}: {
+  fit: SaeShapeFit
+  other: { fit: SaeShapeFit; label: string } | null
+  filename: string
+  figureTitle: string
+}) {
   const colors = useLabColors()
   const { ref, width } = useElementWidth<HTMLDivElement>(420)
-  const svgRef = useRef<SVGSVGElement>(null)
   const [hover, setHover] = useState<{ n: number; px: number; py: number } | null>(null)
 
   const series: SupportSeries[] = [
@@ -567,18 +578,10 @@ function SupportChart({ fit, other, filename }: { fit: SaeShapeFit; other: { fit
         <h3 title="R² of the centered class means written by the first n features' fixed contributions (tuning curve × decoder row), in greedy order, by decoder cosine, and in random orders">
           Restricted-support R² · {dimsText(fit.dims)}
         </h3>
-        <button
-          type="button"
-          className="pl-icon-button"
-          title="Download SVG"
-          aria-label="Download SVG"
-          onClick={() => svgRef.current && downloadSvg(svgRef.current, `${filename}.svg`, colors.surface)}
-        >
-          <Download className="pl-icon" />
-        </button>
+        <FigureExport filename={filename} figure={() => supportFigure(fit, other, figureTitle, yMin)} disabled={series.every((s) => s.values.length === 0)} />
       </div>
       <div ref={ref} className="pl-chart">
-        <svg ref={svgRef} width={width} height={CHART_HEIGHT} role="img" aria-label="R² against the number of features, greedy, by cosine and random">
+        <svg width={width} height={CHART_HEIGHT} role="img" aria-label="R² against the number of features, greedy, by cosine and random">
           {yTicks.map((t) => (
             <g key={t}>
               <line x1={CHART_MARGIN.left} x2={CHART_MARGIN.left + innerW} y1={y(t)} y2={y(t)} stroke={colors.grid} />
@@ -660,7 +663,6 @@ function stripFeatures(fit: SaeShapeFit): number[] {
 function TuningStrip({ run, result, fit, title }: { run: GeometryRun; result: GeometrySaeResult; fit: SaeShapeFit; title: string }) {
   const colors = useLabColors()
   const { ref, width } = useElementWidth<HTMLDivElement>(420)
-  const svgRef = useRef<SVGSVGElement>(null)
   const [order, setOrder] = useState<StripOrder>('greedy')
   const [hover, setHover] = useState<{ i: number; j: number; px: number; py: number } | null>(null)
   const values = result.values
@@ -712,7 +714,7 @@ function TuningStrip({ run, result, fit, title }: { run: GeometryRun; result: Ge
     <div>
       <div className="pl-card-title">
         <h3 title="Each feature's mean activation per value, scaled to its own peak: its receptive field">{title}</h3>
-        <div style={{ display: 'inline-flex', gap: '0.4rem', alignItems: 'center' }}>
+        <div className="gl-title-tools">
           <Segmented
             ariaLabel="Order features by"
             value={order}
@@ -722,19 +724,15 @@ function TuningStrip({ run, result, fit, title }: { run: GeometryRun; result: Ge
               { value: 'peak', label: 'Peak', title: 'By the value each one peaks at' },
             ]}
           />
-          <button
-            type="button"
-            className="pl-icon-button"
-            title="Download SVG"
-            aria-label="Download SVG"
-            onClick={() => svgRef.current && downloadSvg(svgRef.current, `${run.concept.name}-L${result.layer}-tuning.svg`.replace(/[^\w.-]+/g, '_'), colors.surface)}
-          >
-            <Download className="pl-icon" />
-          </button>
+          <FigureExport
+            filename={figureName(run.concept.name, 'sae-tuning', order === 'peak' ? 'by-peak' : null, `layer-${result.layer}`, result.model)}
+            figure={() => tuningFigure(features, tuning, values, n90Row, `Tuning curves ${atLayer(result.position)}: ${run.concept.name} · ${result.sae.info.name}`)}
+            disabled={rows === 0}
+          />
         </div>
       </div>
       <div ref={ref} className="pl-chart">
-        <svg ref={svgRef} width={width} height={height} role="img" aria-label="Tuning curves: each feature's mean activation per value">
+        <svg width={width} height={height} role="img" aria-label="Tuning curves: each feature's mean activation per value">
           <g transform={`translate(${STRIP_MARGIN.left},${STRIP_MARGIN.top})`}>
             {features.map((f, i) => {
               const t = tuning(f)

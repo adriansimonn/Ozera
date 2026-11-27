@@ -8,10 +8,12 @@
  */
 
 import { useId, useState, type PointerEvent } from 'react'
+import type { DataFigureRequest } from '../../types/export'
 import type { MonitorProbeInfo, MonitorTrace } from '../../types/probes'
+import { FigureExport } from '../export/FigureExport'
 import { ChartTooltip, LabKitStyles } from '../lab/chartKit'
 import { divergingColor, inkOn, pointerIn, useElementWidth, useLabColors } from '../lab/labTheme'
-import { formatScore } from './probeUtils'
+import { anyValue, fit, formatScore, scoreAxisLabel } from './probeUtils'
 
 interface ProbeMonitorProps {
   trace: MonitorTrace
@@ -35,6 +37,34 @@ function scoreScale(trace: MonitorTrace, probe: MonitorProbeInfo): number {
   return Math.max(generated[Math.floor(0.98 * (generated.length - 1))], 1e-6)
 }
 
+/** How far the trace's axis reaches either side of zero. */
+function traceRange(trace: MonitorTrace, scale: number): number {
+  return Math.max(scale * 1.6, ...trace.scores.slice(trace.promptTokens).map((s) => (s == null ? 0 : Math.min(Math.abs(s), scale * 3))))
+}
+
+// The longest trace a figure takes
+const MAX_FIGURE_TOKENS = 2000
+
+/** The trace as a figure: the score over the tokens, zero and the prompt's end marked, on the axis drawn here. */
+function traceFigure(trace: MonitorTrace, probe: MonitorProbeInfo): DataFigureRequest {
+  const range = traceRange(trace, scoreScale(trace, probe))
+  const promptEnd = Math.min(trace.promptTokens, trace.tokens.length)
+  return {
+    kind: 'lines',
+    title: fit(`Probe score by token: ${probe.name} · layer ${probe.layer}`, 200),
+    x_label: 'Token',
+    y_label: scoreAxisLabel(probe.labelNames),
+    column_labels: trace.tokens,
+    series: [{ label: fit(probe.name), values: trace.scores.map((s) => (s != null && Number.isFinite(s) ? s : null)) }],
+    references: [
+      { value: 0 },
+      ...(promptEnd > 0 && promptEnd < trace.tokens.length ? [{ label: 'End of prompt', value: promptEnd - 0.5, axis: 'x' as const }] : []),
+    ],
+    y_min: -range,
+    y_max: range,
+  }
+}
+
 function ScoreTrace({ trace, probe }: { trace: MonitorTrace; probe: MonitorProbeInfo }) {
   const colors = useLabColors()
   const { ref, width } = useElementWidth<HTMLDivElement>(480)
@@ -43,7 +73,7 @@ function ScoreTrace({ trace, probe }: { trace: MonitorTrace; probe: MonitorProbe
 
   const n = trace.tokens.length
   const scale = scoreScale(trace, probe)
-  const range = Math.max(scale * 1.6, ...trace.scores.slice(trace.promptTokens).map((s) => (s == null ? 0 : Math.min(Math.abs(s), scale * 3))))
+  const range = traceRange(trace, scale)
   const innerW = Math.max(width - MARGIN.left - MARGIN.right, 60)
   const innerH = HEIGHT - MARGIN.top - MARGIN.bottom
   const x = (i: number) => MARGIN.left + (n > 1 ? (i / (n - 1)) * innerW : innerW / 2)
@@ -173,7 +203,16 @@ export function ProbeMonitor({ trace, probe, live }: ProbeMonitorProps) {
         <span className="pl-note">
           {probe.name} · layer {probe.layer}
         </span>
-        {live && <span className="pm-live" style={{ color: colors.classes[1] }}>● live</span>}
+        <span className="pm-tools">
+          {live && <span className="pm-live" style={{ color: colors.classes[1] }}>● live</span>}
+          {trace.tokens.length > 1 && (
+            <FigureExport
+              filename={`probe-monitor-${probe.name}-${probe.layer}`}
+              figure={() => traceFigure(trace, probe)}
+              disabled={!anyValue(trace.scores) || trace.tokens.length > MAX_FIGURE_TOKENS}
+            />
+          )}
+        </span>
       </div>
       <div className="pm-summary">
         {generated.length === 0 ? (
@@ -238,7 +277,8 @@ export function ProbeMonitor({ trace, probe, live }: ProbeMonitorProps) {
         .probe-monitor { border: 1px solid var(--oz-rule); padding: 0.9rem 1rem; margin-top: 0.9rem; text-align: left; }
         .probe-monitor .pm-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.6rem; margin-bottom: 0.4rem; }
         .probe-monitor .pm-title { font-size: 0.95rem; font-weight: 500; letter-spacing: -0.015em; }
-        .probe-monitor .pm-live { color: var(--oz-fg-dim); font-size: 0.8rem; margin-left: auto; }
+        .probe-monitor .pm-live { color: var(--oz-fg-dim); font-size: 0.8rem; }
+        .probe-monitor .pm-tools { display: flex; align-items: center; gap: 0.6rem; margin-left: auto; align-self: center; }
         .probe-monitor .pm-summary { display: flex; flex-wrap: wrap; gap: 0.3rem 1.1rem; font-size: 0.85rem; margin-bottom: 0.5rem; }
         .probe-monitor .pm-tokens-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.75rem; margin: 0.45rem 0; }
         .probe-monitor .pm-link {

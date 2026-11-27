@@ -13,7 +13,7 @@ import { Placeholder, Segmented, StatTiles } from '../lab/chartKit'
 import { AttentionHeatmap } from '../visualization/AttentionHeatmap'
 import { attentionPattern, effect, effectUnit, gridScale, headName, tokenLabel } from './attributionUtils'
 import { EffectHeatmap } from './EffectHeatmap'
-import { FigureExport } from './FigureExport'
+import { FigureExport } from '../export/FigureExport'
 import { PairText } from './SweepView'
 
 type Quantity = 'estimate' | 'exact' | 'direct'
@@ -48,6 +48,24 @@ function HeadDetail({ lab, run, layer, head }: { lab: AttributionLab; run: Attri
     <section className="pl-panel">
       <div className="pl-card-title">
         <h3>Head {headName(layer, head)}</h3>
+        <FigureExport
+          filename={`attention-${headName(layer, head)}-${run.model}`}
+          disabled={!pattern || !tokens}
+          figure={() => ({
+            kind: 'heatmap',
+            title: `Head ${headName(layer, head)} attention, pair ${pair + 1} clean: ${run.task_name} · ${run.model}`,
+            values: pattern ?? [],
+            row_labels: tokens,
+            column_labels: tokens,
+            x_label: 'To token',
+            y_label: 'From token',
+            value_label: 'Attention weight',
+            diverging: false,
+            colormap: 'inferno',
+            vmin: 0,
+            square: true,
+          })}
+        />
       </div>
       <StatTiles
         tiles={[
@@ -149,12 +167,14 @@ export function HeadsView({ lab }: { lab: AttributionLab }) {
             <h3 title={QUANTITY_TITLES[shown]}>{QUANTITY_LABELS[shown]} by head</h3>
             <FigureExport
               filename={`heads-${shown}-${run.model}`}
+              disabled={shown === 'exact' && verified === 0}
               figure={() => ({
                 kind: 'heatmap',
                 title: `Heads, ${QUANTITY_LABELS[shown].toLowerCase()}: ${run.task_name} · ${run.model}`,
-                values: grid,
+                // Heads not verified yet are left gray rather than drawn as no effect
+                values: run.heads.map((row, layer) => row.map((_, head) => value(layer, head))),
                 row_labels: grid.map((_, layer) => String(layer)),
-                column_labels: grid[0].map((_, head) => String(head)),
+                column_labels: (grid[0] ?? []).map((_, head) => String(head)),
                 x_label: 'Head',
                 y_label: 'Layer',
                 value_label: `${QUANTITY_LABELS[shown]} (${unit})`,

@@ -8,7 +8,7 @@ import type { DiffLab } from '../../hooks/useDiffLab'
 import type { PatchRun } from '../../types/diff'
 import { PATCH_KINDS } from '../../types/diff'
 import { EffectHeatmap } from '../attribution/EffectHeatmap'
-import { FigureExport } from '../attribution/FigureExport'
+import { FigureExport } from '../export/FigureExport'
 import { Findings, Placeholder, RunBar, Segmented, StatTiles, type Finding } from '../lab/chartKit'
 import { useLabColors } from '../lab/labTheme'
 import { KIND_LABELS, KIND_TITLES, donorNames, estimateText, nats, percent, tokenLabel } from './diffUtils'
@@ -161,12 +161,15 @@ function Result({ run }: { run: PatchRun }) {
               <FigureExport
                 filename={`diff-patch-layers-${run.kind}-${run.base}`}
                 figure={() => ({
-                  kind: 'lines',
+                  kind: 'bars',
                   title: `Patching ${name}, ${KIND_LABELS[run.kind].toLowerCase()} at every position`,
-                  x_label: 'Layer',
-                  y_label: 'Share of the KL closed',
-                  column_labels: run.all_positions.map((_, layer) => String(layer)),
-                  series: [{ label: 'Every position patched', values: run.all_positions.map((kl) => 1 - kl / run.kl_base) }],
+                  horizontal: true,
+                  x_label: 'Share of the KL closed',
+                  y_label: 'Layer',
+                  // The screen's axis: from making the gap twice as wide to closing it
+                  y_min: -1,
+                  y_max: 1,
+                  bars: run.all_positions.map((kl, layer) => ({ label: String(layer), value: closed(kl, run.kl_base) })),
                 })}
               />
             </div>

@@ -8,7 +8,8 @@ import { useMemo, useState, type KeyboardEvent, type PointerEvent } from 'react'
 import type { DiffLab, TokenColor } from '../../hooks/useDiffLab'
 import type { LayerMeasure, LayersRun } from '../../types/diff'
 import { LAYER_MEASURES } from '../../types/diff'
-import { FigureExport } from '../attribution/FigureExport'
+import type { DataFigureRequest, FigureText } from '../../types/export'
+import { FigureExport } from '../export/FigureExport'
 import { ChartTooltip, Findings, Placeholder, Segmented, StatTiles, type Finding, type TooltipRow } from '../lab/chartKit'
 import { divergingColor, inkOn, pointerIn, useElementWidth, useLabColors } from '../lab/labTheme'
 import {
@@ -36,6 +37,10 @@ const HALVES_SHARE = 0.25
 const HALVES_FLOOR = 0.05
 // Texts shown in the token map before "Show all"
 const SHOWN_TEXTS = 6
+// What a token figure holds (backend/api/export.py MAX_FIGURE_TEXTS, MAX_FIGURE_TOKENS, MAX_LABEL)
+const FIGURE_TEXTS = 24
+const FIGURE_TOKENS = 4000
+const FIGURE_LABEL = 80
 const DIVERGENT_TOKENS = 10
 // Characters of a text shown before one of its tokens
 const CONTEXT_CHARS = 26
@@ -91,6 +96,59 @@ function linePath(values: Profile, x: (i: number) => number, y: (v: number) => n
   return path
 }
 
+/** A profile chart's y axis, [bottom, top]: distance from 0, the others up to 1. */
+function profileAxis(run: LayersRun, measure: LayerMeasure): [number, number] {
+  const chance = measure === 'cka' ? run.cka_chance : []
+  const all = [...run[measure], ...(run.halves[measure] ?? []).flat(), ...chance].filter((v): v is number => v != null)
+  if (measure === 'distance') return [0, Math.max(0.5, Math.ceil(Math.max(...all, 0) * 10) / 10)]
+  return [Math.max(0, Math.min(0.5, Math.floor(Math.min(...all, 1) * 10) / 10)), 1]
+}
+
+/** The top of the token map's scale: the 98th percentile, so a few extreme tokens don't wash the rest out. */
+function tokenScale(run: LayersRun, byDistance: boolean, distances: number[]): number {
+  const values = byDistance ? distances.filter((v) => v >= 0) : run.texts.flatMap((t) => t.kl)
+  if (values.length === 0) return 1
+  const sorted = [...values].sort((a, b) => a - b)
+  return Math.max(sorted[Math.floor(0.98 * (sorted.length - 1))], 1e-6)
+}
+
+/**
+ * The token map as a figure: the texts shown, as many as a figure holds, each token shaded as on
+ * screen (a text's first token and the tokens left out bare).
+ */
+function tokensFigure(run: LayersRun, color: TokenColor, layer: number, allTexts: boolean): DataFigureRequest {
+  const position = Math.min(layer, run.num_layers)
+  const byDistance = color === 'distance'
+  const distances = run.token_distance[position] ?? []
+  const offsets = tokenOffsets(run.texts)
+  const texts: FigureText[] = []
+  let room = FIGURE_TOKENS
+  for (const [t, text] of (allTexts ? run.texts : run.texts.slice(0, SHOWN_TEXTS)).entries()) {
+    const lead = text.lead ?? []
+    const count = lead.length + text.tokens.length
+    if (texts.length >= FIGURE_TEXTS || (texts.length > 0 && count > room)) break
+    if (text.tokens.length === 0) continue
+    const values = text.tokens.map((_, i) => {
+      const raw = byDistance ? (distances[offsets[t] + i] ?? -1) : text.kl[i]
+      return raw == null || raw < 0 ? null : raw
+    })
+    // Only a first text longer than a figure holds is cut
+    texts.push({ tokens: [...lead, ...text.tokens].slice(0, room), values: [...lead.map(() => null), ...values].slice(0, room) })
+    room -= Math.min(count, room)
+  }
+  const what = byDistance ? `Distance at ${positionName(position).toLowerCase()}` : 'Next-token KL'
+  const kl = `KL(${run.other_name} ‖ ${run.base_name}), nats`
+  return {
+    kind: 'tokens',
+    title: `${what} by token: ${pairName(run)} (${run.texts_name})`,
+    value_label: byDistance ? what : kl.length <= FIGURE_LABEL ? kl : `${what}, nats`,
+    diverging: false,
+    vmin: 0,
+    vmax: tokenScale(run, byDistance, distances),
+    texts,
+  }
+}
+
 /** A measure at every residual stream position: all texts, each half, and CKA's chance level. */
 function ProfileChart({ lab, run }: { lab: DiffLab; run: LayersRun }) {
   const colors = useLabColors()
@@ -103,9 +161,7 @@ function ProfileChart({ lab, run }: { lab: DiffLab; run: LayersRun }) {
   const positions = run.num_layers + 1
   const position = Math.min(lab.position, positions - 1)
 
-  const all = [...whole, ...(halves ?? []).flat(), ...(chance ?? [])].filter((v): v is number => v != null)
-  const top = measure === 'distance' ? Math.max(0.5, Math.ceil(Math.max(...all, 0) * 10) / 10) : 1
-  const bottom = measure === 'distance' ? 0 : Math.max(0, Math.min(0.5, Math.floor(Math.min(...all, 1) * 10) / 10))
+  const [bottom, top] = profileAxis(run, measure)
   const innerW = Math.max(width - MARGIN.left - MARGIN.right, 50)
   const innerH = HEIGHT - MARGIN.top - MARGIN.bottom
   const step = positions > 1 ? innerW / (positions - 1) : innerW
@@ -255,22 +311,15 @@ function ProfileTable({ lab, run }: { lab: DiffLab; run: LayersRun }) {
 }
 
 /** The texts, token by token, colored by the KL of the two models' predictions or by their distance at the chosen layer. */
-function TokenMap({ lab, run }: { lab: DiffLab; run: LayersRun }) {
+function TokenMap({ lab, run, all, setAll }: { lab: DiffLab; run: LayersRun; all: boolean; setAll: (all: boolean) => void }) {
   const colors = useLabColors()
   const [hovered, setHovered] = useState<{ text: number; index: number } | null>(null)
-  const [all, setAll] = useState(false)
   const offsets = useMemo(() => tokenOffsets(run.texts), [run])
   const position = Math.min(lab.position, run.num_layers)
   const byDistance = lab.tokenColor === 'distance'
   const distances = useMemo(() => run.token_distance[position] ?? [], [run, position])
 
-  const scale = useMemo(() => {
-    const values = byDistance ? distances.filter((v) => v >= 0) : run.texts.flatMap((t) => t.kl)
-    if (values.length === 0) return 1
-    // The 98th percentile, so a few extreme tokens don't wash the rest out
-    const sorted = [...values].sort((a, b) => a - b)
-    return Math.max(sorted[Math.floor(0.98 * (sorted.length - 1))], 1e-6)
-  }, [run, byDistance, distances])
+  const scale = useMemo(() => tokenScale(run, byDistance, distances), [run, byDistance, distances])
 
   const shown = all ? run.texts : run.texts.slice(0, SHOWN_TEXTS)
   const at = hovered ? run.texts[hovered.text] : null
@@ -372,6 +421,7 @@ function Divergent({ run }: { run: LayersRun }) {
 
 export function LayersView({ lab }: { lab: DiffLab }) {
   const [table, setTable] = useState<'chart' | 'table'>('chart')
+  const [allTexts, setAllTexts] = useState(false)
   const run = lab.run
   if (!run) {
     return (
@@ -430,18 +480,24 @@ export function LayersView({ lab }: { lab: DiffLab }) {
             />
             <FigureExport
               filename={`diff-${lab.measure}-${run.base}`}
-              figure={() => ({
-                kind: 'lines',
-                title: `${MEASURE_LABELS[lab.measure]} by layer: ${name} (${run.texts_name})`,
-                x_label: 'Layer',
-                y_label: MEASURE_LABELS[lab.measure],
-                column_labels: labels,
-                series: [
-                  { label: 'All texts', values: run[lab.measure] },
-                  ...(halves ? halves.map((values, h) => ({ label: `Half ${h === 0 ? 'A' : 'B'}`, values, style: 'faint' as const })) : []),
-                  ...(lab.measure === 'cka' ? [{ label: 'Chance', values: run.cka_chance, style: 'dashed' as const }] : []),
-                ],
-              })}
+              figure={() => {
+                // The screen's y axis: distance from 0, the others up to 1
+                const [low, high] = profileAxis(run, lab.measure)
+                return {
+                  kind: 'lines',
+                  title: `${MEASURE_LABELS[lab.measure]} by layer: ${name} (${run.texts_name})`,
+                  x_label: 'Layer',
+                  y_label: MEASURE_LABELS[lab.measure],
+                  y_min: low,
+                  y_max: high,
+                  column_labels: labels,
+                  series: [
+                    { label: 'All texts', values: run[lab.measure] },
+                    ...(halves ? halves.map((values, h) => ({ label: `Half ${h === 0 ? 'A' : 'B'}`, values, style: 'faint' as const })) : []),
+                    ...(lab.measure === 'cka' ? [{ label: 'Chance', values: run.cka_chance, style: 'dashed' as const }] : []),
+                  ],
+                }
+              }}
             />
           </div>
         </div>
@@ -466,17 +522,24 @@ export function LayersView({ lab }: { lab: DiffLab }) {
         <section className="pl-panel">
           <div className="pl-card-title">
             <h3>Tokens</h3>
-            <Segmented
-              ariaLabel="Color tokens by"
-              value={lab.tokenColor}
-              onChange={(v: TokenColor) => lab.setTokenColor(v)}
-              options={[
-                { value: 'kl', label: 'KL', title: 'How far apart the two models’ next-token predictions are after each token' },
-                { value: 'distance', label: `Distance · ${positionLabel(Math.min(lab.position, run.num_layers))}`, title: 'Each token’s distance between the two models at the chosen layer' },
-              ]}
-            />
+            <div className="df-title-tools">
+              <Segmented
+                ariaLabel="Color tokens by"
+                value={lab.tokenColor}
+                onChange={(v: TokenColor) => lab.setTokenColor(v)}
+                options={[
+                  { value: 'kl', label: 'KL', title: 'How far apart the two models’ next-token predictions are after each token' },
+                  { value: 'distance', label: `Distance · ${positionLabel(Math.min(lab.position, run.num_layers))}`, title: 'Each token’s distance between the two models at the chosen layer' },
+                ]}
+              />
+              <FigureExport
+                filename={`diff-tokens-${lab.tokenColor}-${run.base}`}
+                disabled={!run.texts.some((t) => t.tokens.length > 0)}
+                figure={() => tokensFigure(run, lab.tokenColor, lab.position, allTexts)}
+              />
+            </div>
           </div>
-          <TokenMap lab={lab} run={run} />
+          <TokenMap lab={lab} run={run} all={allTexts} setAll={setAllTexts} />
         </section>
         <section className="pl-panel">
           <div className="pl-card-title">

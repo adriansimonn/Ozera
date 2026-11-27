@@ -22,6 +22,7 @@ import {
   ExternalSAELoader,
   type SAESelection,
 } from '../components/sae'
+import { saeFigureName } from '../components/sae/saeFigureName'
 import {
   
   
@@ -316,6 +317,8 @@ export default function DefaultSAEPage({ onShowPurchaseCredits }: SAEPageProps) 
   const [activations, setActivations] = useState<SequenceFeatureActivations | null>(null)
   const [featureCatalog, setFeatureCatalog] = useState<FeatureCatalog | null>(null)
   const [qualityMetrics, setQualityMetrics] = useState<SAEQualityMetrics | null>(null)
+  // The SAE the results on screen are from (the selection can change after an analysis)
+  const [analyzedSelection, setAnalyzedSelection] = useState<SAESelection | null>(null)
   // Autointerp: the selected SAE, and labels of the features the heatmap shows
   const selectedRef = saeRef(saeSelection)
   const heatmapLabels = useFeatureLabels(selectedRef, activations?.most_active_features ?? [])
@@ -356,6 +359,7 @@ export default function DefaultSAEPage({ onShowPurchaseCredits }: SAEPageProps) 
   // An analysis on screen: the Analyze button's, or an assistant run's
   const applyAnalysis = useCallback((response: SAEAnalyzeResponse, selection: SAESelection) => {
     setAnalyzeResponse(response)
+    setAnalyzedSelection(selection)
     setActivations(transformAnalyzeResponse(response))
     setFeatureCatalog(generateFeatureCatalog(response, selection))
     setQualityMetrics(generateQualityMetrics(response))
@@ -519,6 +523,13 @@ export default function DefaultSAEPage({ onShowPurchaseCredits }: SAEPageProps) 
 
   const trainingProgress: SAETrainingProgress[] = []
 
+  // Names for exported figures: of the analyzed SAE, or (Browse over an atlas) the selected one on its corpus
+  const analyzedName = saeFigureName(analyzedSelection, externalSAEs)
+  const corpusName = saeFigureName(saeSelection, externalSAEs)
+  const browseName = mode === 'browse' && corpusAtlas
+    ? corpusName && { ...corpusName, title: `${corpusName.title} (${corpusAtlas.corpus.name})` }
+    : analyzedName
+
   const modes: { id: SAEMode; label: string }[] = [
     { id: 'analyze', label: 'Analyze' },
     { id: 'browse', label: 'Browse' },
@@ -672,6 +683,7 @@ export default function DefaultSAEPage({ onShowPurchaseCredits }: SAEPageProps) 
                 onFeatureSelect={handleFeatureSelect}
                 showTopK={10}
                 labels={heatmapLabels}
+                figureName={analyzedName}
               />
             </div>
             {selectedFeature !== null && featureInfo ? (
@@ -679,6 +691,7 @@ export default function DefaultSAEPage({ onShowPurchaseCredits }: SAEPageProps) 
                 <FeatureTopTokens
                   interpretation={featureInfo}
                   maxExamples={10}
+                  figureName={analyzedName}
                 />
               </div>
             ) : loadingFeature ? (
@@ -725,6 +738,7 @@ export default function DefaultSAEPage({ onShowPurchaseCredits }: SAEPageProps) 
                 <FeatureTopTokens
                   interpretation={featureInfo}
                   maxExamples={15}
+                  figureName={browseName}
                 />
               </div>
             ) : loadingFeature ? (
@@ -739,6 +753,8 @@ export default function DefaultSAEPage({ onShowPurchaseCredits }: SAEPageProps) 
         {/* Quality Dashboard Mode */}
         {mode === 'dashboard' && !analyzing && analyzeResponse && qualityMetrics && (
           <div className="oz-section">
+            {/* No figureName, so no figure export: generateQualityMetrics fills
+                feature_frequency_distribution with Math.random() placeholders */}
             <SparsityDashboard
               metrics={qualityMetrics}
               trainingProgress={trainingProgress}

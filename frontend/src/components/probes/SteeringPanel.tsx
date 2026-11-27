@@ -8,12 +8,14 @@
  */
 
 import { useEffect, useMemo, useState, type PointerEvent } from 'react'
+import type { DataFigureRequest } from '../../types/export'
 import type { SteeredGeneration, SteeringEstimate, SteerProbeResponse } from '../../types/probes'
 import { apiClient } from '../../api/client'
 import type { CausalProbe } from './CausalPanel'
+import { FigureExport } from '../export/FigureExport'
 import { ChartTooltip, RunBar, Segmented } from '../lab/chartKit'
 import { divergingColor, inkOn, pointerIn, useElementWidth, useLabColors } from '../lab/labTheme'
-import { formatScore } from './probeUtils'
+import { METHOD_SHORT, fit, formatScore, scoreAxisLabel } from './probeUtils'
 import { useAssistantPage } from '../../hooks/useAssistantPage'
 import { steerPart } from '../assistant/pages/probes'
 
@@ -84,12 +86,16 @@ interface AlphaChartProps {
   color: string
   /** Probe score charts: label the threshold and the sides it separates */
   labelNames?: [string, string]
+  /** The exported figure's title, file and y axis */
+  figureTitle: string
+  filename: string
+  axisLabel: string
 }
 
 const CHART_HEIGHT = 210
 const CHART_MARGIN = { top: 16, right: 16, bottom: 34, left: 48 }
 
-function AlphaChart({ title, generations, value, format, log, color, labelNames }: AlphaChartProps) {
+function AlphaChart({ title, generations, value, format, log, color, labelNames, figureTitle, filename, axisLabel }: AlphaChartProps) {
   const colors = useLabColors()
   const { ref, width } = useElementWidth<HTMLDivElement>(360)
   const [hover, setHover] = useState<{ index: number; px: number; py: number } | null>(null)
@@ -141,9 +147,28 @@ function AlphaChart({ title, generations, value, format, log, color, labelNames 
     setHover({ index, px, py })
   }
 
+  const figure = (): DataFigureRequest => ({
+    kind: 'lines',
+    title: figureTitle,
+    x_label: 'Steering strength α (class gaps)',
+    y_label: axisLabel,
+    x_values: points.map((p) => p.alpha),
+    // A true minus, as the figure's numbers have
+    column_labels: points.map((p) => alphaLabel(p.alpha).replace('-', '−')),
+    series: [{ label: 'Steered', values: points.map((p) => p.v) }],
+    references: [
+      ...(labelNames ? [{ value: 0 }] : []),
+      ...(ablatedValue != null && Number.isFinite(ablatedValue) && (!log || ablatedValue > 0) ? [{ label: 'Direction ablated', value: ablatedValue }] : []),
+    ],
+    log_y: !!log,
+  })
+
   return (
     <div className="pl-alpha-chart">
-      <div className="pl-alpha-chart-title">{title}</div>
+      <div className="pl-alpha-chart-title">
+        <span>{title}</span>
+        <FigureExport filename={filename} figure={figure} disabled={points.length === 0} />
+      </div>
       <div ref={ref} className="pl-chart">
         <svg width={width} height={CHART_HEIGHT} role="img" aria-label={`${title} at each steering strength`}>
           {ticks.map((t, i) => (
@@ -374,6 +399,9 @@ export function SteeringPanel({
   const stale = result != null && result.key !== probe.key
   const generations = response ? ordered(response.generations) : []
   const lineColor = response ? colors.methods[response.method] : colors.methods[probe.method]
+  // The figures name the run's probe: its dataset only while it's the probe chosen
+  const runName = response ? [!stale && probe.datasetName, response.model].filter(Boolean).join(' · ') : ''
+  const figureTitle = (what: string) => fit(`${what} under steering at layer ${response?.layer} (${METHOD_SHORT[response?.method ?? probe.method]}): ${runName}`, 200)
 
   return (
     <div className="pl-steering">
@@ -496,6 +524,9 @@ export function SteeringPanel({
                 format={formatScore}
                 color={lineColor}
                 labelNames={probe.labelNames}
+                figureTitle={figureTitle('Probe score')}
+                filename={`probe-steer-score-${response.method}-${response.model}-${response.layer}`}
+                axisLabel={scoreAxisLabel(probe.labelNames)}
               />
               <AlphaChart
                 title="Perplexity (log)"
@@ -504,6 +535,9 @@ export function SteeringPanel({
                 format={formatScore}
                 log
                 color={lineColor}
+                figureTitle={figureTitle('Perplexity')}
+                filename={`probe-steer-perplexity-${response.method}-${response.model}-${response.layer}`}
+                axisLabel="Perplexity"
               />
             </div>
           )}
@@ -530,7 +564,7 @@ export function SteeringPanel({
       <style>{`
         .probe-lab .pl-steer-controls { display: flex; flex-wrap: wrap; gap: 0.9rem 1.25rem; align-items: flex-end; margin-top: 0.75rem; }
         .probe-lab .pl-alpha-charts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1.5rem; margin-bottom: 0.75rem; }
-        .probe-lab .pl-alpha-chart-title { font-size: 0.85rem; font-weight: 500; margin-bottom: 0.3rem; }
+        .probe-lab .pl-alpha-chart-title { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; font-size: 0.85rem; font-weight: 500; margin-bottom: 0.3rem; }
         .probe-lab .pl-tooltip-text { margin-top: 0.3rem; font-size: 0.78rem; white-space: normal; max-width: 220px; color: var(--oz-fg-dim); }
         .probe-lab .pl-gen-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 1rem 1.25rem; }
         /* A generation: ruled off in its strength's color */

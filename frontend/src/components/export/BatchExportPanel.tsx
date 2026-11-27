@@ -6,13 +6,10 @@ import { useState } from 'react'
 import { Download,  Plus, Trash2, Package } from 'lucide-react'
 import { apiClient } from '../../api/client'
 import { downloadBlob } from '../../utils/svgExport'
-import type {
-  ExportFormat,
-  PresetName,
-  BatchExportItem,
-} from '../../types/export'
-import { COLORMAP_OPTIONS, PRESET_DISPLAY_INFO } from '../../types/export'
+import type { ExportFormat, BatchExportItem } from '../../types/export'
+import { COLORMAP_OPTIONS, EXPORT_FORMATS } from '../../types/export'
 import { Spinner } from '../common/Spinner'
+import { useExportSettings } from './useExportSettings'
 
 interface BatchExportPanelProps {
   activationId: string
@@ -28,8 +25,9 @@ export function BatchExportPanel({
   className = '',
 }: BatchExportPanelProps) {
   const [items, setItems] = useState<BatchExportItem[]>([])
-  const [preset, setPreset] = useState<PresetName>('default')
-  const [format, setFormat] = useState<ExportFormat>('png')
+  const settings = useExportSettings(true)
+  const preset = settings.preset.key
+  const format = settings.format
   const [isExporting, setIsExporting] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
@@ -130,12 +128,12 @@ export function BatchExportPanel({
             <label className="block text-[0.82rem] text-fg mb-1">Preset</label>
             <select
               value={preset}
-              onChange={(e) => setPreset(e.target.value as PresetName)}
+              onChange={(e) => settings.setPreset(e.target.value)}
               className="w-full px-3 py-2 bg-transparent border border-rule text-sm text-fg focus:border-fg focus:outline-none transition-colors"
             >
-              {Object.entries(PRESET_DISPLAY_INFO).map(([key, info]) => (
-                <option key={key} value={key}>
-                  {info.label}
+              {settings.presets.map((venue) => (
+                <option key={venue.key} value={venue.key}>
+                  {venue.name}
                 </option>
               ))}
             </select>
@@ -144,12 +142,14 @@ export function BatchExportPanel({
             <label className="block text-[0.82rem] text-fg mb-1">Format</label>
             <select
               value={format}
-              onChange={(e) => setFormat(e.target.value as ExportFormat)}
+              onChange={(e) => settings.setFormat(e.target.value as ExportFormat)}
               className="w-full px-3 py-2 bg-transparent border border-rule text-sm text-fg focus:border-fg focus:outline-none transition-colors"
             >
-              <option value="png">PNG</option>
-              <option value="pdf">PDF</option>
-              <option value="svg">SVG</option>
+              {EXPORT_FORMATS.map((f) => (
+                <option key={f.value} value={f.value}>
+                  {f.label}
+                </option>
+              ))}
             </select>
           </div>
         </div>

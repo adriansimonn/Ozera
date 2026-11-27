@@ -9,7 +9,7 @@ import { X } from 'lucide-react'
 import type { CircuitLab } from '../../hooks/useCircuitLab'
 import type { CircuitGraph, ControlKind, InterveneResponse } from '../../types/circuits'
 import { CONTROL_KINDS } from '../../types/circuits'
-import { FigureExport } from '../attribution/FigureExport'
+import { FigureExport } from '../export/FigureExport'
 import { Findings, Placeholder, RunBar, Segmented, StatTiles, type Finding } from '../lab/chartKit'
 import { useElementWidth, useLabColors } from '../lab/labTheme'
 import { SCALES, interveneEstimateText, logits, money, nodeName, percent, showToken, signedLogits } from './circuitUtils'
@@ -151,13 +151,11 @@ function Result({ response, graph }: { response: InterveneResponse; graph: Circu
                 kind: 'bars',
                 title: `${scaleWords(response.scale).trim()} ${response.nodes.length} nodes: ${showToken(response.target.token)} (${response.model})`,
                 y_label: 'Change in the target’s logit',
-                baseline: 0,
-                baseline_label: 'Unchanged',
                 bars: [
                   { label: 'Pinned nodes', value: response.chosen.change ?? 0 },
                   ...CONTROL_KINDS.flatMap((kind) => {
                     const values = changes(response, kind)
-                    return values.length ? [{ label: CONTROL_LABELS[kind], value: values.reduce((a, b) => a + b, 0) / values.length, marks: values }] : []
+                    return values.length ? [{ label: CONTROL_LABELS[kind], value: values.reduce((a, b) => a + b, 0) / values.length, marks: values, muted: true }] : []
                   }),
                 ],
               })}

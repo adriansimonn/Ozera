@@ -66,6 +66,7 @@ export function GeometryViews({ lab }: { lab: GeometryLab }) {
         .geometry-lab .gl-slider input { width: 100%; margin-top: 0.35rem; }
         .geometry-lab .gl-ramp-legend { display: flex; align-items: center; gap: 0.5rem; color: var(--oz-fg-dim); font-size: 0.8rem; margin-top: 0.25rem; }
         .geometry-lab .gl-ramp { display: inline-block; width: 140px; height: 8px; border: 1px solid var(--oz-rule-strong); }
+        .geometry-lab .gl-title-tools { display: inline-flex; align-items: center; gap: 0.4rem; }
       `}</style>
     </>
   )

@@ -1,24 +1,28 @@
 /**
  * The Shape view: a concept's class means and examples at one layer on the class means' top
- * principal components, in 3D and as an exportable SVG plane of two components, with the
- * layer's numbers next to their baselines and one-line findings.
+ * principal components, in 3D and on a plane of two components (each exports as a figure), with
+ * the layer's numbers next to their baselines and one-line findings.
  */
 
 import { Component, Suspense, lazy, useMemo, useRef, useState, type PointerEvent, type ReactNode } from 'react'
-import { Download } from 'lucide-react'
 import type { GeometryLab } from '../../hooks/useGeometryLab'
 import type { GeometryRun } from '../../types/geometry'
+import { FigureExport } from '../export/FigureExport'
 import { ChartTooltip, Findings, Placeholder, Segmented, StatTiles, type Finding, type Tile } from '../lab/chartKit'
 import { pointerIn, useElementWidth, useLabColors } from '../lab/labTheme'
+import { figureName, shapePlaneFigure, shapeSceneFigure } from './geometryFigures'
 import {
   READ_LABELS,
+  SCENE_CAMERA,
   closedPath,
-  downloadSvg,
   exampleText,
   formatPercent,
   formatValue,
   layerName,
+  planeExtent,
+  sceneView,
   valueColors,
+  type SceneView,
 } from './geometryUtils'
 
 const ShapeScene = lazy(() => import('./ShapeScene'))
@@ -166,11 +170,24 @@ const PLANE_HEIGHT = 380
 const PLANE_MARGIN = { top: 12, right: 12, bottom: 34, left: 40 }
 const HOVER_RADIUS = 16
 
-/** Two of the top three components as an SVG plot (what figure export saves). */
-function PcPlane({ run, position, pair, showPoints, fills }: { run: GeometryRun; position: number; pair: [number, number]; showPoints: boolean; fills: string[] }) {
+/** Two of the top three components as an SVG plot. */
+function PcPlane({
+  run,
+  position,
+  pair,
+  showPoints,
+  fills,
+  model,
+}: {
+  run: GeometryRun
+  position: number
+  pair: [number, number]
+  showPoints: boolean
+  fills: string[]
+  model: string
+}) {
   const colors = useLabColors()
   const { ref, width } = useElementWidth<HTMLDivElement>(420)
-  const svgRef = useRef<SVGSVGElement>(null)
   const [hover, setHover] = useState<{ point: PlanePoint; px: number; py: number } | null>(null)
 
   const k = run.concept.values.length
@@ -181,11 +198,7 @@ function PcPlane({ run, position, pair, showPoints, fills }: { run: GeometryRun;
 
   const innerW = Math.max(width - PLANE_MARGIN.left - PLANE_MARGIN.right, 50)
   const innerH = PLANE_HEIGHT - PLANE_MARGIN.top - PLANE_MARGIN.bottom
-  // Fit the class means, and most examples (a few far ones may fall outside)
-  const meanExtent = Math.max(...means.flatMap((m) => [Math.abs(m[a]), Math.abs(m[b])]), 1e-6) * 1.2
-  const pointExtents = points.flatMap((p) => [Math.abs(p[a]), Math.abs(p[b])]).sort((x, y) => x - y)
-  const pointExtent = pointExtents.length ? pointExtents[Math.floor(pointExtents.length * 0.97)] * 1.05 : 0
-  const extent = Math.max(meanExtent, pointExtent)
+  const extent = planeExtent(means, points, a, b)
   const scale = Math.min(innerW, innerH) / (2 * extent)
   const px = (x: number) => PLANE_MARGIN.left + innerW / 2 + x * scale
   const py = (y: number) => PLANE_MARGIN.top + innerH / 2 - y * scale
@@ -216,7 +229,6 @@ function PcPlane({ run, position, pair, showPoints, fills }: { run: GeometryRun;
   }
 
   const axisName = (i: number) => `PC${i + 1} (${((explained[i] ?? 0) * 100).toFixed(1)}%)`
-  const filename = `${run.concept.name}-${run.model}-${layerName(position)}-PC${a + 1}-PC${b + 1}`.replace(/[^\w.-]+/g, '_')
 
   return (
     <div ref={ref} className="pl-chart">
@@ -224,17 +236,12 @@ function PcPlane({ run, position, pair, showPoints, fills }: { run: GeometryRun;
         <h3>
           PC{a + 1} × PC{b + 1}
         </h3>
-        <button
-          type="button"
-          className="pl-icon-button"
-          title="Download SVG"
-          aria-label="Download SVG"
-          onClick={() => svgRef.current && downloadSvg(svgRef.current, `${filename}.svg`, colors.surface)}
-        >
-          <Download className="pl-icon" />
-        </button>
+        <FigureExport
+          filename={figureName(run.concept.name, `pc${a + 1}-pc${b + 1}`, layerName(position), run.model)}
+          figure={() => shapePlaneFigure(run, position, pair, showPoints, model)}
+        />
       </div>
-      <svg ref={svgRef} width={width} height={PLANE_HEIGHT} role="img" aria-label={`${run.concept.name} at ${layerName(position)}, PC${a + 1} against PC${b + 1}`}>
+      <svg width={width} height={PLANE_HEIGHT} role="img" aria-label={`${run.concept.name} at ${layerName(position)}, PC${a + 1} against PC${b + 1}`}>
         <rect x={PLANE_MARGIN.left} y={PLANE_MARGIN.top} width={innerW} height={innerH} fill="none" stroke={colors.grid} />
         <line x1={px(0)} x2={px(0)} y1={PLANE_MARGIN.top} y2={PLANE_MARGIN.top + innerH} stroke={colors.grid} />
         <line x1={PLANE_MARGIN.left} x2={PLANE_MARGIN.left + innerW} y1={py(0)} y2={py(0)} stroke={colors.grid} />
@@ -313,6 +320,8 @@ function PcPlane({ run, position, pair, showPoints, fills }: { run: GeometryRun;
 export function ShapeView({ lab }: { lab: GeometryLab }) {
   const colors = useLabColors()
   const [showPoints, setShowPoints] = useState(true)
+  // Where the 3D scene's camera is (until it's moved, where it starts)
+  const view = useRef<SceneView | null>(null)
   const { run, position } = lab
   const fills = useMemo(() => (run ? valueColors(run.concept, colors) : []), [run, colors])
 
@@ -417,10 +426,15 @@ export function ShapeView({ lab }: { lab: GeometryLab }) {
         <section className="pl-panel">
           <div className="pl-card-title">
             <h3>3D · {layerName(position)}</h3>
+            <FigureExport
+              filename={figureName(run.concept.name, 'pc1-3', layerName(position), run.model)}
+              figure={() => shapeSceneFigure(run, position, showPoints, view.current ?? sceneView(SCENE_CAMERA), lab.modelName(run.model))}
+            />
           </div>
           <SceneBoundary fallback={<Placeholder glyph="geometry">3D needs WebGL; the plane view shows the same data.</Placeholder>}>
             <Suspense fallback={<div className="gl-scene-loading pl-hint">Loading 3D…</div>}>
               <ShapeScene
+                view={view}
                 points={run.points.values[position]}
                 means={run.means.values[position].map(pad3)}
                 colors={fills}
@@ -437,7 +451,7 @@ export function ShapeView({ lab }: { lab: GeometryLab }) {
           </SceneBoundary>
         </section>
         <section className="pl-panel">
-          <PcPlane run={run} position={position} pair={lab.pcPair} showPoints={showPoints} fills={fills} />
+          <PcPlane run={run} position={position} pair={lab.pcPair} showPoints={showPoints} fills={fills} model={lab.modelName(run.model)} />
         </section>
       </div>
 
