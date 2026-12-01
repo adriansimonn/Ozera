@@ -339,6 +339,7 @@ export default function DefaultUnifiedPage({ onShowPurchaseCredits }: UnifiedPag
   return (
     <div className="df-page oz-page">
       <NavBar />
+      <h1 className="sr-only">Generate</h1>
 
       <div className="df-layout oz-page__body">
         {/* Left Panel — Generator + Model Info */}

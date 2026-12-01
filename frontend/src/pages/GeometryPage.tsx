@@ -17,6 +17,7 @@ export default function DefaultGeometryPage({ onShowPurchaseCredits }: GeometryP
   return (
     <div className="geometry-lab lab-kit lab-page oz-page">
       <NavBar />
+      <h1 className="sr-only">Geometry Lab</h1>
 
       <div className="oz-page__body">
         <div className="oz-side">

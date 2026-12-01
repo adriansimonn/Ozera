@@ -24,6 +24,7 @@ export default function AttributionPage({ onShowPurchaseCredits }: AttributionPa
   return (
     <div className="attribution-lab lab-kit lab-page oz-page">
       <NavBar />
+      <h1 className="sr-only">Attribution</h1>
 
       <div className="oz-page__body" style={continuation ? { display: 'none' } : undefined}>
         <div className="oz-side">

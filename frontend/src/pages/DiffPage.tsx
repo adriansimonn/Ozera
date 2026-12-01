@@ -21,6 +21,7 @@ export default function DiffPage({ onShowPurchaseCredits }: DiffPageProps) {
   return (
     <div className="diff-lab lab-kit lab-page oz-page">
       <NavBar />
+      <h1 className="sr-only">Model Diff</h1>
 
       <div className="oz-page__body">
         <div className="oz-side">

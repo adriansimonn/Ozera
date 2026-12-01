@@ -167,6 +167,7 @@ export default function DefaultTrainingPage() {
   return (
     <div className="dt-page oz-page">
       <NavBar />
+      <h1 className="sr-only">Custom Models</h1>
 
       <div className="dt-layout oz-page__body">
         {/* Left Panel — Training / Upload (60%) */}

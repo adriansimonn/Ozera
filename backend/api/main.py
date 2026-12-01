@@ -120,6 +120,29 @@ app.add_middleware(
     allow_headers=["Authorization", "Content-Type", "Accept", "X-Requested-With"],
 )
 
+
+class NoIndexMiddleware:
+    """Keeps the API (JSON, /docs) out of search results: the site at www.ozera.app is what's indexed.
+    Plain ASGI, so streamed responses (SSE) pass through untouched."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+
+        async def send_with_header(message):
+            if message["type"] == "http.response.start":
+                message.setdefault("headers", [])
+                message["headers"] = [*message["headers"], (b"x-robots-tag", b"noindex, nofollow")]
+            await send(message)
+
+        await self.app(scope, receive, send_with_header)
+
+
+app.add_middleware(NoIndexMiddleware)
+
 # Global model loader - use absolute path relative to backend directory
 BACKEND_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MODELS_DIR = os.path.join(BACKEND_DIR, "models")
@@ -211,6 +234,12 @@ async def root():
         "version": "1.0.0",
         "description": "Text generation API for Ozera language models"
     }
+
+
+@app.get("/robots.txt", include_in_schema=False)
+async def robots_txt():
+    # The API isn't for crawlers; the site's own robots.txt is at www.ozera.app
+    return Response(content="User-agent: *\nDisallow: /\n", media_type="text/plain")
 
 
 @app.get("/health", response_model=HealthResponse)

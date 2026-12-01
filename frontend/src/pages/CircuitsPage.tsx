@@ -20,6 +20,7 @@ export default function CircuitsPage({ onShowPurchaseCredits }: CircuitsPageProp
   return (
     <div className="circuit-lab lab-kit lab-page oz-page">
       <NavBar />
+      <h1 className="sr-only">Circuit Tracing</h1>
 
       <div className="oz-page__body">
         <div className="oz-side">

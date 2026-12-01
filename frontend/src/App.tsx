@@ -20,6 +20,7 @@ import { useAuthStore } from './stores/authStore'
 import { useTheme } from './hooks/useTheme'
 import { appPalette, paletteVars } from './styles/appTheme'
 import { useConfirmationLanding } from './hooks/useConfirmationLanding'
+import { useRouteMeta } from './hooks/useRouteMeta'
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -39,6 +40,7 @@ function AppShell() {
   // "/" is the homepage, signed in or not; the app's pages have paths of their own
   const isHomePage = location.pathname === '/'
   const confirming = useConfirmationLanding()
+  useRouteMeta()
 
   const handleShowPurchaseCredits = useCallback(() => setShowPurchaseCredits(true), [])
 

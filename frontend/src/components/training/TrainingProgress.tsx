@@ -113,6 +113,7 @@ export const TrainingProgress: React.FC<TrainingProgressProps> = ({
           </div>
           {onDismiss && (
             <button
+              aria-label="Dismiss"
               onClick={onDismiss}
               style={{
                 background: 'transparent',
@@ -218,6 +219,7 @@ export const TrainingProgress: React.FC<TrainingProgressProps> = ({
           </div>
           {onDismiss && (
             <button
+              aria-label="Dismiss"
               onClick={onDismiss}
               style={{
                 background: 'transparent',

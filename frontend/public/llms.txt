@@ -1,0 +1,52 @@
+# Ozera
+
+> Ozera is a hosted web workbench for mechanistic interpretability research on small language models. Researchers run experiments on a model's internals (logit lens, attention, attribution and activation patching, transcoder attribution graphs, sparse autoencoder features, linear probes, concept geometry and model diffing) from the browser, with no code to write and nothing to install. Runs go to serverless NVIDIA GPUs and are paid per run from prepaid credits, with each run's price shown before it starts.
+
+Ozera has seven instruments, each a page of the web app at https://www.ozera.app, plus a Custom Models page for training or uploading a model. An assistant powered by Claude can set up and run experiments from plain-language requests, and charts export as paper-ready figures.
+
+Models: Ozera's own Ozera-Nano (12.4M parameters) and Ozera-Mini (51.2M), trained from scratch on OpenWebText; the open-weight SmolLM2 135M and 360M, SmolLM3 3B, Gemma 3 270M and 1B, and Qwen3 0.6B, 1.7B and 4B, each as a base and an instruct model; and one custom model per account.
+
+Ozera does not train sparse autoencoders or transcoders for users (it loads public SAEs or an uploaded one; its transcoders are Gemma Scope 2's), does not fine-tune open-weight models, and does not run models larger than about 4B parameters. Circuit Tracing runs only on Gemma 3 270M and 1B.
+
+## Instruments
+
+- [Generate](https://www.ozera.app/generate): stream a completion and inspect each token: top predictions, attention heatmaps, logit lens over every layer, and direct logit attribution by layer and head.
+- [Attribution](https://www.ozera.app/attribution): find the attention heads and layers a behaviour runs through with attribution patching over clean and corrupted prompt pairs, verified by exact activation patching and zero, mean or resample ablation.
+- [Circuit Tracing](https://www.ozera.app/circuits): build an attribution graph of Gemma Scope 2 transcoder features for one next word on Gemma 3 270M or 1B (circuit-tracer library), then ablate or scale its nodes against control features.
+- [SAE Analysis](https://www.ozera.app/sae): see which sparse autoencoder features fire per token, browse features with corpus atlases, load EleutherAI or Gemma Scope 2 SAEs, and explain and score features with Claude (autointerp).
+- [Probe Lab](https://www.ozera.app/probes): linear probes at every layer (logistic regression and difference in means) with shuffled-label control tasks, then scoring, generalization, steering, directional ablation and comparison with SAE features.
+- [Geometry Lab](https://www.ozera.app/geometry): test whether a concept's values (days, months, numbers or your own) lie on a circle, line, clusters or helix in the residual stream, steer along that shape, and read it with SAEs.
+- [Model Diff](https://www.ozera.app/diff): compare a base model with its instruct sibling on the same tokens: per-layer distance, linear CKA, Procrustes R² and KL, difference directions tested against random ones, and cross-model patching.
+
+## Features
+
+- [Custom Models](https://www.ozera.app/training): train Ozera-Nano or Ozera-Mini from scratch on your own text (10 KB to 50 MB) or on TinyStories, OpenWebText, Shakespeare or WikiText-103, or upload Ozera-architecture .safetensors weights (up to 500 MB).
+- Assistant: a side panel on every page of the app, powered by Claude, that sets up and runs experiments and explains results; it asks for approval before each step by default, and a chat can have a hard budget.
+- Figure export: charts export as PNG, PDF, SVG or TIFF at a venue's exact width and typeface, with 25 presets (NeurIPS, ICML, ICLR, ACL, CVPR, IEEE, Nature, Science, PNAS, slides, posters and more). Free.
+- GPUs on demand: serverless NVIDIA L4 and A10G GPUs for experiments; T4, A10G or A100 for training. Nothing to install.
+
+## Models
+
+- Ozera-Nano: 12.4M parameters, 6 layers, 6 heads, width 192; GPT-2 tokenizer, 512-token context; trained from scratch on OpenWebText. Built-in SAEs on every layer.
+- Ozera-Mini: 51.2M parameters, 8 layers, 8 heads, width 512; same tokenizer and context. Built-in SAEs on every layer.
+- SmolLM2 135M and 360M, SmolLM3 3B (Hugging Face), base and instruct.
+- Gemma 3 270M and 1B (Google DeepMind), base and instruct; the only models Circuit Tracing runs on.
+- Qwen3 0.6B, 1.7B and 4B (Alibaba), base and instruct.
+- One custom model per account: a trained Ozera-Nano or Ozera-Mini, or uploaded weights in the Ozera architecture.
+
+## Pricing
+
+- Creating an account is free; there is no subscription. New accounts start with a zero balance.
+- Runs are paid from prepaid credits bought in US dollars, $5 to $500 per purchase. Every run shows its price before it starts.
+- As of November 2026: most ordinary runs cost the per-request minimum, $0.12 on the L4 tier (models up to 1.7B) and $0.10 on the A10G tier (SmolLM3 3B and Qwen3 4B, whose generated tokens cost more); SAE analyses from $0.05; a circuit graph about $0.14 to $0.18 and an intervention about $0.14 to $0.15; explaining one SAE feature about $0.07; training $0.98 (T4), $1.64 (A10G) or $3.25 (A100) per GPU hour.
+- Free: reading stored results, the logit lens and logit attribution of a generation, comparing two geometry runs, saving probes, figure export, and ten assistant messages a day on Claude Haiku 5.5.
+
+## Links
+
+- [Ozera](https://www.ozera.app/): homepage
+- [Source code on GitHub](https://github.com/adriansimonn/Ozera)
+- [llms-full.txt](https://www.ozera.app/llms-full.txt): the complete reference, with every page's text, a glossary of the techniques as Ozera implements them, and an FAQ
+
+## Optional
+
+- [Sign in](https://www.ozera.app/auth): sign in or create an account (email and password)

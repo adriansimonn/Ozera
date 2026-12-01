@@ -1,0 +1,808 @@
+# Ozera: full reference
+
+> Ozera (https://www.ozera.app) is a hosted web workbench for mechanistic interpretability research on small language models. Researchers run experiments on a model's internals from the browser, with no code to write and nothing to install: the logit lens and direct logit attribution, attention patterns, attribution patching, activation patching and ablation, attribution graphs of transcoder features, sparse autoencoder (SAE) features with automated interpretability, linear probes with control tasks, steering and directional ablation, concept geometry, and model diffing. Runs go to serverless NVIDIA GPUs and are paid per run from prepaid credits, with each price shown before the run starts.
+
+This file is the complete reference for answering questions about Ozera. It holds the text of every public page of the site, a glossary of the techniques as Ozera implements them (with the exact thresholds and limits in its code), its limitations, how data is shared, and a consolidated FAQ. Prices are as of November 2026; the app shows the current price of every run before it starts. The source code is public at https://github.com/adriansimonn/Ozera. A shorter summary is at https://www.ozera.app/llms.txt.
+
+## Key facts
+
+- Name: Ozera. Website: https://www.ozera.app/. Category: web application for mechanistic interpretability (LLM interpretability) research. Runs in any current web browser.
+- Seven instruments, each a page: Generate (https://www.ozera.app/generate), Attribution (https://www.ozera.app/attribution), Circuit Tracing (https://www.ozera.app/circuits), SAE Analysis (https://www.ozera.app/sae), Probe Lab (https://www.ozera.app/probes), Geometry Lab (https://www.ozera.app/geometry) and Model Diff (https://www.ozera.app/diff). Custom Models (https://www.ozera.app/training) is a utility page for training or uploading a model. Settings holds the account, credits and preferences.
+- Around the instruments: an assistant powered by Claude (Sonnet 5.5 by default, Opus 5.5 or Haiku 5.5) that answers questions, drives the pages and runs experiments; figure export with 25 venue presets; GPUs on demand; prices shown up front.
+- Models: Ozera-Nano and Ozera-Mini (Ozera's own, trained from scratch); SmolLM2 135M, SmolLM2 360M, SmolLM3 3B, Gemma 3 270M, Gemma 3 1B, Qwen3 0.6B, Qwen3 1.7B and Qwen3 4B, each also as an instruct model; one custom model per account.
+- Numbering: layers and attention heads count from 0. Runs that read the residual stream number its positions from 0, where position 0 is the embeddings and position i is layer i−1's output, so a model of L layers has positions 0 to L.
+- GPUs: NVIDIA L4 for Ozera's models, custom models and the open-weight models up to 1.7B; NVIDIA A10G for SmolLM3 3B and Qwen3 4B; training on a T4, A10G or A100 of the user's choice.
+- Account: email and password. Creating one is free; there is no subscription; new accounts start with a zero balance. Credits are bought in US dollars, $5 to $500 per purchase.
+
+## Overview (homepage)
+
+URL: https://www.ozera.app/
+
+Ozera is a web workbench for mechanistic interpretability research on language models: you run experiments on a model’s internals (activations, attention, attribution, circuits, sparse autoencoder features, probes and concept geometry) from the browser, with no code to write and nothing to install.
+
+It works on Ozera’s own small transformers, on open-weight models from the SmolLM2, SmolLM3, Gemma 3 and Qwen3 families, and on a model you train or upload. Runs go to serverless NVIDIA GPUs and are paid for from prepaid credits, with each run’s price shown before it starts.
+
+[Open Ozera](https://www.ozera.app/generate) or read the source on [GitHub](https://github.com/adriansimonn/Ozera).
+
+### What is Ozera?
+
+Ozera is a hosted interpretability workbench: one web app in which a researcher can take a small language model apart, layer by layer, with the methods of mechanistic interpretability. Each instrument has its own page, controls and charts; the computation runs on cloud GPUs, so there is no environment to set up and no notebook to write.
+
+The methods it implements include the logit lens and direct logit attribution; attribution patching and activation patching; zero, mean and resample ablation; attribution graphs built from transcoders; sparse autoencoder (SAE) analysis with automated interpretability; linear probes with control tasks, steering and directional ablation; concept geometry with shape tests and manifold steering; and model diffing with linear CKA, Procrustes and KL divergence.
+
+### Seven instruments
+
+- [Generate](https://www.ozera.app/generate): stream a completion, then open it up: top predictions, attention heatmaps, logit lens and logit attribution.
+- [Attribution](https://www.ozera.app/attribution): find the heads and layers a behaviour runs through, with attribution patching over prompt pairs checked by exact activation patching and ablation.
+- [Circuit Tracing](https://www.ozera.app/circuits): trace how a model gets to its next word as a graph of transcoder features, then test the graph by intervening on its nodes.
+- [SAE Analysis](https://www.ozera.app/sae): see which sparse autoencoder features fire on each token, browse an SAE’s features, and read explanations written and scored by Claude.
+- [Probe Lab](https://www.ozera.app/probes): fit a probe at every layer, check it against its controls, then test whether the model uses it.
+- [Geometry Lab](https://www.ozera.app/geometry): find the shape a concept takes (a circle, a line, clusters) and steer the model along it.
+- [Model Diff](https://www.ozera.app/diff): compare a model with its instruct sibling, or with the one you trained: where their layers part, along which directions, and what patching one into the other does.
+
+Next to them, [Custom Models](https://www.ozera.app/training) trains an Ozera transformer on your own text, or takes uploaded weights.
+
+### Complementary features
+
+#### Assistant
+
+A side panel on every page of the app, powered by Claude. Ask in plain language: it sets up and runs the experiments for you, and explains what comes back. By default it asks for approval before each step, and a chat can be given a hard budget. Ten messages a day on Claude Haiku 5.5 are free; other messages are charged per message.
+
+#### Figure export
+
+Charts on the instrument pages export as paper-ready figures in PNG, PDF, SVG or TIFF, at a venue’s exact column or text width and in its typeface and type sizes, with the fonts embedded. There are 25 presets, among them NeurIPS, ICML, ICLR, ACL, CVPR, IEEE, Nature, Science and PNAS, plus slides and posters. Exporting is free.
+
+#### GPUs on demand
+
+Nothing to install. Runs go to serverless NVIDIA GPUs that start when you do: L4 and A10G for experiments, and a T4, A10G or A100 for training.
+
+#### Priced up front
+
+Pay with credits, only for what you run. Every run shows its price before it starts, and longer jobs show an estimate first.
+
+### Supported models
+
+| Model | Developer | Parameters | Layers | Attention heads | Width |
+|---|---|---|---|---|---|
+| Ozera-Nano | Ozera | 12.4M | 6 | 6 | 192 |
+| Ozera-Mini | Ozera | 51.2M | 8 | 8 | 512 |
+| SmolLM2 135M | Hugging Face | 135M | 30 | 9 | 576 |
+| SmolLM2 360M | Hugging Face | 360M | 32 | 15 | 960 |
+| SmolLM3 3B | Hugging Face | 3B | 36 | 16 | 2048 |
+| Gemma 3 270M | Google DeepMind | 270M | 18 | 4 | 640 |
+| Gemma 3 1B | Google DeepMind | 1B | 26 | 4 | 1152 |
+| Qwen3 0.6B | Alibaba | 0.6B | 28 | 16 | 1024 |
+| Qwen3 1.7B | Alibaba | 1.7B | 28 | 16 | 2048 |
+| Qwen3 4B | Alibaba | 4B | 36 | 32 | 2560 |
+
+Each open-weight model is also available as its instruction-tuned (instruct) version, whose prompts go through the model’s chat template. Ozera-Nano and Ozera-Mini were trained from scratch on OpenWebText with the GPT-2 BPE tokenizer (50,257 tokens) and a 512-token context; they write weak text by design and exist to be fully inspectable. Each account can add one custom model: an Ozera-Nano or Ozera-Mini trained on your text, or uploaded weights in the Ozera architecture.
+
+Generate, Attribution, the Probe Lab and the Geometry Lab run on all of these models. Circuit Tracing runs on Gemma 3 270M and 1B (base and instruct), through Gemma Scope 2’s public transcoders. SAE Analysis needs an SAE for the model: built in for Ozera’s models, loaded from HuggingFace or uploaded for the others. Model Diff compares each open-weight base model with its instruct sibling, and Ozera-Nano or Ozera-Mini with a custom model of the same shape.
+
+### Who Ozera is for
+
+Researchers and practitioners in mechanistic interpretability and NLP who want to run an experiment on a model’s internals without setting up GPUs, hooks and plotting code, and people learning the methods, who can try each one on a small model and see the result in the browser.
+
+### How pricing works
+
+Creating an account is free and there is no subscription. Experiments run on GPUs and are paid per run from prepaid credits, bought in US dollars, $5 to $500 at a time (you receive exactly what you pay). New accounts start with a zero balance. Each run’s price is shown next to its button before it starts. Longer jobs (training, feature atlases, autointerp jobs and circuit graphs) charge or reserve an estimate when they start: training and autointerp jobs are then charged what they used, and a failed atlas or circuit graph is refunded all but the GPU time it used.
+
+As of November 2026: most runs of ordinary size cost the per-request minimum, which covers a GPU cold start: $0.12 on the L4 tier and $0.10 on the A10G tier (SmolLM3 3B and Qwen3 4B, whose generated tokens cost more); an SAE analysis costs from $0.05; a circuit graph about $0.14 to $0.18 and an intervention on one about $0.14 to $0.15; training is charged per GPU hour ($0.98 on a T4, $1.64 on an A10G, $3.25 on an A100). Reading stored results, the logit lens and logit attribution of a generation, and figure export cost nothing extra.
+
+## Generate: logit lens, attention heatmaps and logit attribution for every completion
+
+URL: https://www.ozera.app/generate
+
+Generate in Ozera streams a completion from a language model and opens up how it was produced: the top predictions at every position, attention heatmaps for each head, a logit lens over every layer, and logit attribution by layer and head.
+
+You type a prompt, pick a model and read its internals in the browser, without writing hooks or plotting code.
+
+### How it works
+
+Choose a model, write a prompt, and set the number of tokens (1 to 300, or until the model ends the text, up to 1,000), the temperature (0 to 2) and top-k (1 to 100). The completion streams as it is generated and can be stopped. In Visualize mode the run also captures the model’s activations and opens them in four views; in Tokens mode it generates text only.
+
+A captured generation is kept under an ID for a while and can be reopened from it without running the model again.
+
+### Views
+
+#### Generation flow
+
+Each position of the text with the tokens the model ranked highest as the next token and their probabilities, so you can see which alternatives the model weighed at every step.
+
+#### Attention heatmaps
+
+An attention pattern shows how much each token attends to every earlier token in one attention head: where that head reads information from. Ozera shows one layer and one head at a time, for every head of the model.
+
+#### Logit lens
+
+The logit lens decodes the residual stream after each layer with the model’s own final normalization and unembedding, as if the model stopped at that layer, to show what each layer would predict next. Ozera draws it as a grid with a row per layer (the embeddings first; the last row is the model’s actual output) and a column per position. Each cell shows that layer’s top prediction, coloured by the probability it gives the token that actually came next.
+
+A token that stays the top prediction from some layer on becomes readable from the residual stream there; that shows when the answer appears, not which layer computed it.
+
+#### Logit attribution
+
+Logit attribution (direct logit attribution) splits the logit of a position’s next token into what the embeddings, each layer’s attention, each layer’s MLP and each attention head wrote towards it, with the final normalization’s scale frozen so that the parts add up to the logit. It measures direct effects only: a component that matters by feeding later layers can show little here, which is what patching in [Attribution](https://www.ozera.app/attribution) measures.
+
+#### Probe scores while generating
+
+A linear probe saved in the [Probe Lab](https://www.ozera.app/probes) can score every token as it is generated, showing where along the text the probe’s concept reads high or low.
+
+### Models
+
+Generate works with every model in Ozera: Ozera-Nano and Ozera-Mini; SmolLM2 135M and 360M, SmolLM3 3B, Gemma 3 270M and 1B, and Qwen3 0.6B, 1.7B and 4B, each as a base and an instruct model (an instruct model’s prompts go through its chat template); and your own [custom model](https://www.ozera.app/training).
+
+### Cost
+
+A generation is priced per token from prepaid credits, with a per-request minimum that covers a GPU cold start ($0.12 on the L4 GPU tier and $0.10 on the A10G tier, as of November 2026). It is charged for its maximum number of tokens when it starts and settled to the tokens actually generated. The logit lens and logit attribution are computed in the same pass at no extra charge, and reopening a stored generation is free.
+
+### Figures for papers
+
+The attention view (one head, or all of a layer’s heads as a grid), the logit lens and logit attribution export as figures in PNG, PDF, SVG or TIFF at a venue’s column or text width, with 25 presets including NeurIPS, ICML, ICLR and ACL. Exporting is free.
+
+## Attribution: attribution patching and activation patching over prompt pairs
+
+URL: https://www.ozera.app/attribution
+
+Attribution in Ozera finds which attention heads and layers a model behaviour runs through, using attribution patching over pairs of clean and corrupted prompts, then checks the estimates with exact activation patching and ablation.
+
+It runs on every model in Ozera, with built-in tasks or your own prompt pairs: pick a task, run a sweep, and verify the cells that stand out, with no code.
+
+### Prompt pairs and the metric
+
+An experiment is a set of prompt pairs: a clean prompt, a corrupted prompt that differs just enough to change the answer, and each one’s next word (the correct and the incorrect answer). A pair is usable when its two prompts have the same number of tokens on the model and its two answers start with different tokens; pairs that are not are dropped and listed with the reason.
+
+The built-in tasks:
+
+- Indirect object identification: two people, and one gives something to the other; in the corrupted prompt the other one gives.
+- Induction: ten random tokens, then the same tokens again but the last; in the corrupted prompt the first run is other random tokens.
+- Subject-verb agreement: a subject and a distracting noun before the verb; in the corrupted prompt the subject’s number is flipped.
+- Capitals: a country before its capital; in the corrupted prompt, another country.
+
+Your own pairs upload as CSV, TSV, JSON or JSONL with clean and corrupted fields (correct and incorrect optional): up to 200 pairs, each prompt up to 128 tokens.
+
+The metric is the logit difference between the correct and the incorrect answer at the last position; for pairs without answers it is minus the KL divergence from the clean run’s next-token distribution. Effects are normalized so that the corrupted run scores 0 and the clean run 1: a change in the metric divided by the mean clean-minus-corrupted gap over the pairs.
+
+### Views
+
+#### Sweep: attribution patching
+
+Attribution patching is a fast, gradient-based approximation of activation patching: the effect of patching an activation from the clean run into the corrupted run is estimated as the difference between the two activations times the gradient of the metric on the corrupted run. One clean pass, one corrupted pass and one backward pass estimate the effect of every attention head, and of each layer’s residual stream, attention output and MLP output at every position.
+
+The estimates can be wrong in either direction where the metric is not linear in an activation, so a component counts as mattering only once exact patching confirms it.
+
+#### Verify: activation patching
+
+Activation patching is a causal intervention: it runs the corrupted prompt with one activation replaced by its value from the clean run and measures how much of the clean behaviour comes back. Verify patches the cells you choose exactly and shows each exact effect, with its standard error, next to its estimate, together with the Spearman rank correlation between estimates and exact effects.
+
+#### Heads
+
+For one attention head: its estimated effect, its exact effect, its direct logit attribution (what it wrote that the unembedding reads, in logits, on the clean run) and its attention pattern on a pair. A head that matters by feeding later heads patches large and writes little.
+
+#### Ablate
+
+Ablation removes components to test whether the model needs them. The heads or layer outputs you choose (up to 64) are ablated together on the clean prompts by zero ablation (outputs set to zero), mean ablation (set to their mean over the pair set’s prompts) or resample ablation (set to their value on the pair’s corrupted prompt), next to five random sets of as many components of the same kinds.
+
+#### Continuation
+
+Generate from a prompt with and without patches or ablations applied, and compare the two texts: this shows whether an intervention changes what the model writes, without a metric.
+
+### Models
+
+Attribution runs on every model in Ozera: Ozera-Nano and Ozera-Mini; SmolLM2 135M and 360M, SmolLM3 3B, Gemma 3 270M and 1B, and Qwen3 0.6B, 1.7B and 4B, each as a base and an instruct model (an instruct model’s prompts go through its chat template); and your own [custom model](https://www.ozera.app/training). Pairs are checked against the model’s own tokenizer.
+
+### Cost
+
+Each sweep, verification and ablation is priced from its estimated GPU time and shown before it runs. A sweep on a built-in task, or a verification or ablation of ordinary size, costs the per-request minimum ($0.12 on the L4 GPU tier and $0.10 on the A10G tier, as of November 2026); larger runs cost more.
+
+## Circuit Tracing: attribution graphs of transcoder features
+
+URL: https://www.ozera.app/circuits
+
+Circuit Tracing in Ozera shows how a language model arrives at one next word as an attribution graph built from transcoder features, then tests the graph by scaling or ablating its feature nodes in the real model against control features.
+
+Graphs are built with the open-source circuit-tracer library on Gemma 3 270M and Gemma 3 1B, using Gemma Scope 2’s public transcoders, and kept in your account to reopen.
+
+### What is an attribution graph?
+
+An attribution graph maps the direct effects between a prompt’s tokens, the features active on the prompt, and the logit of one target token. It is built on a replacement model in which each layer’s MLP is stood in for by a transcoder, which reads the MLP’s input and writes its output as a sum of sparse features.
+
+A graph has four kinds of node: a token node for each position; a feature node for each transcoder feature active at a layer and position; an error node for each layer and position, holding what that layer’s transcoder failed to reconstruct; and the target. An edge is a direct effect: how much its source adds to its target’s input, with attention patterns and normalization scales frozen.
+
+A node’s influence is the share of the target’s attribution that flows through it over every path, without sign; its support keeps the signs along its paths, so it is positive for a node that on balance pushes the target up. The replacement score is the share of the attribution that starts at tokens rather than error nodes, and completeness is the share of the nodes’ inputs that does not come from error nodes.
+
+Up to 7,500 features are traced, the most influential first. The graph is then pruned to the nodes holding 80% of the influence and the edges holding 98%, capped at 600 nodes and 12,000 edges.
+
+### Views
+
+#### Graph
+
+The graph laid out by layer and position, with its replacement and completeness scores. Selecting a node shows the tokens its decoder promotes and where it fires; feature nodes are also ranked by influence, with their support.
+
+#### Intervene
+
+Pin feature nodes and multiply their activations by a factor from −4 to 8 (0 ablates them) in the real model, with nothing frozen, then read the target’s logit and probability again. The same change is applied to control sets of as many other active features: features matched in activation, and features at the same layers and positions. A graph is a hypothesis; its nodes matter once changing them moves the target more than the controls do.
+
+### Models and inputs
+
+Circuit Tracing runs on Gemma 3 270M and Gemma 3 1B, base and instruct, through Gemma Scope 2’s transcoders (16,384 features per layer) in two sets: a sparser low-L0 set, the default, and a denser high-L0 set that leaves less to the error nodes. The other models in Ozera cannot be traced.
+
+A prompt is at most 600 characters and 64 tokens (an instruct model’s prompt goes through its chat template). The target is the next word you give, by its first token, or the model’s top prediction.
+
+### Cost
+
+A graph is built as a GPU job and charged its estimate when it starts; a graph that fails is refunded all but the GPU time it used. As of November 2026 a graph costs about $0.14 to $0.18 and an intervention about $0.14 to $0.15, shown before they run. Reopening a stored graph is free.
+
+## SAE Analysis: sparse autoencoder features, atlases and autointerp
+
+URL: https://www.ozera.app/sae
+
+SAE Analysis in Ozera runs text through a sparse autoencoder to show which features fire on each token, lets you browse an SAE’s features with corpus statistics and top contexts, and has Claude write and score explanations of features (autointerp).
+
+It works with the SAEs built into Ozera’s own models and with public SAEs for the open-weight models, loaded from HuggingFace or uploaded. Ozera loads SAEs; it does not train them for you.
+
+### What is a sparse autoencoder?
+
+A sparse autoencoder (SAE) is a model trained to rewrite one layer’s activations as a sparse combination of many learned directions, called features, so that each token is described by a few active features that are often easier to interpret than individual neurons. L0 is the mean number of features active per token, and density is L0 divided by the SAE’s width.
+
+### Views
+
+#### Analyze
+
+Run a text through an SAE and see the features active on each token with their activations, and the SAE’s average L0 on the text.
+
+#### Browse
+
+Page through an SAE’s features. Where the SAE has an atlas, each feature shows its firing frequency, mean and maximum activation, top contexts, the tokens its decoder promotes and suppresses, and its explanation with its scores; without one, Browse lists the features of the last analysis.
+
+#### Compare
+
+Two SAEs, or two layers, on the same text side by side.
+
+#### Autointerp
+
+Explain and score features with Claude, one at a time or as a job over many of an SAE’s features (up to 16,384), with a choice of explainer and scorer model, a table of explanations and a summary of their scores.
+
+#### Load
+
+Add an SAE from a HuggingFace repository in the EleutherAI sparsify format (TopK SAEs, such as EleutherAI’s SAEs for SmolLM2 135M) or from Gemma Scope 2 (JumpReLU SAEs for Gemma 3 270M and 1B), or upload one .safetensors SAE in Ozera, sparsify or Gemma Scope format (up to 500 MB; one uploaded SAE per account). A loaded SAE reads the model and layer it was trained on.
+
+### Built-in SAEs
+
+Ozera-Nano and Ozera-Mini come with ReLU SAEs on the residual stream and the MLP output of every layer, 1,536 features wide on Ozera-Nano and 4,096 on Ozera-Mini. The residual stream SAEs are dense (on average 72 to 96% of their features fire per token), so for reading individual features a sparse public SAE is the better choice.
+
+### Feature atlases
+
+An atlas is a GPU job that reads 1, 2 or 5 million tokens of OpenWebText, WikiText-103 or TinyStories through an SAE and stores each feature’s firing frequency, mean and maximum activation and top contexts, with communities of features that fire together (Louvain clustering on co-activation). An atlas serves everyone who has that SAE, and only the built-in corpora go into one, never a user’s text.
+
+### Autointerp
+
+Automated interpretability (autointerp) uses a language model to explain what a feature responds to, then tests the explanation. In Ozera, Claude writes a short explanation from the feature’s top and decile contexts, and a scorer model tests it on held-out contexts. Detection is the balanced accuracy at telling contexts where the feature fires from ones where it does not; fuzzing is the balanced accuracy at telling its true firing tokens from random ones; the score is their mean, and 0.5 is chance. Each feature also has a token baseline (detection with its top three tokens as the explanation) and is ranked against random-direction controls explained and scored the same way.
+
+By default Claude Sonnet 5.5 explains and Claude Haiku 4.5 scores; jobs can also use Claude Opus 5.5. You can score your own hypotheses about a feature and run generation tests, in which Claude writes texts the explanation says should fire the feature and near-misses that should not. Explanations are shared with everyone who has the SAE; hypotheses and generation tests stay private. SAEs whose L0 is above 5% of their width are refused, since their features say little one by one.
+
+### Cost
+
+As of November 2026, an SAE analysis costs from $0.05, explaining one feature about $0.07 and scoring a hypothesis about $0.04; autointerp jobs are cheaper per feature, and atlases are priced by the tokens they read. Every price is shown before the run, and reading stored atlases and explanations is free.
+
+## Probe Lab: linear probes with controls, steering and directional ablation
+
+URL: https://www.ozera.app/probes
+
+Probe Lab in Ozera fits linear probes for a concept at every layer of a language model’s residual stream, checks them against shuffled-label controls, and tests whether the model actually uses the probe’s direction by steering with it and ablating it.
+
+It takes built-in datasets or your own labelled sentences and runs on every model in Ozera, with no code.
+
+### What is a linear probe?
+
+A linear probe is a linear classifier trained on a model’s internal activations to test whether a property, such as sentiment, tense or truth, can be read from them. A probe that reads a concept shows the information is present; it does not show that the model uses it, which is what steering and ablation test.
+
+### Sweep
+
+A sweep fits probes at every residual stream position (position 0 is the embeddings: a baseline for what the tokens alone give away) with two methods, logistic regression with L2 regularization and difference in means (the direction between the two class means), under three poolings of the text’s tokens: the last token, the mean and the max. Test AUROC is measured on a held-out split, with a margin of error for the split’s size.
+
+Each probe is also fit on a control task (after Hewitt and Liang, 2019): the same examples with their labels shuffled. Selectivity, test accuracy minus control accuracy, says how much of a probe’s accuracy comes from the concept rather than from what the probe can learn on its own.
+
+Built-in datasets: subject-verb agreement, language (English vs French), negation, sentiment, tense (present vs past) and true/false facts. Your own rows upload as CSV, TSV, JSON or JSONL with a text and a label (at least 10 per label, at most 2,000 in all), and an instruct model can read them through its chat template.
+
+### Views
+
+#### Score
+
+Score texts with a probe at every token, with its pooled score for each text.
+
+#### Generalize
+
+A matrix of probes trained on one dataset and tested on others (two to six datasets), and between a base model and its instruct sibling: the diagonal is the ordinary test, everything else is transfer.
+
+#### Steer
+
+Activation steering adds a vector to the residual stream while the model generates. Steer adds α times the probe’s direction where the probe reads (α measured in gaps between the class means), then reports the probe’s score and the perplexity of each generated text next to an unsteered baseline and, optionally, a generation with the direction ablated. Run through the assistant, a steer can also include up to three random control directions.
+
+#### Ablate
+
+Directional ablation projects the probe’s direction out of the residual stream everywhere and measures how far the next-token predictions move (KL divergence) and whether probes at every layer can still read the concept, frozen or refit (amnesic probing). Control directions that remove as much of the stream are ablated the same way.
+
+#### SAE
+
+Compare a probe’s direction with an SAE’s features at the same layer: the cosine with each feature’s decoder direction against random and shuffled-label baselines, which features contribute to the probe’s score on the data, and sparse probes on the top 1 to 64 SAE features next to the dense probe.
+
+### Saved probes
+
+A probe from a sweep can be saved (free), downloaded as JSON, and used to score each token live as a model generates in [Generate](https://www.ozera.app/generate).
+
+### Models
+
+The Probe Lab runs on every model in Ozera: Ozera-Nano and Ozera-Mini; SmolLM2 135M and 360M, SmolLM3 3B, Gemma 3 270M and 1B, and Qwen3 0.6B, 1.7B and 4B, each as a base and an instruct model (an instruct model’s prompts go through its chat template); and your own [custom model](https://www.ozera.app/training).
+
+### Cost
+
+Each run’s price is shown before it starts. A sweep on a built-in dataset, scoring or an ablation is priced from its estimated GPU time and costs the per-request minimum ($0.12 on the L4 GPU tier and $0.10 on the A10G tier, as of November 2026). Steering is priced per token, like a generation, for each of its generations: from about $0.14 with the default settings on the smallest models.
+
+## Geometry Lab: the shape of a concept in a model’s residual stream
+
+URL: https://www.ozera.app/geometry
+
+Geometry Lab in Ozera finds the shape a concept’s values take in a language model’s residual stream, such as whether the days of the week lie on a circle or numbers on a line, tests that shape against shuffled baselines, and steers the model along it.
+
+It takes built-in concepts or your own, reads every layer, and runs on every model in Ozera, with no code.
+
+### How shape tests work
+
+Concept geometry asks how a model arranges a concept’s values relative to each other in its activation space. Geometry Lab puts each value into many templates (such as “It is {x}.”), reads the residual stream at every layer, and averages each value’s activations into a class mean.
+
+Each hypothesis that applies to the concept (a circle and a line for ordered values, clusters for values in groups, a helix for numbers) sets distances between the values, which classical multidimensional scaling turns into an ideal layout. A ridge map from the class means’ top principal components to that layout is fit on some templates and scored by R² on held-out ones, over five folds. A shape counts only when its held-out R² beats the same hypothesis with the values in shuffled orders, and the same test at the embeddings says how much of the layout comes with the tokens alone.
+
+### Concepts
+
+Built-in concepts: ages (5 to 90), colours by hue, days of the week, hours of the day, letters A to Z, months, numbers 0 to 99, and years 1900 to 2020. A custom concept has 5 to 100 values (cyclic, ordinal or categorical) and 4 to 30 templates, up to 2,000 examples in all. A value can be read at its last token, as the mean over its tokens, or at the template’s last token.
+
+### Views
+
+#### Shape
+
+The class means in three dimensions, on their top principal components, at the layer you pick.
+
+#### Layers
+
+Each hypothesis’s held-out R² at every layer against its shuffled baseline and the embeddings, with how many dimensions the class means span.
+
+#### Similarity
+
+The cosine similarity between the centred class means in value order; a circle shows as bands that fall off and come back.
+
+#### Compare
+
+Two runs, such as the same concept in two models or at two layers, aligned by orthogonal Procrustes and compared by linear CKA, against shuffled pairings. Comparing is free.
+
+#### Steer
+
+Manifold steering moves a prompt’s activation along the concept’s shape instead of along a straight line. Steer edits an eval prompt (such as “Today is {x}. Tomorrow is”) step by step from a source value to a target value, either along a spline through the class means or along the straight line between them (difference-in-means steering), and reads the probability the model gives every value as the next token.
+
+#### SAE
+
+How a sparse autoencoder breaks the shape up: how much of it a growing set of features writes, and a verdict on whether the SAE captures it in a few shared features, dilutes it over many, shatters it into disjoint pieces, or misses it.
+
+#### Atlas
+
+An SAE’s features read over a corpus and grouped into communities of features that fire together, with each community’s geometry next to random groups of features, and a map of the features’ decoder directions.
+
+### Models
+
+The Geometry Lab runs on every model in Ozera: Ozera-Nano and Ozera-Mini; SmolLM2 135M and 360M, SmolLM3 3B, Gemma 3 270M and 1B, and Qwen3 0.6B, 1.7B and 4B, each as a base and an instruct model (an instruct model’s prompts go through its chat template); and your own [custom model](https://www.ozera.app/training).
+
+### Cost
+
+A run on a built-in concept costs the per-request minimum ($0.12 on the L4 GPU tier and $0.10 on the A10G tier, as of November 2026). Steering and SAE reads are priced on their own, atlases by the tokens they read, and comparing two runs is free. Every price is shown before anything runs.
+
+## Model Diff: where a model and its instruct sibling differ, layer by layer
+
+URL: https://www.ozera.app/diff
+
+Model Diff in Ozera shows where two language models of the same shape differ when they read the same tokens: a base model and its instruct version, or an Ozera model and a custom model of the same shape.
+
+It compares the two models layer by layer, finds the directions their difference lies along, and patches one model’s activations into the other, with no code.
+
+### Pairs and texts
+
+The pairs are each open-weight base model with its instruct sibling (SmolLM2 135M, SmolLM2 360M, SmolLM3 3B, Gemma 3 270M, Gemma 3 1B, Qwen3 0.6B, Qwen3 1.7B and Qwen3 4B), and Ozera-Nano or Ozera-Mini with your custom model of the same shape. The base model is the reference.
+
+Both models read a built-in sample (64 texts of prose, or 64 of instructions) or your own texts (4 to 200 texts, up to 256 tokens each and 8,000 in all), as plain text or in the instruct model’s chat template. A text’s first token is never compared, and tokens with massive activations at a layer are left out of that layer’s statistics and counted.
+
+### Views
+
+#### Layers
+
+At every residual stream position: the relative distance between the two models’ activations of the same token (0 for identical models, about 1.4 for unrelated ones), linear CKA with its chance level, and Procrustes R², each also on the two halves of the texts (only the distance on models 2,048 or more wide) so that a profile can be told from an accident of the sample. Per token: the KL divergence between their next-token predictions, and the tokens they disagree on most.
+
+#### Directions
+
+The principal components of the difference between the two models at one layer, the tokens at either end of each, and a test on held-out texts: each component’s per-token difference is added to the base model, and the share of the KL between the models that it closes is compared with random directions carrying the same amounts.
+
+#### Patch
+
+One model’s residual stream, attention output or MLP output patched into the other on one prompt (up to 64 tokens), by layer and position, and read as the KL from the donor’s prediction at the last position. Patching a layer at every position shows from which layer on the recipient alone reproduces the donor.
+
+### The measures
+
+Linear CKA (centred kernel alignment) measures how similar two sets of activations are up to rotation and uniform scaling: 1 when one is a rotated and scaled copy of the other, weighted towards the directions that vary most. Its chance level is what randomly paired tokens score, which is not small for a wide model read on few tokens. Procrustes R² is how much of one model’s activations a scaled rotation of the other’s explains. The KL divergence, KL(other ‖ base) in nats per token, measures how far the second model’s next-token distribution is from the base model’s.
+
+### Cost
+
+Each view’s run is priced from its estimated GPU time and shown before it starts; both models run together on one GPU. A layer comparison on a built-in sample costs about $0.13 (as of November 2026).
+
+## Custom Models: train a small transformer on your own text, or upload weights
+
+URL: https://www.ozera.app/training
+
+Custom Models in Ozera trains an Ozera-Nano or Ozera-Mini transformer from scratch on your own text or a built-in corpus on a cloud GPU, or takes uploaded weights, and makes the result available in Generate, Attribution, the Probe Lab, the Geometry Lab and Model Diff.
+
+### Training
+
+Upload a .txt file (10 KB to 50 MB; one dataset per account) or choose a built-in corpus: TinyStories, OpenWebText, Shakespeare or WikiText-103. Pick the architecture (Ozera-Nano: 6 layers, width 192; Ozera-Mini: 8 layers, width 512; both with the GPT-2 tokenizer), the GPU, and the training settings: epochs (5 to 100), batch size (8 to 64), learning rate, and sequence length (128, 256 or 512 tokens).
+
+The page shows the estimated training time and cost before anything starts, then live progress with the training and validation loss and a Cancel button. The trained model can be downloaded.
+
+### GPUs and prices
+
+| GPU | Price per hour (November 2026) |
+|---|---|
+| NVIDIA T4 | $0.98 |
+| NVIDIA A10G | $1.64 |
+| NVIDIA A100 | $3.25 |
+
+Training reserves its estimate from your credits and is charged for the time it used. A larger GPU has more memory and is faster; a run that runs out of memory needs a smaller batch size or sequence length, or a larger GPU.
+
+### Uploading weights
+
+Instead of training, upload a .safetensors file of a model in the Ozera architecture, with its layout and parameter names, up to 500 MB. Other architectures, GPT-2 included, are not read.
+
+### Using a custom model
+
+Each account has one custom model; a new one replaces it, and the page asks first. It appears in the model lists of [Generate](https://www.ozera.app/generate), [Attribution](https://www.ozera.app/attribution), the [Probe Lab](https://www.ozera.app/probes) and the [Geometry Lab](https://www.ozera.app/geometry), and [Model Diff](https://www.ozera.app/diff) compares it with the Ozera model of the same shape. Circuit Tracing and SAE Analysis don’t run custom models.
+
+## Glossary: the techniques as Ozera implements them
+
+### Residual stream
+The running sum of a transformer's embeddings and every layer's attention and MLP outputs. In Ozera, residual stream position 0 is the embeddings and position i is layer i−1's output. A saved probe's layer, an SAE's layer and an attention head's layer are decoder layers (0 to L−1).
+
+### Logit lens
+Decodes the residual stream after each layer with the model's own final normalization and unembedding, as if the model stopped there. In Ozera (Generate) it is computed in the same pass that captures a generation's activations, at no extra charge, and drawn as a grid: one row per layer (the embeddings first; the last row is the model's output) and one column per token position. Each cell is that layer's top prediction for the token after that position, coloured by the probability it gives the token that actually came next (the last position, which has no next token, uses its top prediction). A token settles at the earliest layer from which it stays the top prediction; that shows when the answer is readable from the stream, not which layer computed it.
+
+### Direct logit attribution (logit attribution)
+Splits the logit of a position's next token into what the embeddings, each layer's attention, each layer's MLP and each attention head wrote towards it, with the final normalization's scale frozen so the parts add up to the logit. Direct effects only: a component that matters by feeding later layers shows little. On open-weight models, which run in half precision, the parts miss the logit by rounding, and the view shows the remainder. Computed with every captured generation at no extra charge.
+
+### Attention pattern
+How much each token attends to every earlier token in one attention head. Generate shows one layer and head at a time; the Attribution page's Heads view shows a head's pattern on a prompt pair.
+
+### Attribution patching (Attribution page, Sweep view)
+A first-order estimate of what patching every activation would do. Patching an activation from the clean run into the corrupted run changes the metric by about (clean activation − corrupted activation) · ∂metric/∂activation, with the gradient taken on the corrupted run. One clean pass, one corrupted pass and its backward pass give the estimate for every site at once: the residual stream entering each layer (layer 0: the embeddings), each layer's attention output and MLP output (all three by position), and every head (summed over positions). The model's parameters are frozen; only activations are differentiated. The estimate can be far off, in either direction, where the metric bends between the two runs (a saturated attention pattern, a large change through a normalization), so a component matters only once exact patching shows it.
+- Pairs: a clean prompt, a corrupted prompt, and optionally the correct and incorrect next word. A pair is usable when its two prompts have the same number of tokens on the model and its answers start with different tokens; others are dropped and reported. Limits: up to 200 pairs, 1,000 characters and 128 tokens per prompt, 8,000 tokens over all clean prompts, 40 characters per answer.
+- Metric: the correct answer's logit minus the incorrect answer's (their first tokens) at the prompt's last position; for pairs without answers, minus the KL divergence from the clean run's next-token distribution (the clean run scores 0).
+- Normalization: effects are on a scale where the corrupted run is 0 and the clean run is 1: a change in the metric divided by the mean over pairs of (clean − corrupted). The mean gap, not each pair's own, so one pair the model barely separates can't blow the scale up. Below a gap of 0.001 the model doesn't tell the prompts apart, and effects stay in the metric's units.
+- Built-in tasks: indirect object identification (ioi), induction on random tokens, subject-verb agreement, and capitals.
+- A layer-by-position map is of one pair, or the mean over the largest group of pairs whose tokens line up.
+
+### Activation patching (Attribution page, Verify view)
+Runs the corrupted prompt with one activation replaced by the clean run's and reads the metric. A cell names what is patched: the residual stream entering a layer, a layer's attention or MLP output, or one head's output, at one position or at every position. Ozera reports each cell's exact effect as the mean over pairs with its standard error, next to the sweep's estimate, and the Spearman rank correlation between estimates and exact effects (how far to trust the unverified rest). Up to 6,000 cells per request. The exact effect is the measurement: where it differs from the estimate, the estimate was wrong.
+
+### Ablation (Attribution page, Ablate view)
+Asks whether the model needs components on the clean prompts. A component is a head, or a layer's whole attention or MLP output, at every position; up to 64 are ablated together. Methods: zero (outputs set to zero), mean (set to their mean over the pair set's clean and corrupted prompts, position by position when every pair has the same number of tokens, over all tokens otherwise) and resample (set to their output on the same pair's corrupted prompt). Five random sets of as many components of the same kinds are ablated the same ways: the chosen components matter when their ablation moves the metric more than the random sets'.
+
+### Continuation (Attribution page)
+Generates from a target prompt with and without patches or ablations and shows both texts. A change shows the intervention matters there, with no metric and without saying why.
+
+### Attribution graph (Circuit Tracing)
+A graph of the direct effects between a prompt's tokens, the transcoder features active on it, error nodes and one target token, built with the circuit-tracer library (from its authors' repository at a pinned commit).
+- Nodes: a token node per position (the embedding); a feature node per (layer, position, feature) active on the prompt, written f:layer:position:feature; an error node per layer and position (what that layer's transcoder failed to reconstruct); and the target.
+- Edges: direct effects, how much the source adds to the target's input (a feature's pre-activation, or the target's logit above the mean logit), with attention patterns and normalization scales frozen, so attention's own choices aren't explained.
+- Influence: a node's share of the target's attribution over every path, without sign. Support keeps the signs along its paths: positive for a node that on balance pushes the target up.
+- Replacement score: the share of the target's attribution that starts at tokens rather than error nodes (the error share is the rest). Completeness: the share of nodes' inputs that isn't from error nodes.
+- Limits: up to 7,500 features traced, the most influential first; the graph is pruned to the nodes holding 80% of the influence and the edges holding 98%, capped at 600 nodes and 12,000 edges. A prompt is at most 600 characters and 64 tokens; an instruct model's prompt goes through its chat template. The target is the next word given (by its first token, at most 40 characters) or the model's top prediction, read at the last position.
+- Transcoder sets: Gemma Scope 2 (Google DeepMind) for Gemma 3 270M and 1B, base and instruct, each model read through the set trained on it, as republished in circuit-tracer's format. Two sets per model, 16,384 features per layer: low L0 (sparser, the default, quicker to trace) and high L0 (denser, leaves less to error nodes). Variants with a skip connection and the 262k-wide sets are not offered.
+- Graphs are built as a job on a GPU and kept for their user. Transcoder features have no explanations, atlas or feature page.
+
+### Circuit intervention (Circuit Tracing, Intervene view)
+Multiplies pinned feature nodes' activations by a factor from −4 to 8 (0 ablates) in the real model with nothing frozen, up to 64 nodes, and reads the target's logit and probability again. Controls: five sets each of two kinds, of as many other active features changed the same way: activation (nearest in activation, anywhere in the prompt) and site (at the nodes' own layers and positions, the stricter control). Nodes matter only when their change moves the target more than the controls'. Because nothing is frozen, an intervention's size needn't match the graph's edge weights.
+
+### Transcoder
+A sparse stand-in for one layer's MLP: it reads the MLP's input and writes its output as a sum of sparse features.
+
+### Sparse autoencoder (SAE)
+Reconstructs a layer's activations as a sparse combination of learned feature directions. L0 is the mean number of active features per token; density is L0 over the width; FVU is the fraction of variance the reconstruction leaves unexplained. Above a density of about 5% an SAE is dense: so many features fire on every token that no one of them says much.
+- Built in: ReLU SAEs on the residual stream and MLP output of every layer of Ozera-Nano (1,536 features) and Ozera-Mini (4,096 features), 28 in all. The residual stream SAEs are dense (on average 72 to 96% of features fire per token), so their features and atlases mean little; use a sparse external SAE to read features.
+- External: HuggingFace repositories in the EleutherAI sparsify format (TopK; for example EleutherAI/sae-SmolLM2-135M-64x), Gemma Scope 2 (JumpReLU; for example google/gemma-scope-2-1b-pt and google/gemma-scope-2-1b-it), or one uploaded .safetensors SAE per account (Ozera, sparsify or Gemma Scope format, up to 500 MB). A loaded SAE reads the model and layer it was trained on. No public SAE exists for Ozera-Nano, Ozera-Mini or a custom model.
+- Users cannot train SAEs in Ozera.
+
+### Feature atlas
+A GPU job that reads 1, 2 (the default) or 5 million tokens of OpenWebText (the default), WikiText-103 or TinyStories through an SAE and stores: each feature's firing frequency, mean activation when active, maximum, and top contexts (at most one per sequence); co-activation communities (edges weighted by the Ochiai coefficient with a minimum lift, Louvain clustering, large communities split again); each community's geometry (the share of variance in its top 2 and 3 principal components, minus that of frequency-matched random groups of features); a 2D UMAP map of the decoder directions; and the tokens each decoder direction promotes and suppresses. The first tokens of each sequence and tokens with a massive residual norm are skipped. An SAE can have one atlas per corpus; atlases are shared by everyone who has the SAE and contain only built-in corpus text.
+
+### Automated interpretability (autointerp)
+Claude writes a short explanation (about 12 words, at most 200 characters) of a feature from its top and decile contexts in the atlas; a scorer model then tests it on held-out contexts.
+- Detection: balanced accuracy at telling contexts where the feature fires from ones where it doesn't (random and token-matched negatives).
+- Fuzzing: balanced accuracy at telling the feature's true firing tokens from random ones.
+- Score: the mean of detection and fuzzing. 0.5 is chance for all three. Every score carries ±0.076, how much it moves when the feature is explained and scored again.
+- Token baseline: detection with the feature's top three tokens as the explanation. A feature whose detection doesn't beat its token baseline by 0.088 is a token feature.
+- Control percentile: the score's rank among random-direction controls explained and scored the same way.
+- Generation test: Claude writes texts the explanation says fire the feature, and near-misses it says don't; the firing rate is the share of firing texts reaching half the feature's corpus maximum, the near-miss rate the share of near-misses staying below it.
+- Models: by default Claude Sonnet 5.5 explains and Claude Haiku 4.5 scores. A single feature can also be explained with Haiku 4.5; a job, over up to 16,384 features, with Haiku 4.5, Sonnet 5.5 or Opus 5.5, at batch prices. A feature shows its newest explanation.
+- Only features that fired in the atlas are explained; SAEs whose L0 is over 5% of their width are refused. Explanations and community names are shared with everyone who has the SAE; users' own hypotheses and generation tests are private.
+
+### Linear probe (Probe Lab)
+A linear classifier on residual stream activations. A sweep fits probes at every residual stream position with two methods, logistic regression with L2 regularization and difference in means (the direction between the class means), under three poolings over the text's own tokens (last token, mean, max). Test AUROC is on a held-out split and comes with a ± of about two standard errors for that split's size; AUROCs within it are a tie. The embeddings' AUROC (position 0) is the baseline for what the tokens alone give away. User rows: at least 10 per label, at most 2,000 in all, each under 2,000 characters; an instruct model can read them as user messages through its chat template. Built-in datasets: subject-verb agreement, language (English vs French), negation, sentiment, tense (present vs past), true/false facts.
+
+### Control task and selectivity
+Each probe is also fit on the same examples with shuffled labels, averaged over three shuffles. The idea and selectivity come from Hewitt and Liang (2019, "Designing and Interpreting Probes with Control Tasks"), whose control tasks give each word type a random label; Ozera shuffles the examples' labels instead. Selectivity is test accuracy minus control accuracy. The probe to keep is the one furthest over its control, from a pooling the embeddings don't already solve.
+
+### Probe generalization
+Probes of one pooling are fit at every position on each dataset's training split, with both methods, and tested on every dataset's test split (two to six datasets); with a base model and its instruct sibling every dataset appears once per model, so the matrix also says whether a probe trained on one model reads the other.
+
+### Activation steering (Probe Lab, Steer view)
+Generations with α × the probe's direction added to the residual stream where the probe reads, next to an unsteered baseline and, optionally, a generation with the direction ablated. α is in class gaps (how far apart the class means are along the direction): up to six values, |α| at most 64, up to 200 tokens, and, when the assistant runs it, up to three random control directions (the page's Steer view runs none). Every generation is read by the unsteered model: the probe's score of the text and its perplexity. A steer shows the model uses the direction only when the probe's score moves the way α points, further than random directions move it at the same α, with perplexity near the baseline's.
+
+### Directional ablation (Probe Lab, Ablate view)
+The probe's direction is projected out of the residual stream everywhere, and separately three control directions, each removing as much (the same mean squared projection over every token at the probe's layer). Read-outs: the KL divergence of the next-token predictions from the clean model's and how often the top prediction changes, and at every layer the clean model's probes on the ablated activations (frozen) and probes refit on them (retrained; amnesic probing, Elazar et al., 2021). The frozen probe's AUROC falls by construction when its own direction is removed, so that drop is not evidence.
+
+### Probe and SAE comparison (Probe Lab, SAE view)
+The cosine between the probe's direction and each SAE feature's decoder direction, against random directions and difference-in-means directions found on shuffled labels; each feature's contribution to the gap between the classes' mean probe scores, (w · d_i) Δf_i; and sparse logistic regression probes on the k = 1, 2, 4, 8, 16, 32 or 64 SAE features whose mean activation differs most between the classes, next to the dense probe.
+
+### Concept geometry and shape tests (Geometry Lab)
+Each value of a concept is put into 4 to 30 templates; its activations are averaged into a class mean at every residual stream position. Each hypothesis that applies is a distance between values: chord distance round a circle and distance along a line (cyclic and ordinal concepts), 0 or 1 for same or different group (concepts with groups), distance along a helix (ordinal concepts with helix periods; among the built-in concepts, numbers, with periods 10 and 100). Each is turned into an ideal layout by classical (Torgerson) multidimensional scaling. At every position a ridge map from the class means' top m principal components (m = 2, 3, 4, 6 or 8) to the layout is fit on some templates and scored by R² on held-out ones, over five folds of whole templates. Baselines: the same hypothesis with the values in eight random orders (the shuffled max), and the same test at the embeddings. A hypothesis's best position is where its held-out R² beats its shuffled max by the largest margin; two layouts can both beat their shuffles (an arc of a circle is nearly a line). Built-in concepts: ages 5–90 (ordinal), colours by hue (cyclic), days of the week (cyclic), hours of the day (cyclic), letters A–Z (ordinal), months (cyclic), numbers 0–99 (ordinal), years 1900–2020 (ordinal). A custom concept has 5 to 100 values, cyclic, ordinal or categorical, 4 to 30 templates with {x} once where a value goes, and at most 2,000 examples.
+
+### Manifold steering (Geometry Lab, Steer view)
+The manifold is the class means at one residual stream position in their top m principal components, joined in value order by a spline (closed for cyclic concepts). An eval prompt that ends where the model would say a value is edited at its read position, at steps from a source value to a target value (4 to 32 steps, 16 by default), two ways: manifold, which sets the activation's coordinates in the subspace to the spline's point and leaves the rest of it alone; and linear, which adds t × (mean of target − mean of source), difference-in-means steering. Read-outs at the prompt's last position: the probability of each value's first token, the total probability on those tokens, and the Hellinger distance to the nearest unsteered value's distribution. Categorical concepts can't be steered.
+
+### SAE reading of a shape (Geometry Lab, SAE view)
+Restricted-support R²: how much of the centred class means a set of SAE features writes as the SAE encodes them, with the set grown greedily, next to random orders and features ranked by cosine. Verdicts: capture (a compact group of shared features writes 90%), dilute (many partially shared features), shatter (nearly disjoint features each tile a piece of the shape) and missed (even all features together write less than 90%).
+
+### Geometry comparison (Geometry Lab, Compare view)
+Two runs of the same values in the same order (another layer or another model) compared by orthogonal Procrustes and linear CKA against 32 shuffled pairings, on the backend's CPU, free.
+
+### Model diffing (Model Diff)
+Both models read the same tokens on one GPU. The base model is the reference; the other is its instruct sibling or a custom model of the same shape. A text's first token is never compared, and tokens with massive activations at a position (a norm over twice the batch's median and six robust deviations above it) are left out of that position's statistics and counted. Texts: a built-in sample (prose or instructions, 64 texts each) or 4 to 200 of the user's texts, up to 2,000 characters and 256 tokens each and 8,000 tokens in all, as plain text or in the instruct model's chat template.
+- Relative distance: the root mean squared distance between the two models' activations of the same token, over how far activations spread around their mean; 0 for identical models, about √2 ≈ 1.4 for unrelated ones. It needs no alignment, so it sees a constant offset that CKA and Procrustes are blind to.
+- Linear CKA: ‖AᵀB‖²_F / (‖AᵀA‖_F ‖BᵀB‖_F) on centred activations; 1 when one is a rotation and uniform scaling of the other, weighted towards the directions that vary most. Chance level: what randomly paired tokens score, about tr(C_A) tr(C_B) / (n ‖C_A‖_F ‖C_B‖_F), which isn't small with few tokens on a wide model.
+- Procrustes R²: how much of one model's activations a scaled rotation of the other's explains, (Σσ)² / (‖A‖²_F ‖B‖²_F) with σ the singular values of AᵀB.
+- Halves: every measure is also read on each half of the texts (every other text); a profile counts only where the halves agree. Models 2,048 or more wide have halves for the distance only.
+- KL: KL(other ‖ base) per token, in nats, with the tokens the models disagree on most.
+- Statistics are kept as running sums (three d × d second moments per position), not stored activations.
+
+### Difference directions (Model Diff, Directions view)
+For every compared token d = (other model's activation) − (base model's) at one position. The components are the principal directions of d on half of the texts, without centring, so a constant offset between the models is a component of its own; each component's share is its share of the mean squared difference. Eight components are found and the top four tested on the other half: the base model is run with each token's own difference along the component added (a' = a + (d·v)v), and "closed" is the share of the held-out KL it removes, compared with three random directions carrying the same per-token amounts (a' = a + (d·v)u). "Full" is the ceiling: the whole difference added at every position. A direction counts only when it closes more than every control.
+
+### Cross-model patching (Model Diff, Patch view)
+The donor model's residual stream entering a layer, attention output or MLP output at one position replaces the recipient's, the recipient runs on, and the result is KL(donor ‖ patched recipient) at the prompt's last position (at most 64 tokens). Either model can be the donor. A layer patched at every position runs the donor up to that layer and the recipient after it, so the profile over layers shows from where on the recipient alone reproduces the donor.
+
+### Figure export
+Charts export from the backend, drawn with matplotlib, as PNG, PDF, SVG (text kept as text) or TIFF, at exactly a venue's column or text width, in its typeface and type sizes, with fonts bundled and embedded as TrueType, strokes within the venue's limits, and series in Okabe and Ito's colours told apart by marker and dash too. Paper venues leave the title out of the figure, since the caption carries it. 25 presets: a default; NeurIPS, ICML, ICLR, AISTATS, UAI, COLT, CoLM, TMLR, JMLR and PMLR; ACL/EMNLP/NAACL, AAAI, IJCAI, CVPR/ICCV/WACV, ECCV (Springer LNCS), ACM (sigconf) and IEEE; Nature, Science, PNAS and PLOS; slides (16:9), Beamer (16:9) and posters. A custom width, height and DPI can also be set. Exporting is free.
+
+## Limitations
+
+- No training of SAEs, transcoders, crosscoders or difference SAEs. Load a public SAE or upload one trained elsewhere.
+- No models larger than about 4B parameters and no models outside the list above; no fine-tuning of open-weight models. Custom models are in the Ozera architecture only: a trained Ozera-Nano or Ozera-Mini, or uploaded Ozera-architecture weights.
+- Circuit Tracing runs only on Gemma 3 270M and 1B (base and instruct), the models Ozera has transcoders for.
+- Model Diff needs two models of the same shape. To compare models of different shapes, run the same concept in the Geometry Lab on both and compare the runs, or train the same probe dataset on each.
+- No steering or clamping of SAE features during generation; steer with a probe's direction (Probe Lab), along a concept's shape (Geometry Lab), or scale transcoder features in a circuit graph (Gemma 3 only, reading the target word rather than generating text).
+- No single-neuron view; logit attribution gives what each layer's MLP wrote towards a token.
+- Figure export: tokens in scripts the bundled fonts lack (Chinese, Japanese, Korean, Devanagari, Thai) come out blank, right-to-left scripts aren't shaped, and tables and lists don't export.
+- Atlas and autointerp jobs can't be cancelled; a training job can.
+
+## Data and sharing
+
+Prompts and texts a user runs go to Ozera's backend and its GPU provider. Assistant chats, and the feature contexts autointerp shows Claude, go to Anthropic's API. Private to the account: chats, saved probes, runs, hypotheses and generation tests, custom models, uploaded datasets and uploaded SAEs. Shared with every user who has the same SAE: its atlases, feature explanations and community names. Atlases read only the built-in corpora, so a user's own text never enters an atlas or an explanation.
+
+## Pricing in detail
+
+- Credits are prepaid in US dollars ($5 to $500 per purchase; you receive exactly what you pay). There is no subscription, and new accounts start at zero.
+- Everything that runs a model is charged from credits. Runs on the inference GPUs have a per-request minimum that covers a GPU cold start: $0.12 on the L4 tier (Ozera-Nano, Ozera-Mini, custom models and the open-weight models up to 1.7B) and $0.10 on the A10G tier (SmolLM3 3B and Qwen3 4B, which cost more per token). A run of ordinary size (a generation of up to about 100 tokens on an L4 model; a probe sweep on a built-in dataset, a geometry run on a built-in concept, an attribution sweep on a built-in task, scoring, a verification or an ablation on any model) costs that minimum; a model diff on a built-in sample costs about $0.13. Steering is priced per token, like a generation, for each of its generations, from about $0.14 with the default settings on the smallest models.
+- Generations are priced per token; a stream is charged for its maximum tokens when it starts and settled to what it generated.
+- SAE analyses, and listing or loading SAEs, cost from $0.05. Explaining one feature costs about $0.07, scoring a hypothesis about $0.04; autointerp jobs are cheaper per feature but thousands of features cost tens to hundreds of dollars. Atlases scale with the tokens read.
+- A circuit graph costs about $0.14 to $0.18, an intervention about $0.14 to $0.15.
+- Training: $0.98 per hour on an NVIDIA T4, $1.64 on an A10G, $3.25 on an A100; the estimate is reserved and the job is charged what it used.
+- Jobs: an atlas and a circuit graph are charged their estimate when they start, and a failed one is refunded all but the GPU time it used; an autointerp job holds an upper bound and is charged its usage.
+- The assistant is charged per message for its Claude tokens; ten messages a day on Claude Haiku 5.5 are free. Its runs cost what the same runs cost from the pages, and a chat can have a hard budget.
+- Free: reading stored results (atlases, explanations, saved probes, stored generations and graphs, transactions), the logit lens and logit attribution of a generation, comparing two geometry runs, saving a probe, and figure export.
+- Every page shows a run's price beside its button before anything is charged.
+
+## Frequently asked questions
+
+### Ozera in general
+
+#### What is Ozera?
+
+Ozera is a hosted web workbench for mechanistic interpretability research on language models. Its seven instruments (Generate, Attribution, Circuit Tracing, SAE Analysis, Probe Lab, Geometry Lab and Model Diff) run experiments on a model’s internals from the browser, with no code to write.
+
+#### Do I need to write code or install anything?
+
+No. Every experiment is set up with the page’s controls and runs on cloud GPUs; results are drawn in the browser. An assistant powered by Claude can also set up and run experiments from a plain-language request.
+
+#### Which models does Ozera support?
+
+Ozera-Nano (12.4M parameters) and Ozera-Mini (51.2M), trained from scratch by Ozera; SmolLM2 135M and 360M and SmolLM3 3B from Hugging Face; Gemma 3 270M and 1B from Google DeepMind; and Qwen3 0.6B, 1.7B and 4B from Alibaba, each as a base and an instruct model; plus one custom model per account.
+
+#### How much does Ozera cost?
+
+The account is free and there is no subscription. Runs are paid from prepaid credits ($5 to $500 per purchase), and each run’s price is shown before it starts. As of November 2026, most ordinary runs on models up to 1.7B cost the per-request minimum of $0.12.
+
+#### Do I need a GPU?
+
+No. Runs go to serverless NVIDIA GPUs (L4 and A10G for experiments; T4, A10G or A100 for training) that start on demand, and their cost is included in the run’s price.
+
+#### Can I use my own model?
+
+Yes, within limits: you can train an Ozera-Nano or Ozera-Mini from scratch on your own text, or upload a .safetensors model in the Ozera architecture (up to 500 MB). Fine-tuning open-weight models and models larger than about 4B parameters are not supported.
+
+#### Can Ozera train sparse autoencoders?
+
+No. Ozera loads SAEs rather than training them: Ozera’s own models come with built-in SAEs, and you can load public SAEs (EleutherAI’s sparsify format from HuggingFace, Gemma Scope 2) or upload one trained elsewhere.
+
+#### Can I export figures for a paper?
+
+Yes. Charts export as PNG, PDF, SVG or TIFF at the exact width of one of 25 presets (NeurIPS, ICML, ICLR, ACL, CVPR, Nature and others, plus slides and posters), in the venue’s typeface with fonts embedded, at no charge.
+
+### Generate
+
+#### What is the logit lens?
+
+The logit lens reads a language model’s residual stream after each layer through the model’s final normalization and unembedding, turning each layer’s intermediate state into a next-token prediction. In Ozera it appears as a grid of layers by positions for every captured generation, with no code.
+
+#### How can I see attention patterns without writing code?
+
+Generate a completion in Visualize mode, open the attention view and pick a layer and a head: the heatmap shows how much each token attends to every earlier token. Any head of any supported model can be shown, and the view exports as a figure.
+
+#### What is the difference between the logit lens and logit attribution?
+
+The logit lens shows what each layer would predict if the model stopped there. Logit attribution shows how much each component (the embeddings, each layer’s attention and MLP, each head) wrote directly towards one next token. Both come with every captured generation.
+
+#### Does the logit lens cost extra?
+
+No. A generation is charged for its tokens, with a per-request minimum; the logit lens and logit attribution are computed in the same pass, and reopening a stored generation is free.
+
+#### Which models can I generate with?
+
+Ozera-Nano, Ozera-Mini, SmolLM2 135M and 360M, SmolLM3 3B, Gemma 3 270M and 1B, and Qwen3 0.6B, 1.7B and 4B, each base and instruct, plus your own custom model.
+
+### Attribution
+
+#### Can I do activation patching without writing code?
+
+Yes. On Ozera’s Attribution page you choose a model and a built-in task or upload prompt pairs, run a sweep, then patch the cells you want exactly in the Verify view. Everything runs on cloud GPUs from the browser.
+
+#### What is the difference between attribution patching and activation patching?
+
+Activation patching measures one component at a time by actually replacing its activation with the clean run’s. Attribution patching estimates the effect of every component at once from a single backward pass, with a first-order (linear) approximation. Ozera uses the estimate to find candidates and exact patching to confirm them.
+
+#### Can I use my own prompt pairs?
+
+Yes. Upload up to 200 pairs as CSV, TSV, JSON or JSONL, each with a clean prompt and a corrupted prompt, and optionally a correct and an incorrect answer (without answers, the metric is the KL divergence from the clean run). Both prompts must have the same number of tokens on the model, and the answers must start with different tokens.
+
+#### What does an effect of 1 mean?
+
+Effects are normalized so that the corrupted run is 0 and the clean run is 1. A component with an exact effect of 1 restores the whole clean-minus-corrupted gap in the metric on its own.
+
+#### Which models does Attribution support?
+
+Every model in Ozera: Ozera-Nano, Ozera-Mini, the open-weight SmolLM2, SmolLM3, Gemma 3 and Qwen3 models (base and instruct) and your custom model.
+
+### Circuit Tracing
+
+#### What is a transcoder?
+
+A transcoder is a sparse model trained to imitate one layer’s MLP: it reads the MLP’s input and reconstructs the MLP’s output from a small number of active features. Replacing the MLPs with transcoders is what lets an attribution graph follow a computation through interpretable features.
+
+#### Which models can I trace circuits on?
+
+Gemma 3 270M and Gemma 3 1B, both base and instruct, with Gemma Scope 2 transcoders. They are the only models in Ozera for which it offers transcoders.
+
+#### How is Circuit Tracing different from Attribution?
+
+[Attribution](https://www.ozera.app/attribution) measures attention heads and whole layers over many prompt pairs by patching. Circuit Tracing works on one prompt and one target token and follows individual transcoder features through the layers.
+
+#### Do I need to install circuit-tracer or have a GPU?
+
+No. Graphs are built on cloud GPUs and drawn in the browser; the model, the prompt, the target and the transcoder set are the only inputs.
+
+#### Does an attribution graph prove a circuit?
+
+No. A graph is a hypothesis about which features carry the answer. The Intervene view tests it: ablating or scaling its nodes should move the target more than control sets of other active features.
+
+### SAE Analysis
+
+#### Can I train a sparse autoencoder in Ozera?
+
+No. Ozera loads SAEs rather than training them: use the built-in SAEs of Ozera-Nano and Ozera-Mini, load a public SAE from HuggingFace or Gemma Scope 2, or upload one you trained elsewhere as a .safetensors file.
+
+#### Which SAEs can I load?
+
+SAEs in the EleutherAI sparsify format from HuggingFace (TopK), Gemma Scope 2 SAEs for Gemma 3 270M and 1B (JumpReLU), and uploaded .safetensors SAEs in Ozera, sparsify or Gemma Scope format, each for a model Ozera runs.
+
+#### What is autointerp?
+
+Autointerp (automated interpretability) has a language model explain a feature from the contexts it fires on, then has a model test that explanation on held-out contexts. Ozera reports detection and fuzzing scores against chance, a token baseline and random-direction controls.
+
+#### What does L0 mean for an SAE?
+
+L0 is the average number of features active on a token. Divided by the SAE’s width it gives the density: an SAE with a high density has so many features firing on every token that no single feature says much.
+
+#### Can I use Gemma Scope in Ozera?
+
+Yes. Gemma Scope 2 SAEs load for Gemma 3 270M and Gemma 3 1B, and Gemma Scope 2 transcoders power [Circuit Tracing](https://www.ozera.app/circuits).
+
+### Probe Lab
+
+#### How do I train a linear probe on a language model without code?
+
+Open the Probe Lab, choose a model and a built-in dataset or upload labelled sentences, and train: Ozera fits logistic regression and difference-in-means probes at every layer under three poolings, and charts test and control AUROC by layer.
+
+#### What is a control task in probing?
+
+A control task trains the same probe on the same examples with shuffled labels. A probe that does well on the real labels but not on shuffled ones has found something in the activations; selectivity (test accuracy minus control accuracy) measures that gap.
+
+#### Can I steer a model with a probe?
+
+Yes. The Steer view adds the probe’s direction to the residual stream at several strengths, generates, and compares the probe score and perplexity with an unsteered baseline. Run through the assistant, a steer can also include random control directions.
+
+#### How do I know whether the model uses a probe’s direction?
+
+Readable is not the same as used. A direction is used when steering along it moves the probe’s score further than random directions do, or when ablating it changes the model’s predictions more than ablating control directions does.
+
+#### Do probes transfer between a base model and its instruct version?
+
+The Generalize view tests exactly that: probes trained on one model and dataset are tested on the other model’s activations and on the other datasets.
+
+### Geometry Lab
+
+#### Do language models represent the days of the week on a circle?
+
+That is the kind of question the Geometry Lab tests. It fits a circle, a line and clusters (weekdays and the weekend) to the days’ class means at every layer, on held-out templates, and reports whether each fit beats shuffled orders of the same values in the model you choose.
+
+#### Can I test a concept of my own?
+
+Yes: give 5 to 100 values (in order, unless the concept is categorical, which needs groups to be tested) and 4 to 30 templates with {x} where a value goes. Ozera runs the same shape tests on it as on the built-in concepts.
+
+#### What is manifold steering?
+
+Steering along the curved shape a concept takes instead of along a straight line between two values. The Geometry Lab runs both on the same prompts and reads the probability the model gives each value.
+
+#### Can I compare a concept’s shape in two models?
+
+Yes. Run the concept on both models, then the Compare view aligns the two runs with orthogonal Procrustes and linear CKA against shuffled pairings, at no charge.
+
+#### Which models does the Geometry Lab support?
+
+Every model in Ozera: Ozera-Nano, Ozera-Mini, SmolLM2, SmolLM3, Gemma 3 and Qwen3 (base and instruct), and your custom model.
+
+### Model Diff
+
+#### What changes inside a model when it is instruction-tuned?
+
+Model Diff measures it for the open-weight models in Ozera: where along the layers the instruct model’s activations part from the base model’s, which tokens’ predictions differ most, which directions carry the difference, and whether adding them to the base model moves its predictions towards the instruct model’s.
+
+#### Can I compare two different models, such as Qwen3 and Gemma 3?
+
+Not in Model Diff, which needs two models of the same shape reading the same tokens. To compare how two different models represent a concept, run it on both in the [Geometry Lab](https://www.ozera.app/geometry) and compare the runs.
+
+#### What is linear CKA?
+
+Linear centred kernel alignment is a similarity score between two sets of activations of the same inputs. It is 1 when one set is a rotated and uniformly scaled copy of the other; Ozera reports it next to the score randomly paired tokens would get.
+
+#### Can I diff a model I trained?
+
+Yes, if it is an Ozera custom model: train an Ozera-Nano or Ozera-Mini on your text in [Custom Models](https://www.ozera.app/training), and Model Diff compares it with the Ozera model of the same shape. Fine-tuning open-weight models is not supported.
+
+### Custom Models
+
+#### Can I train a language model on my own text without code?
+
+Yes. Upload a .txt file of 10 KB to 50 MB, choose Ozera-Nano or Ozera-Mini and a GPU, and start: the estimated time and cost are shown first, then live progress.
+
+#### How much does training cost?
+
+Training is charged per GPU hour: $0.98 on an NVIDIA T4, $1.64 on an A10G and $3.25 on an A100 (as of November 2026). The page estimates the total before it starts.
+
+#### Can I fine-tune Qwen3, Gemma 3 or SmolLM in Ozera?
+
+No. Custom models are Ozera-Nano or Ozera-Mini trained from scratch, or uploaded weights in the Ozera architecture. Fine-tuning open-weight models is not supported.
+
+#### Can I use my custom model in the other instruments?
+
+Yes, in [Generate](https://www.ozera.app/generate), Attribution, the [Probe Lab](https://www.ozera.app/probes) and the Geometry Lab, and Model Diff compares it with the Ozera model of its shape. Circuit Tracing and SAE Analysis don’t run custom models.

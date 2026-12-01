@@ -1,9 +1,11 @@
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 import path from 'path'
+import { seoPages } from './seo/plugin'
 
 export default defineConfig({
-  plugins: [react()],
+  // seoPages: build only (one HTML file per page, the shell and sitemap.xml; see seo/plugin.ts)
+  plugins: [react(), seoPages()],
   resolve: {
     alias: {
       '@': path.resolve(__dirname, './src'),

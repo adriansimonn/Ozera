@@ -17,6 +17,7 @@ export default function DefaultProbesPage({ onShowPurchaseCredits }: ProbesPageP
   return (
     <div className="probe-lab lab-kit lab-page oz-page">
       <NavBar />
+      <h1 className="sr-only">Probe Lab</h1>
 
       <div className="oz-page__body">
         <div className="oz-side">

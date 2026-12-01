@@ -170,6 +170,7 @@ export const DatasetUpload: React.FC<DatasetUploadProps> = ({
             </div>
           </div>
           <button
+            aria-label="Clear file"
             onClick={handleClear}
             style={{
               background: 'transparent',

@@ -808,6 +808,7 @@ export default function DefaultSAEPage({ onShowPurchaseCredits }: SAEPageProps) 
   return (
     <div className="ds-page oz-page">
       <NavBar />
+      <h1 className="sr-only">SAE Analysis</h1>
 
       {mode === 'compare' ? (
         <ModelComparisonDashboard
