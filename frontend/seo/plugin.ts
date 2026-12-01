@@ -17,7 +17,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import type { Plugin } from 'vite'
-import { SEO_PAGES, SHELL_PAGE, SITE_NAME, SITE_URL, absoluteUrl, type SeoPage } from '../src/seo/pages'
+import { SEO_PAGES, SHELL_PAGE, SITE_NAME, SITE_TITLE, SITE_URL, absoluteUrl, type SeoPage } from '../src/seo/pages'
 import { staticBody, structuredData } from './content'
 
 export const SHELL_FILE = 'shell.html'
@@ -100,14 +100,14 @@ function headTags(page: SeoPage, listed: boolean, preconnects: string[]): string
   const meta = (attr: 'name' | 'property', key: string, content: string | number) =>
     `<meta ${attr}="${key}" content="${escapeHtml(String(content))}" />`
   return [
-    `<title>${escapeHtml(page.title)}</title>`,
+    `<title>${escapeHtml(SITE_TITLE)}</title>`,
     meta('name', 'description', page.description),
     ...(url ? [`<link rel="canonical" href="${escapeHtml(url)}" />`] : []),
     meta('name', 'robots', page.index ? ROBOTS_INDEX : ROBOTS_NOINDEX),
     meta('property', 'og:type', 'website'),
     meta('property', 'og:site_name', SITE_NAME),
     meta('property', 'og:locale', 'en_US'),
-    meta('property', 'og:title', page.title),
+    meta('property', 'og:title', SITE_TITLE),
     meta('property', 'og:description', page.description),
     ...(url ? [meta('property', 'og:url', url)] : []),
     meta('property', 'og:image', OG_IMAGE.url),
@@ -116,7 +116,7 @@ function headTags(page: SeoPage, listed: boolean, preconnects: string[]): string
     meta('property', 'og:image:height', OG_IMAGE.height),
     meta('property', 'og:image:alt', OG_IMAGE.alt),
     meta('name', 'twitter:card', 'summary_large_image'),
-    meta('name', 'twitter:title', page.title),
+    meta('name', 'twitter:title', SITE_TITLE),
     meta('name', 'twitter:description', page.description),
     meta('name', 'twitter:image', OG_IMAGE.url),
     meta('name', 'twitter:image:alt', OG_IMAGE.alt),

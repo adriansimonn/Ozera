@@ -7,7 +7,7 @@
 
 import { useEffect } from 'react'
 import { useLocation } from 'react-router-dom'
-import { SHELL_PAGE, absoluteUrl, seoPageFor } from '../seo/pages'
+import { SHELL_PAGE, SITE_TITLE, absoluteUrl, seoPageFor } from '../seo/pages'
 
 // The same values as seo/plugin.ts writes
 const ROBOTS_INDEX = 'index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1'
@@ -50,14 +50,14 @@ export function useRouteMeta(): void {
     // A path that isn't listed has no URL of its own (the app sends it on to another page)
     const url = listed ? absoluteUrl(listed.path) : null
 
-    if (document.title !== page.title) document.title = page.title
+    if (document.title !== SITE_TITLE) document.title = SITE_TITLE
     setMeta('name', 'description', page.description)
     setMeta('name', 'robots', page.index ? ROBOTS_INDEX : ROBOTS_NOINDEX)
     setCanonical(url)
-    setMeta('property', 'og:title', page.title)
+    setMeta('property', 'og:title', SITE_TITLE)
     setMeta('property', 'og:description', page.description)
     setMeta('property', 'og:url', url)
-    setMeta('name', 'twitter:title', page.title)
+    setMeta('name', 'twitter:title', SITE_TITLE)
     setMeta('name', 'twitter:description', page.description)
   }, [pathname])
 }

@@ -1108,7 +1108,7 @@ function renderFaq(faq: PageContent['faq']): string {
 /** The site nav: every indexable page, then Sign in */
 function renderHeader(current: string): string {
   const links = [
-    ...SEO_PAGES.filter((page) => page.index).map((page) => ({ path: page.path, name: PAGES[page.path]?.name ?? page.title })),
+    ...SEO_PAGES.filter((page) => page.index).map((page) => ({ path: page.path, name: PAGES[page.path]?.name ?? page.name })),
     { path: '/auth', name: AUTH.name },
   ]
   const items = links
@@ -1252,7 +1252,7 @@ export function structuredData(path: string): Record<string, unknown>[] {
     '@type': 'WebPage',
     '@id': `${url}#webpage`,
     url,
-    name: meta.title,
+    name: meta.name,
     description: meta.description,
     isPartOf: { '@id': WEBSITE_ID },
     inLanguage: 'en',
