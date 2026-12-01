@@ -8,7 +8,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Optional, List, Tuple
 
-from sqlalchemy import text
+from sqlalchemy import and_, case, func, not_, or_, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -182,18 +182,48 @@ def get_credit_balance_for_update(db: Session, user_id: int) -> Optional[CreditB
     )
 
 
+# Transactions that put money in: purchases and credits granted. Everything else is usage: the
+# charges, and the refunds that settle them (holds and up-front charges give back what went unused).
+_ADDED = or_(
+    Transaction.transaction_type == TransactionType.CREDIT_PURCHASE,
+    and_(Transaction.transaction_type == TransactionType.ADMIN_ADJUSTMENT, Transaction.amount_usd > 0),
+)
+TRANSACTION_KINDS = ("all", "added", "usage")
+
+
 def get_user_transactions(
-    db: Session, user_id: int, limit: int = 50, offset: int = 0
+    db: Session, user_id: int, limit: int = 50, offset: int = 0, kind: str = "all"
 ) -> Tuple[List[Transaction], int]:
-    """Get user's transaction history with pagination."""
-    query = (
-        db.query(Transaction)
-        .filter(Transaction.user_id == user_id)
-        .order_by(Transaction.created_at.desc())
-    )
+    """
+    A page of the user's transactions, newest first, and how many there are.
+
+    kind: "all", "added" (purchases and credits granted) or "usage" (charges and their refunds).
+    """
+    query = db.query(Transaction).filter(Transaction.user_id == user_id)
+    if kind == "added":
+        query = query.filter(_ADDED)
+    elif kind == "usage":
+        query = query.filter(not_(_ADDED))
     total = query.count()
-    transactions = query.offset(offset).limit(limit).all()
+    # id breaks ties between rows written in the same instant, so pages don't overlap or skip
+    transactions = (
+        query.order_by(Transaction.created_at.desc(), Transaction.id.desc())
+        .offset(offset).limit(limit).all()
+    )
     return transactions, total
+
+
+def get_transaction_totals(db: Session, user_id: int) -> Tuple[float, float]:
+    """All the user's transactions summed: (added, used), used being charges less refunds."""
+    added, usage = (
+        db.query(
+            func.coalesce(func.sum(case((_ADDED, Transaction.amount_usd), else_=0)), 0),
+            func.coalesce(func.sum(case((_ADDED, 0), else_=Transaction.amount_usd)), 0),
+        )
+        .filter(Transaction.user_id == user_id)
+        .one()
+    )
+    return float(added), 0.0 - float(usage)
 
 
 def _payment_already_credited(db: Session, stripe_payment_intent_id: str) -> bool:

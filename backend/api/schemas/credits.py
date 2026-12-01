@@ -56,7 +56,9 @@ class TransactionResponse(BaseModel):
 class TransactionListResponse(BaseModel):
     """Response schema for transaction list."""
     transactions: List[TransactionResponse]
-    total: int = Field(..., description="Total number of transactions")
+    total: int = Field(..., description="Total number of transactions of the requested kind")
+    added_usd: float = Field(0.0, description="Credits purchased or granted, over all transactions")
+    used_usd: float = Field(0.0, description="Charges less their refunds, over all transactions")
 
 
 class GPUPricing(BaseModel):

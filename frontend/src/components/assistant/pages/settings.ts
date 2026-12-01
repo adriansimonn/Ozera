@@ -14,9 +14,11 @@ export const SETTINGS_CONTROLS: ControlSpec[] = [
 
 const THEMES = ['dark', 'light', 'system']
 
+export type SettingsTab = 'account' | 'credits' | 'transactions' | 'ui'
+
 export interface SettingsBridgeArgs {
-  tab: 'account' | 'credits' | 'ui'
-  setTab: (tab: 'account' | 'credits' | 'ui') => void
+  tab: SettingsTab
+  setTab: (tab: SettingsTab) => void
   theme: string
   setTheme: (theme: string) => void
   /** The landing page's path (/generate) */

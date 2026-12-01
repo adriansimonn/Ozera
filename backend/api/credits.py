@@ -1,6 +1,8 @@
 """
 Credit management API endpoints.
 """
+from typing import Literal
+
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
@@ -9,6 +11,7 @@ from middleware.auth_middleware import get_current_user
 from models.database import User
 from services.credit_service import (
     get_credit_balance,
+    get_transaction_totals,
     get_user_transactions,
     GPU_PRICING,
     BASE_INFERENCE_PRICING,
@@ -59,15 +62,20 @@ async def get_balance(
 async def get_transactions(
     limit: int = Query(default=50, ge=1, le=100, description="Number of transactions to return"),
     offset: int = Query(default=0, ge=0, description="Number of transactions to skip"),
+    kind: Literal["all", "added", "usage"] = Query(
+        default="all", description="added: purchases and credits granted; usage: charges and their refunds"
+    ),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     """
     Get current user's transaction history.
 
-    Returns paginated list of transactions ordered by date (newest first).
+    Returns paginated list of transactions ordered by date (newest first), with the totals
+    added and used over all of them.
     """
-    transactions, total = get_user_transactions(db, current_user.id, limit, offset)
+    transactions, total = get_user_transactions(db, current_user.id, limit, offset, kind)
+    added_usd, used_usd = get_transaction_totals(db, current_user.id)
 
     return TransactionListResponse(
         transactions=[
@@ -83,6 +91,8 @@ async def get_transactions(
             for t in transactions
         ],
         total=total,
+        added_usd=added_usd,
+        used_usd=used_usd,
     )
 
 

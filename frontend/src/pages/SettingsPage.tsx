@@ -18,10 +18,9 @@ import {
 import { usePurchaseCredits } from '../contexts/PurchaseCreditsContext'
 import { Dropdown } from '../components/common/Dropdown'
 import { Spinner } from '../components/common/Spinner'
+import { TransactionHistory } from '../components/payments/TransactionHistory'
 import { useAssistantPage } from '../hooks/useAssistantPage'
-import { settingsBridge } from '../components/assistant/pages/settings'
-
-type SettingsTab = 'account' | 'credits' | 'ui'
+import { settingsBridge, type SettingsTab } from '../components/assistant/pages/settings'
 
 export default function SettingsPage() {
   const { user, isAuthenticated, refreshUser } = useAuthStore()
@@ -194,6 +193,7 @@ export default function SettingsPage() {
   const tabs: { key: SettingsTab; label: string }[] = [
     { key: 'account', label: 'Account' },
     { key: 'credits', label: 'Credit Balance' },
+    { key: 'transactions', label: 'Transactions' },
     { key: 'ui', label: 'UI Preferences' },
   ]
 
@@ -365,6 +365,9 @@ export default function SettingsPage() {
           </div>
         )}
 
+        {/* Transactions Tab */}
+        {activeTab === 'transactions' && <TransactionHistory refresh={user.balance_usd} />}
+
         {/* UI Preferences Tab */}
         {activeTab === 'ui' && (
           <div className="st-rows">
@@ -514,6 +517,9 @@ function SettingsStyles() {
       }
       @media (max-width: 800px) {
         .settings-page .st-row { grid-template-columns: minmax(0, 1fr); gap: 0.5rem; }
+      }
+      @media (max-width: 480px) {
+        .settings-page .oz-tabs { flex-wrap: wrap; gap: 0 0.75rem; }
       }
     `}</style>
   )

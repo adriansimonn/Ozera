@@ -2,7 +2,7 @@
  * Hooks for credit and payment functionality.
  */
 
-import { useState, useCallback, useEffect } from 'react';
+import { useState, useCallback, useEffect, useRef } from 'react';
 import { apiClient as axiosClient } from '../api/axios';
 import { useAuthStore } from '../stores/authStore';
 
@@ -25,8 +25,16 @@ export interface Transaction {
 
 export interface TransactionListResponse {
   transactions: Transaction[];
+  /** How many transactions of the requested kind there are */
   total: number;
+  /** Credits purchased or granted, over every transaction */
+  added_usd: number;
+  /** Charges less their refunds, over every transaction */
+  used_usd: number;
 }
+
+/** added: purchases and credits granted; usage: charges and the refunds that settle them */
+export type TransactionKind = 'all' | 'added' | 'usage';
 
 export interface GPUPricing {
   gpu_type: string;
@@ -93,50 +101,63 @@ export function useCreditBalance() {
   };
 }
 
+const TRANSACTIONS_PAGE = 50;
+
 /**
- * Hook for transaction history.
+ * The user's transactions of one kind, newest first, a page at a time. Loads the first page when
+ * the kind (or `refresh`) changes; `loadMore` appends the next.
  */
-export function useTransactions() {
-  const [transactions, setTransactions] = useState<Transaction[]>([]);
-  const [total, setTotal] = useState(0);
-  const [loading, setLoading] = useState(false);
+export function useTransactions(kind: TransactionKind, refresh?: unknown) {
+  // `next` is where the next page starts: rows that arrive meanwhile shift the list down, so it can
+  // run ahead of the rows shown (a later page repeats some, which are dropped)
+  const [data, setData] = useState<(TransactionListResponse & { next: number }) | null>(null);
+  // What's loading: the first page (the rows shown are stale until it comes) or the next one
+  const [loading, setLoading] = useState<'first' | 'more' | null>(null);
   const [error, setError] = useState<string | null>(null);
   const { isAuthenticated } = useAuthStore();
+  // Only the latest request's answer is shown (the kind can change while a page loads)
+  const latest = useRef(0);
 
-  const fetchTransactions = useCallback(async (limit = 50, offset = 0) => {
-    if (!isAuthenticated) {
-      setTransactions([]);
-      setTotal(0);
-      return;
-    }
-
-    setLoading(true);
+  const load = useCallback(async (offset: number) => {
+    const request = ++latest.current;
+    setLoading(offset === 0 ? 'first' : 'more');
     setError(null);
     try {
       const response = await axiosClient.get<TransactionListResponse>('/credits/transactions', {
-        params: { limit, offset },
+        params: { kind, limit: TRANSACTIONS_PAGE, offset },
       });
-      setTransactions(response.data.transactions);
-      setTotal(response.data.total);
+      if (request !== latest.current) return;
+      const next = offset + response.data.transactions.length;
+      setData((prev) => {
+        if (offset === 0 || !prev) return { ...response.data, next };
+        const seen = new Set(prev.transactions.map((t) => t.id));
+        return { ...response.data, next, transactions: [...prev.transactions, ...response.data.transactions.filter((t) => !seen.has(t.id))] };
+      });
     } catch (err: any) {
-      setError(err.response?.data?.detail || 'Failed to fetch transactions');
+      if (request !== latest.current) return;
+      // A first page that didn't come leaves nothing of this kind to show (the rows are another kind's)
+      if (offset === 0) setData(null);
+      setError(err.response?.data?.detail || 'Couldn’t load transactions');
     } finally {
-      setLoading(false);
+      if (request === latest.current) setLoading(null);
     }
-  }, [isAuthenticated]);
+  }, [kind]);
 
   useEffect(() => {
-    if (isAuthenticated) {
-      fetchTransactions();
-    }
-  }, [isAuthenticated, fetchTransactions]);
+    if (isAuthenticated) load(0);
+  }, [isAuthenticated, load, refresh]);
 
   return {
-    transactions,
-    total,
+    transactions: data?.transactions ?? [],
+    total: data?.total ?? 0,
+    addedUsd: data?.added_usd ?? 0,
+    usedUsd: data?.used_usd ?? 0,
+    loaded: data !== null,
     loading,
     error,
-    fetchTransactions,
+    hasMore: data !== null && data.next < data.total,
+    loadMore: () => load(data?.next ?? 0),
+    reload: () => load(0),
   };
 }
 

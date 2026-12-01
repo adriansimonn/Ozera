@@ -30,6 +30,8 @@ const GLYPHS = {
   atlas: ['##...#.', '##..###', '.....#.', '.1.....', '111..##', '.1...##'],
   // Bars of a chart
   chart: ['......#', '....#.#', '..#.#.#', '#.#.#.1'],
+  // A ledger: lines with their amounts at the end, the next one still to come
+  ledger: ['####..##', '........', '###...##', '........', '#####.##', '........', '......12'],
 } as const
 
 export type EmptyGlyph = keyof typeof GLYPHS
