@@ -61,22 +61,22 @@ const TOOLS = [
 const EXTRAS = [
   {
     name: 'Assistant',
-    blurb: 'Ask in plain language. It sets up and runs the experiments for you, and explains what comes back.',
+    blurb: 'Ask questions, set up experiments, and interpret results in natural language.',
     glyph: ['.#######.', '#.......#', '#.1.2.3.#', '#.......#', '.#######.', '..#......', '.#.......'],
   },
   {
     name: 'Figure export',
-    blurb: 'Paper-ready figures with presets for NeurIPS, ICLR and ICML, one at a time or as a batch.',
+    blurb: 'Paper-ready figures with presets for a wide variety of conference formats.',
     glyph: ['....1....', '....2....', '....3....', '..#.4.#..', '...#5#...', '#...6...#', '#########'],
   },
   {
     name: 'GPUs on demand',
-    blurb: 'Nothing to install. Runs go to serverless GPUs that start when you do.',
+    blurb: 'Nothing to set up. Runs go to serverless GPUs on experiment execution.',
     glyph: ['..1.2..', '.#####.', '8#...#3', '.#.#.#.', '7#...#4', '.#####.', '..6.5..'],
   },
   {
     name: 'Priced up front',
-    blurb: 'Pay with credits, only for what you run. Longer jobs show an estimate first.',
+    blurb: 'Pay only for what you run with credits, with estimates shown up front.',
     glyph: ['.........', '..######.', '.#......#', '#.1.....#', '.#......#', '..######.', '.........'],
   },
 ]
@@ -215,7 +215,7 @@ export default function HomePage() {
         <div className="ozh-hero__text">
           <h1 className="ozh-display">
             <span className="ozh-line">
-              <span>Inspect</span>
+              <span>Interpret</span>
             </span>
             <span className="ozh-line">
               <span>intelligence.</span>
@@ -301,9 +301,9 @@ export default function HomePage() {
         <TokenField className="ozh-models__canvas" avoid="[data-avoid]" />
         <div className="ozh-models__content">
           <h2 className="ozh-display ozh-display--second" data-reveal data-avoid>
-            Any model.
+            Extensive
             <br />
-            Every layer.
+            model support.
           </h2>
           <div className="ozh-chips" data-reveal data-avoid>
             {MODELS.map((row) => (
