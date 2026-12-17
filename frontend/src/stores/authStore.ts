@@ -18,6 +18,9 @@ export interface User {
   balance_usd: number;
   reserved_usd: number;
   available_balance: number;
+  /** Bytes counted against the storage limit (saved runs, chats, saved probes, the custom model, dataset and uploaded SAE) */
+  storage_used_bytes?: number;
+  storage_limit_bytes?: number;
 }
 
 interface AuthState {

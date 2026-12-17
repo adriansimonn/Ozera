@@ -295,6 +295,24 @@ html.oz-app-active[data-oz-bg='light'] {
   font-variant-numeric: tabular-nums;
 }
 
+/* The menu's storage line: what is used of the limit, at the far end */
+.oz-app .oz-account__storage {
+  justify-content: space-between;
+}
+
+.oz-app .oz-account__storage-value {
+  color: var(--oz-fg-dim);
+  font-size: 0.8rem;
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+  transition: color 0.15s ease;
+}
+
+.oz-app .oz-account__storage:hover .oz-account__storage-value,
+.oz-app .oz-account__storage:focus-visible .oz-account__storage-value {
+  color: inherit;
+}
+
 /* ---- Menus: a bordered box whose items invert under the pointer ---- */
 
 .oz-app .oz-menu {

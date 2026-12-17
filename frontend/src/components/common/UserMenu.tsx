@@ -1,12 +1,13 @@
 /**
  * The account in the app's nav: the balance and the user's name, opening a menu with their
- * credits, Settings and Sign out. After the homepage's AccountMenu.
+ * credits, storage, Settings and Sign out. After the homepage's AccountMenu.
  */
 import { useState, useRef, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuthStore } from '../../stores/authStore';
 import { useSettingsStore } from '../../stores/settingsStore';
 import { usePurchaseCredits } from '../../contexts/PurchaseCreditsContext';
+import { formatBytes } from '../../lib/runs';
 
 export function UserMenu() {
   const [isOpen, setIsOpen] = useState(false);
@@ -85,6 +86,19 @@ export function UserMenu() {
             )}
           </div>
 
+          {user.storage_limit_bytes != null && user.storage_limit_bytes > 0 && (
+            <button
+              type="button"
+              className="oz-menu__item oz-account__storage"
+              role="menuitem"
+              onClick={() => { navigate('/settings?tab=storage'); setIsOpen(false); }}
+            >
+              <span>Storage</span>
+              <span className="oz-account__storage-value">
+                {formatBytes(user.storage_used_bytes ?? 0)} of {formatBytes(user.storage_limit_bytes)}
+              </span>
+            </button>
+          )}
           <button
             type="button"
             className="oz-menu__item"

@@ -4,6 +4,7 @@
  */
 
 import { useState, useEffect, useCallback, useRef } from 'react'
+import { useSearchParams } from 'react-router-dom'
 import { NavBar } from '../components/common/NavBar'
 import { useAuthStore } from '../stores/authStore'
 import { useSettingsStore } from '../stores/settingsStore'
@@ -23,12 +24,30 @@ import { StoredRuns } from '../components/runs/StoredRuns'
 import { useAssistantPage } from '../hooks/useAssistantPage'
 import { settingsBridge, type SettingsTab } from '../components/assistant/pages/settings'
 
+const TABS: SettingsTab[] = ['account', 'credits', 'transactions', 'storage', 'ui']
+
 export default function SettingsPage() {
   const { user, isAuthenticated, refreshUser } = useAuthStore()
   const { settings, updateSettings } = useSettingsStore()
   const { showPurchaseCredits } = usePurchaseCredits()
 
-  const [activeTab, setActiveTab] = useState<SettingsTab>('account')
+  // The tab is in the address (/settings?tab=storage), so a link opens one and a reload keeps it
+  const [params, setParams] = useSearchParams()
+  const wanted = params.get('tab') as SettingsTab | null
+  const activeTab: SettingsTab = wanted && TABS.includes(wanted) ? wanted : 'account'
+  const setActiveTab = useCallback(
+    (tab: SettingsTab) =>
+      setParams(
+        (prev) => {
+          const next = new URLSearchParams(prev)
+          if (tab === 'account') next.delete('tab')
+          else next.set('tab', tab)
+          return next
+        },
+        { replace: true },
+      ),
+    [setParams],
+  )
 
   // Account fields
   const [displayName, setDisplayName] = useState('')
