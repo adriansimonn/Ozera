@@ -285,10 +285,14 @@ export function RunList({ page, param, assist }: Props) {
         .oz-runs .rl-row.is-gone .rl-pick, .oz-runs .rl-row.is-gone .rl-pick:hover { color: var(--oz-fg-faint); }
         .oz-runs .rl-pick:disabled { cursor: default; }
         /* A follow-up, under the run it follows */
-        .oz-runs .rl-row.is-child { margin-left: 0.9rem; padding: 0.45rem 0 0.45rem 0.7rem; border-top: none; border-left: 1px solid var(--oz-rule-strong); }
+        .oz-runs .rl-row.is-child {
+          display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 0.75rem; align-items: center;
+          margin-left: 0.9rem; padding: 0.4rem 0 0.4rem 0.7rem; border-top: none; border-left: 1px solid var(--oz-rule-strong);
+        }
         .oz-runs .rl-row.is-child:last-of-type { border-bottom: none; }
         .oz-runs .rl-row.is-child .rl-title { font-size: 0.84rem; }
-        .oz-runs .rl-row.is-child .rl-foot { margin-top: 0.1rem; }
+        .oz-runs .rl-row.is-child .rl-foot { margin-top: 0; min-height: 0; }
+        .oz-runs .rl-row.is-child .rl-menu, .oz-runs .rl-row.is-child .rl-failed, .oz-runs .rl-row.is-child .rl-rename { grid-column: 1 / -1; }
         .oz-runs .rl-foot { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; min-height: 1.6rem; margin-top: 0.3rem; }
         .oz-runs .rl-state { display: flex; flex-wrap: wrap; align-items: center; gap: 0.35rem 0.5rem; min-width: 0; color: var(--oz-fg-dim); font-size: 0.78rem; font-variant-numeric: tabular-nums; }
         .oz-runs .rl-tools { display: flex; align-items: center; gap: 0.75rem; flex: none; font-size: 0.8rem; }

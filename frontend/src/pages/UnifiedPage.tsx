@@ -25,6 +25,7 @@ import { ProbeMonitor } from '../components/probes/ProbeMonitor'
 import { RunGone } from '../components/runs/RunGone'
 import { RunSave } from '../components/runs/RunSave'
 import { useAssistantPage } from '../hooks/useAssistantPage'
+import { useAssistantStore } from '../stores/assistantStore'
 import { visualizationBridge } from '../components/assistant/pages/generate'
 
 type RightPanelMode = 'visualizations' | 'outputs'
@@ -176,6 +177,12 @@ export default function DefaultUnifiedPage({ onShowPurchaseCredits }: UnifiedPag
     }
   }, [])
 
+  // A stored generation opened by its address: what it was made with, back in the generator's form
+  const refill = useCallback((fields: Record<string, string | number | boolean | null | undefined>) => {
+    const set = Object.fromEntries(Object.entries(fields).filter(([, value]) => value != null)) as Record<string, string | number | boolean>
+    useAssistantStore.getState().applyAction({ type: 'set_inputs', page: 'generate', fields: set })
+  }, [])
+
   // The address names a text-only generation: its text, settings and probe trace, on the Outputs list
   const [textError, setTextError] = useState<string | null>(null)
   useEffect(() => {
@@ -208,12 +215,26 @@ export default function DefaultUnifiedPage({ onShowPurchaseCredits }: UnifiedPag
           monitorProbe: probe,
         }
         setGeneratedOutputs((prev) => (prev.some((o) => o.runId === read.run.id) ? prev : [output, ...prev]))
+        refill({ prompt: doc.prompt, model: output.model, max_tokens: doc.max_tokens, temperature: doc.temperature, top_k: doc.top_k, until_eos: doc.stop_at_eos, mode: 'tokens' })
       })
       .catch((err) => !cancelled && setTextError(err instanceof Error ? err.message : 'Couldn’t open the generation'))
     return () => {
       cancelled = true
     }
-  }, [textOnly, namedProbe])
+  }, [textOnly, namedProbe, refill])
+
+  // A stored capture opened by its address (not one this visit generated): its prompt and settings too
+  const openedId = summary?.id
+  useEffect(() => {
+    if (!openedId || !summary || outputsRef.current.some((output) => output.activationId === openedId)) return
+    const made = summary.metadata ?? {}
+    refill({
+      prompt: summary.prompt, model: summary.model, max_tokens: made.max_tokens, temperature: made.temperature, top_k: made.top_k,
+      until_eos: made.stop_at_eos, mode: 'visualize',
+    })
+    // Once per generation
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [openedId, refill])
 
   // A stored generation's probe trace (a probe monitored it), drawn with its views
   const [captureProbe, setCaptureProbe] = useState<MonitorProbeInfo | null>(null)

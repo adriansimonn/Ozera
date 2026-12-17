@@ -78,8 +78,9 @@ export async function readRun(id: string): Promise<ReadRun> {
   let body = held.get(id)
   if (!body) {
     const read: Record<string, unknown> = {}
-    // A generation is read piece by piece by its own page: nothing of it is fetched here
-    for (const part of run.kind === 'generation' ? [] : parts) if (isJsonPart(part)) read[part.name] = await runsClient.part(id, part)
+    // A capture is read piece by piece by its own page: nothing of it is fetched here (a text-only generation is one document)
+    const whole = run.kind !== 'generation' || run.view === 'text'
+    for (const part of whole ? parts : []) if (isJsonPart(part)) read[part.name] = await runsClient.part(id, part)
     const resolve = (value: unknown): unknown => {
       if (Array.isArray(value)) return value.map(resolve)
       if (value && typeof value === 'object') {
