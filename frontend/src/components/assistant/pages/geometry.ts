@@ -182,8 +182,11 @@ export function geometryBridge(lab: GeometryLab): BridgeParts {
       // The backend checked the model exists (the list may still be loading on a page just opened)
       const model = asString(fields.model)
       if (model) lab.setModelId(model)
-      const shown = localRun(asString(fields.run)?.trim())
+      // A run the page holds is shown; any other stored run opens from the account
+      const wanted = asString(fields.run)?.trim()
+      const shown = localRun(wanted)
       if (shown) lab.selectRun(shown.id)
+      else if (wanted) lab.stored.open(wanted)
       const concept = asString(fields.concept)
       if (concept) {
         lab.setSource('builtin')
