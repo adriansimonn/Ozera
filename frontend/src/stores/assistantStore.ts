@@ -17,6 +17,8 @@ import { create } from 'zustand'
 import type { QueryClient } from '@tanstack/react-query'
 import { assistantClient } from '../api/client'
 import { forgetLabels } from '../hooks/useFeatureLabels'
+import { useAuthStore } from './authStore'
+import { useRunsStore } from './runsStore'
 import { PAGE_ROUTES, parseSaeKey } from '../components/assistant/pages/common'
 import type {
   AssistantMode,
@@ -502,7 +504,12 @@ async function streamTurn(chatId: number, start: (handlers: AssistantStreamHandl
           else parts.push({ type: 'text', text: chunk, call: d.call })
           return { parts, text: draftText(parts), status: d.status === 'stopping' ? 'stopping' : 'streaming' }
         }),
-      onTool: (tool) =>
+      onTool: (tool) => {
+        if (tool.name === 'save_run' && tool.status === 'done') {
+          // A run was saved or renamed: the pages' Runs lists and the storage line read again
+          useRunsStore.getState().touch()
+          useAuthStore.getState().refreshUser().catch(() => {})
+        }
         update((d) => {
           const known = d.tools.some((t) => t.id === tool.id)
           return {
@@ -510,7 +517,8 @@ async function streamTurn(chatId: number, start: (handlers: AssistantStreamHandl
             parts: known ? d.parts : [...d.parts, { type: 'tool', id: tool.id }],
             status: tool.kind === 'run' && tool.status === 'running' ? 'running' : d.status,
           }
-        }),
+        })
+      },
       onUi: (action) => get().applyAction(action),
       onResult: (result) => {
         set((s) => {

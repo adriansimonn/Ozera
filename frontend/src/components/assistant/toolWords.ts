@@ -16,7 +16,9 @@ const PHRASES: Record<string, { says: [string, string, string]; prefix: RegExp }
   get_community: { says: ['Read community', 'Reading community', 'Read community'], prefix: /^Community / },
   get_feature: { says: ['Read feature', 'Reading feature', 'Read feature'], prefix: /^Feature / },
   get_probe: { says: ['Read probe', 'Reading probe', 'Read probe'], prefix: /^Probe (· )?/ },
-  get_run: { says: ['Read the run again', 'Reading the run again', 'Read the run again'], prefix: /^Run · .*$/ },
+  get_run: { says: ['Read run', 'Reading run', 'Read run'], prefix: /^Run · / },
+  // With no run named it lists them (its chip says so)
+  'get_run:list': { says: ['Look up your runs on', 'Looking up your runs on', 'Looked up your runs on'], prefix: /^Your runs( · )?/ },
   get_transactions: { says: ['Look up your spending over', 'Looking up your spending over', 'Looked up your spending over'], prefix: /^Spending · / },
   count_tokens: { says: ['Count tokens on', 'Counting tokens on', 'Counted tokens on'], prefix: /^Tokens · / },
   list_jobs: { says: ['Look up your jobs', 'Looking up your jobs', 'Looked up your jobs'], prefix: /^Jobs$/ },
@@ -26,6 +28,7 @@ const PHRASES: Record<string, { says: [string, string, string]; prefix: RegExp }
   search_features: { says: ['Search features for', 'Searching features for', 'Searched features for'], prefix: /^Search / },
   highlight: { says: ['Point to', 'Pointing to', 'Pointed to'], prefix: /^Pointed at / },
   navigate: { says: ['Open', 'Opening', 'Opened'], prefix: /^Opened / },
+  open_run: { says: ['Open run', 'Opening run', 'Opened run'], prefix: /^(Open run( · )?|Opened )/ },
   set_inputs: { says: ['Fill in', 'Filling in', 'Filled in'], prefix: /^Filled / },
   analyze_sae: { says: ['Analyze the text with', 'Analyzing the text with', 'Analyzed the text with'], prefix: /^Analy[sz]ed? · / },
   build_atlas: { says: ['Start an atlas build for', 'Starting an atlas build for', 'Started an atlas build for'], prefix: /^Atlas job( started)? · / },
@@ -47,6 +50,9 @@ const PHRASES: Record<string, { says: [string, string, string]; prefix: RegExp }
   test_hypothesis: { says: ['Test a hypothesis on feature', 'Testing a hypothesis on feature', 'Tested a hypothesis on feature'], prefix: /^Hypothesis (scored · )?/ },
   train_probe: { says: ['Train probes on', 'Training probes on', 'Trained probes on'], prefix: /^Probes( trained)? · / },
   save_probe: { says: ['Save probe', 'Saving probe', 'Saved probe'], prefix: /^Saved? probe · / },
+  save_run: { says: ['Save run', 'Saving run', 'Saved run'], prefix: /^Saved? run · / },
+  // A run that is saved already is only renamed (its chip says so)
+  'save_run:rename': { says: ['Rename run to', 'Renaming run to', 'Renamed run to'], prefix: /^Renamed? run · / },
   score_probe: { says: ['Score text with', 'Scoring text with', 'Scored text with'], prefix: /^Scored? · / },
   steer_probe: { says: ['Steer with', 'Steering with', 'Steered with'], prefix: /^Steer(ed)? · / },
   ablate_probe: { says: ['Ablate the direction of', 'Ablating the direction of', 'Ablated the direction of'], prefix: /^Ablat(e|ed) · / },
@@ -64,15 +70,25 @@ const ACTIONS: Record<string, string> = {
   run_attribution: 'an attribution sweep', verify_attribution: 'exact patching', ablate_components: 'a component ablation',
   trace_circuit: 'a circuit graph', intervene_circuit: 'a circuit intervention',
   diff_layers: 'a layer comparison', diff_directions: 'difference directions', diff_patch: 'a cross-model patch',
-  compare_probe_sae: 'a probe and SAE comparison', save_probe: 'saving a probe',
+  compare_probe_sae: 'a probe and SAE comparison', save_probe: 'saving a probe', save_run: 'saving a run',
   score_probe: 'probe scoring', steer_probe: 'probe steering', ablate_probe: 'a probe ablation',
   generalize_probes: 'a generalization matrix', steer_geometry: 'concept steering', geometry_sae: 'a concept SAE read',
 }
 
+// A stored run's ID (a lab run's, a generation's, a circuit graph's): shown as a name once the run is read, never as the ID
+const RUN_ID = /^([a-z_]+-[0-9a-f]{8}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|circuit_\d+_[0-9a-f]{8})$/
+
+/** The phrase for a call: a tool's own, or the one for what its chip says it did. */
+function phraseOf(name: string, chip: string) {
+  if (name === 'get_run' && /^Your runs/.test(chip)) return PHRASES['get_run:list']
+  if (name === 'save_run' && /^Renamed? run · /.test(chip)) return PHRASES['save_run:rename']
+  return PHRASES[name]
+}
+
 /** A tool call in words, as [what it does, what on]: "to do" until it runs, then "doing", then "done". */
 export function describeTool(tool: ToolChipInfo): [string, string] {
-  const phrase = PHRASES[tool.name]
   const chip = (tool.chip || '').trim()
+  const phrase = phraseOf(tool.name, chip)
   if (!phrase) {
     const words = tool.name.replace(/_/g, ' ')
     return [words.charAt(0).toUpperCase() + words.slice(1), chip]
@@ -80,6 +96,7 @@ export function describeTool(tool: ToolChipInfo): [string, string] {
   const form = tool.status === 'running' ? 1 : tool.status === 'done' || tool.status === undefined ? 2 : 0
   let detail = phrase.prefix.test(chip) ? chip.replace(phrase.prefix, '').trim() : chip
   if (tool.name === 'estimate') detail = ACTIONS[detail.replace(/ /g, '_')] ?? detail
+  if (RUN_ID.test(detail)) detail = ''
   // A phrase that ends in a joining word drops it when there's nothing to join
   const says = detail ? phrase.says[form] : phrase.says[form].replace(/ (of|for|with|on|to|in|through|from)$/, '')
   return [says, detail]
