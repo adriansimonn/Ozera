@@ -58,8 +58,8 @@ function Usage({ usage, onAddCredits }: { usage: RunUsage; onAddCredits: () => v
       <dl className="sr-lines">
         <div>
           <dt>Saved runs</dt>
-          <dd>{(usage.saved_runs ?? 0).toLocaleString()}</dd>
-          <dd>{formatBytes(usage.saved_bytes)}</dd>
+          <dd>{usage.saved_runs ? usage.saved_runs.toLocaleString() : ''}</dd>
+          <dd>{usage.saved_bytes > 0 ? formatBytes(usage.saved_bytes) : '–'}</dd>
         </div>
         {lines.map((line) => (
           <div key={line.id}>

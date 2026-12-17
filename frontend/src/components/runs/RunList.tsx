@@ -11,7 +11,7 @@ import { errorCode } from '../../api/client'
 import { usePurchaseCredits } from '../../contexts/PurchaseCreditsContext'
 import type { RunParam } from '../../hooks/useRunParam'
 import { useRuns } from '../../hooks/useRuns'
-import { downloadRun, runDate, runDay, runExpiry, type RunPage } from '../../lib/runs'
+import { downloadRun, runExpiry, runLine, type RunPage } from '../../lib/runs'
 import { useAuthStore } from '../../stores/authStore'
 import type { StoredRun } from '../../types/runs'
 import { Spinner } from '../common/Spinner'
@@ -124,7 +124,7 @@ export function RunList({ page, param, assist }: Props) {
               <button type="button" className="rl-pick" onClick={() => param.open(run.id)} aria-pressed={open} title={run.title}>
                 <span className="rl-title">{run.title}</span>
                 <span className="rl-meta">
-                  {open && param.opening ? 'Opening…' : [run.summary.line, runDay(runDate(run.created_at))].filter(Boolean).join(' · ')}
+                  {open && param.opening ? 'Opening…' : runLine(run)}
                 </span>
               </button>
             )}

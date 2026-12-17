@@ -173,6 +173,12 @@ export function formatBytes(bytes: number): string {
   return `${(bytes / 1_000_000_000).toFixed(bytes < 10_000_000_000 ? 2 : 1)} GB`
 }
 
+/** What a list prints under a run's name: its view when its kind has several, what it found, and the day it was made */
+export function runLine(run: Pick<StoredRun, 'view' | 'summary' | 'created_at'>): string {
+  const view = run.view ? run.view[0].toUpperCase() + run.view.slice(1) : null
+  return [view, run.summary?.line, runDay(runDate(run.created_at))].filter(Boolean).join(' · ')
+}
+
 export function runDay(at: Date): string {
   const sameYear = at.getFullYear() === new Date().getFullYear()
   return at.toLocaleDateString('en-US', { month: 'short', day: 'numeric', ...(sameYear ? {} : { year: 'numeric' }) })

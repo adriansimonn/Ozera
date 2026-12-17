@@ -5,7 +5,7 @@
 
 import type { ReactNode } from 'react'
 import type { RunParam } from '../../hooks/useRunParam'
-import { runDate, runDay } from '../../lib/runs'
+import { runDate, runDay, runExpiry } from '../../lib/runs'
 import type { RunGoneInfo } from '../../types/runs'
 import { EmptyState } from '../common/EmptyState'
 
@@ -25,7 +25,8 @@ export function RunGone({ gone, onDismiss, onRetry }: Props) {
     : []
   return (
     <div className="oz-run-gone" role="status">
-      <EmptyState glyph="ledger">{gone.message}</EmptyState>
+      {/* An expired run's day as the lists print it (the reader's time zone) */}
+      <EmptyState glyph="ledger">{(gone.code === 'expired' && run && runExpiry(run)) || gone.message}</EmptyState>
       {record.length > 0 && <p className="rg-record">{record.join(' · ')}</p>}
       {gone.code === 'expired' && <p className="rg-hint">Runs are kept 30 days unless saved</p>}
       <div className="rg-actions">
@@ -40,6 +41,7 @@ export function RunGone({ gone, onDismiss, onRetry }: Props) {
       </div>
       <style>{`
         .oz-run-gone { display: flex; flex-direction: column; align-items: center; gap: 0.5rem; padding: 3rem 1.5rem; text-align: center; }
+        .oz-run-gone .oz-empty { padding: 1.5rem 2rem 0.75rem; }
         .oz-run-gone .rg-record { max-width: 40rem; margin: 0; font-size: 0.9rem; overflow-wrap: anywhere; }
         .oz-run-gone .rg-hint { margin: 0; color: var(--oz-fg-dim); font-size: 0.85rem; }
         .oz-run-gone .rg-actions { display: flex; gap: 1.25rem; margin-top: 0.75rem; font-size: 0.875rem; }
