@@ -8,6 +8,7 @@ labs' charts from the data their page sends.
 
 from fastapi import APIRouter, HTTPException, Depends
 from fastapi.concurrency import run_in_threadpool
+from sqlalchemy.orm import Session
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from typing import Callable, Optional, Literal
@@ -30,15 +31,13 @@ from core.export.figure_generator import (
 )
 from core.export.fonts import TYPEFACES
 from core.export.presets import VENUES
-from core.patching import get_patching_engine
-from inference.activation_store import get_activation_store
+from db import get_db
 from middleware.auth_middleware import get_current_user
 from models.database import User
+from services.runs import captures, store as run_store
 
 
 router = APIRouter(prefix="/export", tags=["Export"])
-
-activation_store = get_activation_store()
 
 ExportFormat = Literal["png", "pdf", "svg", "tiff"]
 
@@ -306,54 +305,33 @@ class PresetInfo(BaseModel):
 
 # ============= Helper Functions =============
 
-def _stored_summary(activation_id: str, user_id: int) -> dict:
-    """Summary (no tensors) of the user's stored activations, or 404."""
-    summary = activation_store.get_activation_summary(activation_id, user_id)
-    if summary is None:
-        raise HTTPException(
-            status_code=404,
-            detail=f"Activations not found: {activation_id}"
-        )
-    return summary
+async def _stored_capture(db: Session, activation_id: str, user_id: int) -> captures.Capture:
+    """The user's stored generation, or 404 (410 once it has expired)."""
+    try:
+        return await captures.open(db, user_id, activation_id)
+    except run_store.RunNotFound:
+        raise HTTPException(status_code=404, detail=f"Activations not found: {activation_id}")
+    except run_store.RunGone as e:
+        expired = e.code == "expired"
+        raise HTTPException(status_code=410, detail="This generation has expired" if expired else "This generation's capture is missing")
 
 
-def get_attention_matrix(activation_id: str, layer: int, user_id: int) -> tuple[np.ndarray, list[str]]:
-    """Get attention matrix from the user's stored activations."""
-    # Try patching engine first (for captured activations)
-    engine = get_patching_engine()
-    captured = engine.get_captured_activations(activation_id, user_id)
-
-    if captured is not None:
-        # Look for attention weights in captured activations
-        attn_key = f"layer_{layer}_attn_weights"
-        if attn_key not in captured.activations:
-            # Try alternative key formats
-            for key in captured.activations:
-                if f"layer_{layer}" in key and ("attn" in key or "attention" in key):
-                    if "weight" in key or "pattern" in key:
-                        attn_key = key
-                        break
-
-        if attn_key not in captured.activations:
-            raise HTTPException(
-                status_code=404,
-                detail=f"Attention weights not found for layer {layer}"
-            )
-
-        attn_weights = captured.activations[attn_key]
-        tokens = captured.decoded_tokens or [f"t{i}" for i in range(attn_weights.shape[-1])]
-        return attn_weights, tokens
-
-    # Try activation store (activations from a generation)
-    summary = _stored_summary(activation_id, user_id)
-    num_layers = summary["num_layers"]
+async def get_attention_matrix(db: Session, activation_id: str, layer: int, user_id: int) -> tuple[np.ndarray, list[str]]:
+    """A layer's attention weights from the user's stored generation, and the tokens they cover."""
+    capture = await _stored_capture(db, activation_id, user_id)
+    num_layers = capture.core.get("num_layers") or 0
     if layer < 0 or layer >= num_layers:
         raise HTTPException(
             status_code=404,
             detail=f"Layer {layer} not found (have {num_layers} layers)"
         )
 
-    attn_weights = activation_store.get_layer_array(activation_id, layer, "attn_weights", user_id)
+    try:
+        attn_weights = await capture.attention(layer)
+    except captures.AttentionDropped:
+        raise HTTPException(status_code=410, detail="Attention not kept for this generation")
+    except run_store.RunGone:
+        raise HTTPException(status_code=410, detail="This generation's capture is missing")
     if attn_weights is None:
         raise HTTPException(
             status_code=404,
@@ -363,7 +341,7 @@ def get_attention_matrix(activation_id: str, layer: int, user_id: int) -> tuple[
     # Label with the decoded tokens (the attention covers them all; fall back to positions
     # if they don't match)
     seq_len = attn_weights.shape[-1]
-    tokens = summary["metadata"].get("decoded_tokens") or []
+    tokens = capture.tokens
     if len(tokens) >= seq_len:
         tokens = tokens[len(tokens) - seq_len:]
     else:
@@ -391,21 +369,20 @@ def _head(attn_weights: np.ndarray, head: int) -> np.ndarray:
     return heads[head]
 
 
-def _readout(activation_id: str, name: str, user_id: int) -> tuple[dict, dict]:
-    """A stored generation's logit lens or attribution (decoded) and its summary, or 404."""
-    summary = _stored_summary(activation_id, user_id)
-    readout = activation_store.get_readout(activation_id, name, user_id)
+async def _readout(db: Session, activation_id: str, name: str, user_id: int) -> tuple[dict, list[str]]:
+    """A stored generation's logit lens or attribution (decoded) and its decoded tokens, or 404."""
+    capture = await _stored_capture(db, activation_id, user_id)
+    readout = capture.readout(name)
     if readout is None:
         raise HTTPException(
             status_code=404,
             detail="This generation was captured without it. Generate again to see it.",
         )
-    return readout, summary
+    return readout, capture.tokens
 
 
-def _position_tokens(summary: dict, seq_len: int) -> list[str]:
+def _position_tokens(tokens: list[str], seq_len: int) -> list[str]:
     """The sequence's decoded tokens (positions as text if they aren't stored)."""
-    tokens = summary["metadata"].get("decoded_tokens") or []
     return list(tokens) if len(tokens) == seq_len else [str(i) for i in range(seq_len)]
 
 
@@ -504,6 +481,7 @@ async def list_presets() -> list[PresetInfo]:
 async def export_attention_heatmap(
     request: AttentionHeatmapRequest,
     current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ) -> Response:
     """
     Export attention heatmap as publication-ready figure.
@@ -516,7 +494,7 @@ async def export_attention_heatmap(
     """
     style = _style(request.config)
     _colormap(request.colormap)
-    attn_weights, tokens = get_attention_matrix(request.activation_id, request.layer, current_user.id)
+    attn_weights, tokens = await get_attention_matrix(db, request.activation_id, request.layer, current_user.id)
     matrix = _head(attn_weights, request.head)
 
     data = await _figure_file(request.config, style, _attention_figure(request, style, matrix, tokens))
@@ -527,6 +505,7 @@ async def export_attention_heatmap(
 async def export_multi_head_heatmap(
     request: MultiHeadHeatmapRequest,
     current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ) -> Response:
     """
     Export a layer's heads as one figure of small attention maps on a shared color scale.
@@ -539,7 +518,7 @@ async def export_multi_head_heatmap(
     """
     style = _style(request.config)
     _colormap(request.colormap)
-    attn_weights, tokens = get_attention_matrix(request.activation_id, request.layer, current_user.id)
+    attn_weights, tokens = await get_attention_matrix(db, request.activation_id, request.layer, current_user.id)
     matrices = _heads(attn_weights)
     heads = request.heads if request.heads else list(range(matrices.shape[0]))
     if any(head < 0 or head >= matrices.shape[0] for head in heads):
@@ -561,6 +540,7 @@ async def export_multi_head_heatmap(
 async def export_logit_lens(
     request: LogitLensRequest,
     current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ) -> Response:
     """
     Export a generation's logit lens as a publication-ready figure: the embeddings and each
@@ -572,7 +552,7 @@ async def export_logit_lens(
     """
     style = _style(request.config)
     _colormap(request.colormap)
-    lens, summary = _readout(request.activation_id, "logit_lens", current_user.id)
+    lens, sequence = await _readout(db, request.activation_id, "logit_lens", current_user.id)
     seq_len = lens["seq_len"]
     end = min(request.end if request.end is not None else seq_len, seq_len)
     if request.start >= end:
@@ -582,7 +562,7 @@ async def export_logit_lens(
     probabilities = lens[f"{request.color_by}_prob"][:, span]
     top_ids = lens["top_ids"][:, span, 0].astype(int)
     texts = lens["tokens"]
-    tokens = _position_tokens(summary, seq_len)[span]
+    tokens = _position_tokens(sequence, seq_len)[span]
 
     data = await _figure_file(request.config, style, lambda: figures.logit_lens(
         style,
@@ -602,6 +582,7 @@ async def export_logit_lens(
 async def export_logit_attribution(
     request: LogitAttributionRequest,
     current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ) -> Response:
     """
     Export one position's logit attribution as a publication-ready figure: what the
@@ -612,7 +593,7 @@ async def export_logit_attribution(
         Image file in requested format
     """
     style = _style(request.config)
-    attribution, summary = _readout(request.activation_id, "logit_attribution", current_user.id)
+    attribution, sequence = await _readout(db, request.activation_id, "logit_attribution", current_user.id)
     seq_len = attribution["seq_len"]
     position = request.position
     if position >= seq_len:
@@ -620,7 +601,7 @@ async def export_logit_attribution(
 
     title = request.title
     if title is None:
-        token = _position_tokens(summary, seq_len)[position]
+        token = _position_tokens(sequence, seq_len)[position]
         target = attribution["tokens"].get(str(attribution["target_ids"][position]), "")
         title = f"Logit attribution: {figure_text(token, 16)} → {figure_text(target, 16)}"
 
@@ -856,6 +837,7 @@ async def export_data_figure(
 async def export_batch(
     request: BatchExportRequest,
     current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ) -> Response:
     """
     Export multiple figures as a ZIP archive.
@@ -877,7 +859,7 @@ async def export_batch(
                     req = AttentionHeatmapRequest(**export_req)
                     style = _style(req.config)
                     _colormap(req.colormap)
-                    attn_weights, tokens = get_attention_matrix(req.activation_id, req.layer, current_user.id)
+                    attn_weights, tokens = await get_attention_matrix(db, req.activation_id, req.layer, current_user.id)
                     matrix = _head(attn_weights, req.head)
                     image_bytes = await _figure_file(req.config, style, _attention_figure(req, style, matrix, tokens))
                     filename = f"attention_L{req.layer}_H{req.head}.{req.config.format}"

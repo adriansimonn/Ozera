@@ -690,15 +690,15 @@ def test_a_stream_whose_process_died_is_refunded(app):
 
     # The process dies here: nothing settles the charge, and nothing pushes the row's time forward
     now = datetime.utcnow()
-    assert maintenance.recover_streams(now + timedelta(seconds=60)) == 0, "it may still be alive"
-    assert maintenance.recover_streams(now + timedelta(seconds=121)) == 1
+    assert asyncio.run(maintenance.recover_streams(now + timedelta(seconds=60))) == 0, "it may still be alive"
+    assert asyncio.run(maintenance.recover_streams(now + timedelta(seconds=121))) == 1
     assert _balance(app) == Decimal("10")
     refund = _transactions(app)[-1]
     assert refund.transaction_type == TransactionType.INFERENCE_REFUND and float(refund.amount_usd) == pytest.approx(charged)
     assert "interrupted" in refund.description
     app.db.expire_all()
     assert app.db.get(Run, hold_id).status == "failed"
-    assert maintenance.recover_streams(now + timedelta(days=1)) == 0 and _balance(app) == Decimal("10"), "refunded once"
+    assert asyncio.run(maintenance.recover_streams(now + timedelta(days=1))) == 0 and _balance(app) == Decimal("10"), "refunded once"
     # Its row goes a day later
     assert asyncio.run(maintenance.expire_runs(now + timedelta(days=1, minutes=5))) == (0, 1)
     app.db.expire_all()
@@ -749,13 +749,13 @@ def test_a_stream_that_ends_is_settled_once_and_never_taken_while_alive(app):
     app.db.expire_all()
     assert app.db.get(Run, hold_id) is None, "settled: the pending row is gone, in the settlement's transaction"
     assert _balance(app) == Decimal("10") - Decimal(str(round(actual, 4)))
-    assert maintenance.recover_streams(datetime.utcnow() + timedelta(days=1)) == 0, "nothing left to refund"
+    assert asyncio.run(maintenance.recover_streams(datetime.utcnow() + timedelta(days=1))) == 0, "nothing left to refund"
 
     # The sweeper took a stream for dead (its heartbeat stalled), then it ended after all: it is not settled again
     before = _balance(app)
     charged, hold_id = streaming.charge_up_front(app.db, user_id, "nano", "Once upon a time", 2000)
     app.monkeypatch.setattr(store, "STREAM_HEARTBEAT_SECONDS", 3600)
-    assert maintenance.recover_streams(datetime.utcnow() + timedelta(seconds=121)) == 1 and _balance(app) == before
+    assert asyncio.run(maintenance.recover_streams(datetime.utcnow() + timedelta(seconds=121))) == 1 and _balance(app) == before
     events = asyncio.run(stream(hold_id, charged, generation(10, [hold_id])))
     assert events[-1]["type"] == "done" and events[-1]["charged_usd"] == 0
     assert _balance(app) == before

@@ -7,7 +7,6 @@ and comparing baseline vs patched outputs.
 
 from dataclasses import dataclass, field
 from typing import Any, Literal, Optional, Sequence, Union
-import os
 import torch
 import uuid
 
@@ -90,24 +89,6 @@ class PatchError(ValueError):
 # Interventions that only change the positions they're applied to. The rest (mean and
 # noise ablation) are computed from the whole sequence in each forward pass.
 POSITION_LOCAL_INTERVENTIONS = ('patch', 'zero_ablate') + DIRECTION_INTERVENTIONS
-
-# Bounds on the captures kept with add_captured_activations (the backend's store for the
-# patching and analysis pages; Modal workers only hold a capture during its request).
-# Captures are float32: Qwen3-4B takes ~2 MB per token plus its attention weights.
-CAPTURE_CACHE_MAX_BYTES = int(os.getenv("PATCHING_CAPTURE_CACHE_MB", "1024")) * 1024 * 1024
-CAPTURE_MAX_BYTES = CAPTURE_CACHE_MAX_BYTES // 2
-CAPTURES_PER_USER = 20
-
-
-class CaptureTooLargeError(ValueError):
-    """A capture is too large to keep (see CAPTURE_MAX_BYTES)."""
-
-
-def _capture_bytes(captured: 'CapturedActivations') -> int:
-    return sum(
-        t.numel() * t.element_size() for t in captured.activations.values() if isinstance(t, torch.Tensor)
-    )
-
 
 @dataclass
 class PatchConfig:
@@ -304,7 +285,6 @@ class CapturedActivations:
     model_type: Literal['ozera', 'open_source']
     model_id: str
     num_layers: int
-    user_id: Optional[int] = None  # Owner, on the backend (the Modal worker doesn't track users)
 
     def get_layer_activation(self, layer: int, key: str) -> Optional[torch.Tensor]:
         """Get a specific activation from a layer."""
@@ -1061,81 +1041,9 @@ class PatchingEngine:
             'patched_length': len(patched_tokens),
         }
 
-    # The store is shared by every user of the process. The backend passes user_id to every
-    # method below, which then only sees that user's activations; other users' IDs behave as
-    # if they don't exist.
-
-    def add_captured_activations(self, captured: CapturedActivations) -> None:
-        """
-        Keep captured activations under their ID, within the store's bounds.
-
-        Makes room by evicting the least recently used captures: the user's own beyond
-        CAPTURES_PER_USER, then anyone's until the store fits CAPTURE_CACHE_MAX_BYTES.
-
-        Raises:
-            CaptureTooLargeError: the capture alone is over CAPTURE_MAX_BYTES (nothing is stored)
-        """
-        # Nothing patches or analyzes logits ([seq, vocab], 262k wide for Gemma)
-        captured.activations.pop('logits', None)
-
-        size = _capture_bytes(captured)
-        if size > CAPTURE_MAX_BYTES:
-            raise CaptureTooLargeError(
-                f"These activations are too large to keep ({size / 1024**2:.0f} MB, limit "
-                f"{CAPTURE_MAX_BYTES / 1024**2:.0f} MB). Use a shorter prompt or a smaller model."
-            )
-
-        # Dicts keep insertion order, and reads move entries to the end: oldest first
-        users_captures = [k for k, v in self._captured_activations.items() if v.user_id == captured.user_id]
-        for activation_id in users_captures[:max(0, len(users_captures) - CAPTURES_PER_USER + 1)]:
-            del self._captured_activations[activation_id]
-
-        total = sum(_capture_bytes(c) for c in self._captured_activations.values())
-        while self._captured_activations and total + size > CAPTURE_CACHE_MAX_BYTES:
-            oldest_id = next(iter(self._captured_activations))
-            total -= _capture_bytes(self._captured_activations.pop(oldest_id))
-
-        self._captured_activations[captured.id] = captured
-
-    def get_captured_activations(
-        self, activation_id: str, user_id: Optional[int] = None
-    ) -> Optional[CapturedActivations]:
-        """Retrieve captured activations by ID (marking them recently used)."""
-        captured = self._captured_activations.get(activation_id)
-        if captured is None or (user_id is not None and captured.user_id != user_id):
-            return None
-        self._captured_activations[activation_id] = self._captured_activations.pop(activation_id)
-        return captured
-
-    def list_captured_activations(self, user_id: Optional[int] = None) -> list[dict]:
-        """List captured activation summaries."""
-        return [
-            {
-                'id': act.id,
-                'prompt': act.prompt,
-                'model_type': act.model_type,
-                'model_id': act.model_id,
-                'num_tokens': len(act.tokens),
-                'num_layers': act.num_layers,
-            }
-            for act in self._captured_activations.values()
-            if user_id is None or act.user_id == user_id
-        ]
-
-    def delete_captured_activations(self, activation_id: str, user_id: Optional[int] = None) -> bool:
-        """Delete captured activations."""
-        if self.get_captured_activations(activation_id, user_id) is None:
-            return False
-        del self._captured_activations[activation_id]
-        return True
-
-    def clear_all_activations(self, user_id: Optional[int] = None):
-        """Clear captured activations (all of them, or only the user's)."""
-        if user_id is None:
-            self._captured_activations.clear()
-            return
-        for activation_id in [k for k, v in self._captured_activations.items() if v.user_id == user_id]:
-            del self._captured_activations[activation_id]
+    def delete_captured_activations(self, activation_id: str) -> bool:
+        """Drop a capture once its request is done (a worker only holds one for that long)."""
+        return self._captured_activations.pop(activation_id, None) is not None
 
 
 # Global patching engine instance

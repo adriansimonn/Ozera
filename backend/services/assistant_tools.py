@@ -787,11 +787,11 @@ def _attribution_detail(attribution: dict, position: int) -> dict:
     }
 
 
-def _attention(store, activation_id: str, user_id: int, layer: int, head: int, tokens: list) -> Optional[dict]:
+async def _attention(capture, layer: int, head: int, tokens: list) -> Optional[dict]:
     """One head's attention pattern on a stored generation: for each token, the positions it attends to most."""
     import numpy as np
 
-    weights = store.get_layer_array(activation_id, layer, "attn_weights", user_id)
+    weights = await capture.attention(layer)
     if weights is None:
         return None
     weights = np.asarray(weights)
@@ -809,25 +809,22 @@ def _attention(store, activation_id: str, user_id: int, layer: int, head: int, t
 
 
 async def get_activation(db: Session, user: User, ctx: ToolContext, args: dict) -> ToolOutcome:
-    from core.open_source import OPEN_SOURCE_MODELS
-    from inference.activation_store import get_activation_store
+    from services.runs import captures, store as run_store
 
     activation_id = (args.get("activation_id") or "").strip()
-    store = get_activation_store()
-    summary = store.get_activation_summary(activation_id, user.id)
-    if summary is None:
-        return ToolOutcome({"error": "No stored generation with that ID: they're kept in memory for a while after generating, "
-                                     "then dropped (generate makes a new one)"}, error=True)
+    try:
+        capture = await captures.open(db, user.id, activation_id)
+    except run_store.RunNotFound:
+        return ToolOutcome({"error": "No stored generation with that ID (generate makes a new one)"}, error=True)
+    except run_store.RunGone as e:
+        gone = "expired: generations are kept 30 days unless the user saves them" if e.code == "expired" else "can't be read: its stored capture is missing"
+        return ToolOutcome({"error": f"That generation {gone} (generate makes a new one)"}, error=True)
+    summary = capture.summary()
     meta = summary.get("metadata") or {}
     tokens = meta.get("decoded_tokens") or []
-    if not tokens and summary.get("model") not in OPEN_SOURCE_MODELS:
-        from core.tokenizer import get_tokenizer
-
-        tokenizer = get_tokenizer()
-        tokens = [tokenizer.decode([int(t)]) for t in summary.get("tokens", [])]
-    top = store.get_top_k(activation_id, user.id, TOP_PREDICTIONS)
-    lens = store.get_readout(activation_id, "logit_lens", user.id)
-    attribution = store.get_readout(activation_id, "logit_attribution", user.id)
+    top = capture.top_k(TOP_PREDICTIONS)
+    lens = capture.readout("logit_lens")
+    attribution = capture.readout("logit_attribution")
     # The lens and attribution are read where the model was generating: from the last prompt
     # token on (the result has to fit MAX_RESULT_TOKENS with every position's predictions)
     generated_from = max((meta.get("prompt_tokens") or 1) - 1, 0)
@@ -921,13 +918,17 @@ async def get_activation(db: Session, user: User, ctx: ToolContext, args: dict) 
         )
     layer, head = args.get("layer"), args.get("head")
     if isinstance(layer, int) and isinstance(head, int) and not isinstance(layer, bool) and layer >= 0 and head >= 0:
-        attention = _attention(store, activation_id, user.id, layer, head, tokens)
-        out["attention"] = attention if attention is not None else {
-            "error": f"No attention pattern for layer {layer}, head {head} (layers and heads count from 0; list_models gives how many)",
-        }
+        try:
+            attention = await _attention(capture, layer, head, tokens)
+            missing = f"No attention pattern for layer {layer}, head {head} (layers and heads count from 0; list_models gives how many)"
+        except captures.AttentionDropped:
+            attention, missing = None, "This generation's attention is no longer kept (the rest of it is); generate again to read attention"
+        except run_store.RunGone:
+            attention, missing = None, "This generation's attention can't be read: its stored part is missing"
+        out["attention"] = attention if attention is not None else {"error": missing}
         note += (
             ". attention: for each token, the positions that head attends to most from it, as [position, token, weight] "
-            "(weights over a token's row sum to 1)"
+            "(weights over a token's row sum to 1 up to half precision, which is how attention is stored)"
         )
     out["note"] = note
     return ToolOutcome(out)

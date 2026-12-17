@@ -334,6 +334,7 @@ class OpenSourceModelLoader(ABC):
         should_stop: Optional[Callable[[], bool]] = None,
         streamer=None,
         fit_to_capture_limit: bool = False,
+        pack: bool = False,
     ) -> dict:
         """
         Generate text and capture activations for visualization.
@@ -356,12 +357,14 @@ class OpenSourceModelLoader(ABC):
             fit_to_capture_limit: Generate at most as many tokens as can be captured,
                 instead of refusing a max_new_tokens past the limit (for open-ended
                 generation, where max_new_tokens is only a cap)
+            pack: Return the capture packed for the store (core.runs.capture.Packed, as
+                "capture") instead of every activation inline
 
         Returns:
             Dict with generated text, token info, activations (with the capture pass's logit
             lens and logit attribution, see core.lens), and why generation ended
             ("finish_reason"). A request stopped before generating anything has no
-            "activations".
+            "activations" (and no "capture").
 
         Raises:
             ActivationLimitError: the prompt plus max_new_tokens would capture more
@@ -419,26 +422,55 @@ class OpenSourceModelLoader(ABC):
             self._activations["logits"] = forward_outputs.logits.detach()
 
             try:
-                activations = self.get_activations_for_frontend()
-                # The logit lens and logit attribution, from the same pass
-                activations.update(open_source_readouts(self, self._activations, generated_ids.tolist()))
                 result = {
                     **base_result,
                     "text": generated_text,
                     "generated_tokens": total_tokens - prompt_tokens,
                     "total_tokens": total_tokens,
                     "tokens": generated_ids.tolist(),
-                    "activations": activations,
                     "decoded_tokens": [
                         self.tokenizer.decode([tok]) for tok in generated_ids.tolist()
                     ],
                     "finish_reason": finish_reason,
                 }
+                # The logit lens and logit attribution, from the same pass
+                readouts = open_source_readouts(self, self._activations, generated_ids.tolist())
+                if pack:
+                    result["capture"] = self._packed_capture(result, readouts)
+                else:
+                    activations = self.get_activations_for_frontend()
+                    activations.update(readouts)
+                    result["activations"] = activations
             finally:
                 # The result holds encoded copies; don't keep the GPU tensors until the next capture
                 self._clear_activations()
 
         return result
+
+    def _packed_capture(self, result: dict, readouts: dict):
+        """
+        The capture pass packed for the store (core.runs.capture): attention, the generation
+        flow's slice, the top-k logits and the readouts. Hidden states stay on the GPU and
+        are dropped with the pass. Caller holds self.lock.
+        """
+        from core.runs import capture
+
+        held = self._activations
+        layers = [
+            {name: held[f"layer_{i}_{name}"] for name in ("attn_weights", "post_ff", "post_attn") if f"layer_{i}_{name}" in held}
+            for i in range(self.config.num_layers)
+        ]
+        activations = {
+            "layers": layers,
+            **{name: held[name] for name in ("combined_embeddings", "token_embeddings") if held.get(name) is not None},
+            "top_k_logits": self._logits_to_topk_data(held.get("logits"), k=capture.TOP_K),
+            **readouts,
+        }
+        return capture.pack(
+            {**result, "model": self.model_id},
+            activations,
+            model_family=self.config.family.value,
+        )
 
     def _capture_token_limit(self) -> int:
         """Longest sequence whose captured activations fit in MAX_CAPTURE_BYTES."""

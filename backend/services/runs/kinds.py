@@ -32,8 +32,11 @@ KINDS: dict[str, Kind] = {
         Kind("geometry", "geometry", "Geometry run", text=("concept.custom",)),
         Kind("attribution", "attribution", "Attribution sweep", text=("pairs.rows",)),
         Kind("diff", "diff", "Model diff", text=("texts.texts", "prompt"), views=("layers", "directions", "patch")),
-        # A streaming generation in flight (a pending row holding its up-front charge); its result isn't stored yet
-        Kind("generation", "generate", "Generation", text=("prompt",)),
+        # A generation with visualizations: its capture is stored as parts written where it was
+        # made (core/runs/), read piece by piece (services/runs/captures.py). Format 2: the
+        # first stored format; 1 was the inline payload held in memory. A text-only stream has
+        # a pending row of this kind while it runs, and nothing stored yet.
+        Kind("generation", "generate", "Generation", format=2, text=("prompt",)),
     )
 }
 
@@ -179,6 +182,45 @@ def describe(kind_id: str, view: Optional[str], doc: dict) -> tuple[str, str, di
             line = f"{doc['kind']} from {doc['donor']} · {_count(len(doc['tokens']), 'token')}"
         return title, doc["base"], {**facts, "line": line}
     raise ValueError(f"Runs of kind {kind_id} have no stored result")
+
+
+# Generations: described from what their rows hold, since their result is no one document
+
+# Leading characters of the prompt a list shows of a generation (dropped from its record when it expires)
+PROMPT_SNIPPET = 80
+
+
+def generation_title(model: Optional[str]) -> str:
+    return f"Generation · {model}" if model else "Generation"
+
+
+def generation_opening(prompt: str) -> dict:
+    """What a generation's row says of it before it has run: the start of its prompt, for lists."""
+    text = " ".join((prompt or "").split())
+    return {"prompt": text[:PROMPT_SNIPPET] + ("…" if len(text) > PROMPT_SNIPPET else "")}
+
+
+def generation_summary(opening: dict, prompt_tokens: int, generated_tokens: int, finish_reason: Optional[str]) -> dict:
+    """
+    A finished generation's summary. Its line shows the start of the prompt while the run is
+    kept; record_line, without the user's text, is what its record shows once it has expired.
+    """
+    record_line = _count(prompt_tokens + generated_tokens, "token")
+    snippet = (opening or {}).get("prompt")
+    return {
+        "prompt_tokens": prompt_tokens, "generated_tokens": generated_tokens, "tokens": prompt_tokens + generated_tokens,
+        "finish_reason": finish_reason, "prompt": snippet,
+        "line": f"“{snippet}” · {record_line}" if snippet else record_line, "record_line": record_line,
+    }
+
+
+def record_summary(kind_id: str, summary: Optional[dict]) -> Optional[dict]:
+    """What an expired run's record keeps of its summary: everything but the user's own text."""
+    if kind_id != "generation" or not isinstance(summary, dict):
+        return summary
+    kept = {key: value for key, value in summary.items() if key not in ("prompt", "record_line")}
+    kept["line"] = summary.get("record_line") or ""
+    return kept
 
 
 def model_entry(role: str, ref) -> dict:

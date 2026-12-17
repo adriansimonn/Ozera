@@ -146,15 +146,16 @@ class S3BlobStore:
             self._signed[key] = (url, now + PRESIGN_SECONDS - PRESIGN_MIN_LEFT_SECONDS)
             return url
 
-    def presign_put(self, key: str, content_type: str, content_encoding: Optional[str] = None) -> dict:
+    def presign_put(self, key: str, content_type: str, content_encoding: Optional[str] = None, expires: int = PRESIGN_SECONDS) -> dict:
         """
-        {"url", "headers"} for a writer that holds no credentials (a GPU worker). The PUT must
-        carry exactly these headers: R2 answers 403 SignatureDoesNotMatch otherwise.
+        {"url", "headers"} for a writer that holds no credentials (a GPU worker), valid for
+        `expires` seconds. The PUT must carry exactly these headers: R2 answers 403
+        SignatureDoesNotMatch otherwise.
         """
         params = {"Bucket": self.bucket, "Key": self.prefix + key, "ContentType": content_type, "CacheControl": CACHE_CONTROL}
         headers = {"Content-Type": content_type, "Cache-Control": CACHE_CONTROL}
         if content_encoding:
             params["ContentEncoding"] = content_encoding
             headers["Content-Encoding"] = content_encoding
-        url = self._client.generate_presigned_url("put_object", Params=params, ExpiresIn=PRESIGN_SECONDS)
+        url = self._client.generate_presigned_url("put_object", Params=params, ExpiresIn=expires)
         return {"url": url, "headers": headers}

@@ -1,10 +1,6 @@
 """
-API endpoints for activation patching experiments.
-
-Provides endpoints for:
-- Capturing source activations from a prompt
-- Running patching experiments (baseline vs patched generation)
-- Managing captured activation storage
+API endpoints for activation patching experiments: baseline against patched generation
+(the Attribution page's Continuation view).
 """
 
 from fastapi import APIRouter, HTTPException, Depends
@@ -13,17 +9,11 @@ from sqlalchemy.orm import Session
 from typing import Optional
 
 from core.activation_limits import ActivationLimitError
-from core.open_source import OPEN_SOURCE_MODELS, OpenSourceModelLoader, get_gpu_tier, get_loader_for_model
-from core.patching import get_patching_engine, PatchConfig
-from core.patching.engine import CaptureTooLargeError, PatchError, patch_activation_key, validate_patches
-from core.tensor_codec import encode_tensor, is_tensor_entry, to_float32
+from core.open_source import OPEN_SOURCE_MODELS, get_gpu_tier
+from core.patching import PatchConfig
+from core.patching.engine import PatchError, validate_patches
 from api.schemas.patching import (
-    CaptureActivationsRequest,
-    CaptureActivationsResponse,
-    CapturedActivationSummary,
-    CapturedActivationDetail,
     RunPatchingRequest,
-    RunPatchingWithCapturedRequest,
     PatchingResult,
     PatchSpec,
     EffectSummary,
@@ -33,20 +23,15 @@ from middleware.auth_middleware import get_optional_current_user, get_current_us
 from services.credit_service import InsufficientBalanceError
 from services.custom_models import list_custom_model_names, resolve_model
 from services.model_specs import BASE_MODEL_CONFIGS, model_specs
-from models.database import User, TransactionType
+from models.database import User
 from db import get_db
 from services.credit_service import (
     estimate_patching_cost,
-    charge_flat,
     charge_patching,
     check_sufficient_balance,
-    min_gpu_request_charge,
 )
 
 router = APIRouter(prefix="/patching", tags=["Activation Patching"])
-
-# Cache for model loaders (avoid reloading models repeatedly)
-_model_loaders: dict = {}
 
 # Base Ozera models
 BASE_MODELS = {"nano", "mini"}
@@ -60,19 +45,6 @@ def _get_model_type(model_id: str) -> str:
         return "open_source"
     # Check for custom trained models (assume ozera-based)
     return "ozera"
-
-
-def _get_open_source_loader(model_id: str) -> OpenSourceModelLoader:
-    """Get or create an open-source model loader."""
-    cache_key = f"os_{model_id}"
-    if cache_key not in _model_loaders:
-        if model_id not in OPEN_SOURCE_MODELS:
-            raise ValueError(f"Unknown open-source model: {model_id}")
-        loader = get_loader_for_model(model_id)
-        # Load the model (models are loaded from Modal inference server)
-        # For now, we'll initialize but the actual load happens on first use
-        _model_loaders[cache_key] = loader
-    return _model_loaders[cache_key]
 
 
 def _get_inference_worker(model_id: str):
@@ -128,185 +100,6 @@ async def _check_patches(
         )
     except PatchError as e:
         raise HTTPException(status_code=400, detail=str(e))
-
-
-# Activation capture endpoints
-
-@router.post("/capture", response_model=CaptureActivationsResponse)
-async def capture_activations(
-    request: CaptureActivationsRequest,
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    """
-    Capture activations from a source prompt.
-
-    This captures all layer activations from a forward pass through the model,
-    which can later be used for patching experiments. Charged as a GPU request
-    (the model's per-request minimum).
-
-    Args:
-        request: Contains prompt and model ID
-
-    Returns:
-        Activation ID and metadata for the captured activations
-    """
-    import torch
-    from core.patching import CapturedActivations
-
-    model = resolve_model(db, current_user.id, request.model)
-    engine = get_patching_engine()
-
-    cost = min_gpu_request_charge(request.model)
-    if not check_sufficient_balance(db, current_user.id, cost):
-        raise HTTPException(status_code=402, detail="INSUFFICIENT_CREDITS")
-
-    try:
-        # All models run on Modal GPU (base, open-source, and custom)
-        worker = _get_inference_worker(request.model)
-
-        # Capture activations on Modal
-        result = await worker().capture_activations.remote.aio(
-            model_id=request.model,
-            prompt=request.prompt,
-            **model.worker_kwargs(),
-        )
-
-        # Reconstruct activations locally for caching (without logits, which nothing uses
-        # and which workers from before they were dropped still send)
-        reconstructed_activations = {}
-        for key, value in result['activations'].items():
-            if key == 'logits':
-                continue
-            if is_tensor_entry(value):
-                reconstructed_activations[key] = torch.tensor(to_float32(value))
-            elif isinstance(value, list):
-                reconstructed_activations[key] = torch.tensor(value)
-            else:
-                reconstructed_activations[key] = value
-
-        # Create and cache CapturedActivations object locally
-        captured = CapturedActivations(
-            id=result['id'],
-            prompt=result['prompt'],
-            tokens=result['tokens'],
-            decoded_tokens=result['decoded_tokens'],
-            activations=reconstructed_activations,
-            model_type=result['model_type'],
-            model_id=result['model_id'],
-            num_layers=result['num_layers'],
-            user_id=current_user.id,
-        )
-        engine.add_captured_activations(captured)
-
-        charge_flat(db, current_user.id, cost, TransactionType.PATCHING_CHARGE,
-                    f"Activation capture ({request.model}): {len(captured.tokens)} tokens")
-
-        return CaptureActivationsResponse(
-            activation_id=captured.id,
-            prompt=captured.prompt,
-            model_type=captured.model_type,
-            model_id=captured.model_id,
-            num_tokens=len(captured.tokens),
-            num_layers=captured.num_layers,
-            decoded_tokens=captured.decoded_tokens,
-        )
-
-    except InsufficientBalanceError:
-        raise HTTPException(status_code=402, detail="INSUFFICIENT_CREDITS")
-    except ActivationLimitError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except CaptureTooLargeError as e:
-        raise HTTPException(status_code=413, detail=str(e))
-    except Exception:
-        raise HTTPException(status_code=500, detail="Failed to capture activations")
-
-
-@router.get("/activations", response_model=list[CapturedActivationSummary])
-async def list_captured_activations(
-    current_user: User = Depends(get_current_user),
-):
-    """
-    List the user's captured activations.
-
-    Returns summaries of the user's captured activation sets currently stored in memory.
-    """
-    engine = get_patching_engine()
-    activations = engine.list_captured_activations(current_user.id)
-
-    return [
-        CapturedActivationSummary(
-            id=act['id'],
-            prompt=act['prompt'],
-            model_type=act['model_type'],
-            model_id=act['model_id'],
-            num_tokens=act['num_tokens'],
-            num_layers=act['num_layers'],
-        )
-        for act in activations
-    ]
-
-
-@router.get("/activations/{activation_id}", response_model=CapturedActivationDetail)
-async def get_captured_activation(
-    activation_id: str,
-    current_user: User = Depends(get_current_user),
-):
-    """
-    Get details for a specific captured activation set.
-
-    Returns full metadata including token information.
-    """
-    engine = get_patching_engine()
-    captured = engine.get_captured_activations(activation_id, current_user.id)
-
-    if captured is None:
-        raise HTTPException(status_code=404, detail=f"Activations not found: {activation_id}")
-
-    return CapturedActivationDetail(
-        id=captured.id,
-        prompt=captured.prompt,
-        model_type=captured.model_type,
-        model_id=captured.model_id,
-        num_tokens=len(captured.tokens),
-        num_layers=captured.num_layers,
-        tokens=captured.tokens,
-        decoded_tokens=captured.decoded_tokens,
-        available_keys=list(captured.activations.keys()),
-    )
-
-
-@router.delete("/activations/{activation_id}")
-async def delete_captured_activation(
-    activation_id: str,
-    current_user: User = Depends(get_current_user),
-):
-    """
-    Delete captured activations.
-
-    Frees memory by removing stored activations.
-    """
-    engine = get_patching_engine()
-    success = engine.delete_captured_activations(activation_id, current_user.id)
-
-    if not success:
-        raise HTTPException(status_code=404, detail=f"Activations not found: {activation_id}")
-
-    return {"status": "deleted", "activation_id": activation_id}
-
-
-@router.delete("/activations")
-async def clear_all_activations(
-    current_user: User = Depends(get_current_user),
-):
-    """
-    Clear the user's captured activations.
-
-    Frees the memory used by the user's stored activations.
-    """
-    engine = get_patching_engine()
-    engine.clear_all_activations(current_user.id)
-    return {"status": "cleared"}
 
 
 # Patching experiment endpoints
@@ -416,138 +209,6 @@ async def run_patching_experiment(
         raise HTTPException(status_code=402, detail="Insufficient credits.")
     except (ActivationLimitError, PatchError) as e:
         # The source prompt is too long to capture on this model, or a patch can't be applied
-        raise HTTPException(status_code=400, detail=str(e))
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=safe_detail(e, "Invalid patching request"))
-    except HTTPException:
-        raise
-    except Exception:
-        raise HTTPException(status_code=500, detail="Patching experiment failed")
-
-
-@router.post("/run-with-captured", response_model=PatchingResult)
-async def run_patching_with_captured(
-    request: RunPatchingWithCapturedRequest,
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    """
-    Run a patching experiment using pre-captured activations.
-
-    Use this when you've already captured source activations and want to run
-    multiple experiments with different target prompts or patch configurations.
-
-    Charges user credits if authenticated.
-
-    Args:
-        request: Contains activation ID, target prompt, model, and patch specifications
-
-    Returns:
-        Baseline and patched outputs with comparison metrics
-    """
-    import torch
-
-    engine = get_patching_engine()
-
-    # Verify activations exist
-    captured = engine.get_captured_activations(request.source_activation_id, current_user.id)
-    if captured is None:
-        raise HTTPException(
-            status_code=404,
-            detail=f"Source activations not found: {request.source_activation_id}"
-        )
-
-    # Verify model matches
-    if captured.model_id != request.model:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Model mismatch: activations are from '{captured.model_id}', but request specifies '{request.model}'"
-        )
-
-    model = resolve_model(db, current_user.id, request.model)
-    await _check_patches(db, current_user.id, request.model, request.patches, len(captured.tokens))
-
-    # Check credits before running experiment
-    estimated_cost = estimate_patching_cost(
-        source_prompt_length=len(captured.prompt),
-        target_prompt_length=len(request.target_prompt),
-        max_tokens=request.max_tokens,
-        model_id=request.model,
-        num_patches=len(request.patches),
-    )
-    if not check_sufficient_balance(db, current_user.id, estimated_cost):
-        raise HTTPException(
-            status_code=402,
-            detail="INSUFFICIENT_CREDITS"
-        )
-
-    try:
-        # All models run on Modal GPU (base, open-source, and custom)
-        worker = _get_inference_worker(request.model)
-
-        # Serialize activations for transfer to Modal: only those the patches replace (a
-        # capture holds every layer's), as compact raw bytes
-        needed_keys = {
-            patch_activation_key(p.patch_type, p.layer)
-            for p in request.patches
-            if p.intervention_type == 'patch'
-        }
-        serialized_activations = {
-            'id': captured.id,
-            'prompt': captured.prompt,
-            'tokens': captured.tokens,
-            'decoded_tokens': captured.decoded_tokens,
-            'model_type': captured.model_type,
-            'model_id': captured.model_id,
-            'num_layers': captured.num_layers,
-            'activations': {
-                key: encode_tensor(tensor) if isinstance(tensor, torch.Tensor) else tensor
-                for key, tensor in captured.activations.items()
-                if key in needed_keys
-            },
-        }
-
-        # Convert patches to dict format for Modal
-        patches_dicts = [
-            {
-                "layer": p.layer,
-                "patch_type": p.patch_type,
-                "positions": p.positions,
-                "heads": p.heads,
-                "neurons": p.neurons,
-                "blend_factor": p.blend_factor,
-                "intervention_type": p.intervention_type,
-            }
-            for p in request.patches
-        ]
-
-        # Run patching on Modal with pre-captured activations
-        result = await worker().run_patching_with_activations.remote.aio(
-            model_id=request.model,
-            target_prompt=request.target_prompt,
-            patches=patches_dicts,
-            source_activations=serialized_activations,
-            max_tokens=request.max_tokens,
-            temperature=request.temperature,
-            **model.worker_kwargs(),
-        )
-
-        # Charge user after successful experiment — fail if charge fails
-        charge_patching(
-            db=db,
-            user_id=current_user.id,
-            source_tokens=len(captured.tokens),
-            target_tokens=len(result.get('baseline_tokens', [])),
-            generated_tokens=len(result.get('patched_tokens', [])) - len(result.get('baseline_tokens', [])),
-            model_name=request.model,
-            num_patches=len(request.patches),
-        )
-
-        return _convert_modal_result_to_response(result, request.patches)
-
-    except InsufficientBalanceError:
-        raise HTTPException(status_code=402, detail="Insufficient credits.")
-    except PatchError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=safe_detail(e, "Invalid patching request"))

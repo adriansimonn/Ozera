@@ -37,6 +37,9 @@ class ProbeMonitor:
         self._next = 0  # First position not reported yet
         self._prompt_tokens: Optional[int] = None
         self._events: list[dict] = []
+        # Every position's token and score, in order (the trace a stored generation keeps)
+        self._tokens: list[str] = []
+        self._scores: list[float] = []
         self._lock = threading.Lock()
 
     def read(self, hidden: torch.Tensor, start: int, ids: Optional[Sequence[int]]) -> None:
@@ -66,6 +69,9 @@ class ProbeMonitor:
                 "scores": values,
                 "prompt_tokens": self._prompt_tokens,
             })
+            # A pass that starts past the last reported position leaves the ones between unread
+            self._tokens += [""] * (first - len(self._tokens)) + tokens
+            self._scores += [float("nan")] * (first - len(self._scores)) + values
         self._next = start + n
 
     def take_events(self) -> list[dict]:
@@ -73,6 +79,16 @@ class ProbeMonitor:
         with self._lock:
             events, self._events = self._events, []
         return events
+
+    def trace(self) -> dict:
+        """Every position read so far: {"layer", "prompt_tokens", "tokens", "scores"} (a position not read has a NaN score)."""
+        with self._lock:
+            return {
+                "layer": self.layer,
+                "prompt_tokens": self._prompt_tokens,
+                "tokens": list(self._tokens),
+                "scores": list(self._scores),
+            }
 
     @contextmanager
     def watch_open_source(self, loader) -> Iterator[None]:

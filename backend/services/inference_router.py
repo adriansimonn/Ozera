@@ -272,15 +272,12 @@ class InferenceRouter:
         temperature: float = 0.8,
         top_k: Optional[int] = 40,
         top_p: Optional[float] = None,
-        user_id: Optional[int] = None,
         stop_at_eos: bool = False,
         fit_to_limit: bool = False,
+        capture: Optional[dict] = None,
     ) -> dict:
         """
         Generate text with activation capture.
-
-        Note: For Modal mode, activations are returned inline rather than
-        stored in the activation store (since the store is per-process).
 
         Args:
             model: Model to use (resolved for the requesting user)
@@ -289,14 +286,16 @@ class InferenceRouter:
             temperature: Sampling temperature
             top_k: Top-k sampling
             top_p: Nucleus sampling
-            user_id: Owner of the stored activations (local mode stores them here)
             stop_at_eos: End at the model's end-of-sequence token; otherwise generate
                 exactly max_tokens
             fit_to_limit: Lower max_tokens to what can be visualized instead of refusing
                 the request
+            capture: Where the capture's parts go, for a GPU worker (core.runs.capture). A
+                local generation always returns them inline.
 
         Returns:
-            Generation result with activations or activation_id
+            The generation's result, with "capture": what became of its capture's parts
+            (none if it was stopped before generating anything)
         """
         if self.is_modal_mode():
             from services.modal_inference import get_inference_worker
@@ -311,17 +310,20 @@ class InferenceRouter:
                 top_p=top_p,
                 stop_at_eos=stop_at_eos,
                 fit_to_limit=fit_to_limit,
+                capture=capture,
                 **model.worker_kwargs(),
             )
 
+        from starlette.concurrency import run_in_threadpool
+
         generator = self._get_local_generator(model)
-        result = generator.generate_with_activations(
+        result = await run_in_threadpool(
+            generator.generate_with_activations,
             prompt=prompt,
             max_tokens=max_tokens,
             temperature=temperature,
             top_k=top_k,
             top_p=top_p,
-            user_id=user_id,
             stop_at_eos=stop_at_eos,
             fit_to_context=fit_to_limit,
         )
@@ -336,11 +338,11 @@ class InferenceRouter:
         temperature: float = 0.8,
         top_k: Optional[int] = 40,
         top_p: Optional[float] = None,
-        user_id: Optional[int] = None,
         stop_at_eos: bool = False,
         fit_to_limit: bool = False,
         stop_key: Optional[str] = None,
         probe: Optional[dict] = None,
+        capture: Optional[dict] = None,
     ) -> AsyncIterator[str | dict]:
         """
         Generate text with activation capture, streaming the text as it's generated.
@@ -368,6 +370,7 @@ class InferenceRouter:
                 stop_at_eos=stop_at_eos,
                 fit_to_limit=fit_to_limit,
                 stop_key=stop_key,
+                capture=capture,
                 **probe_kwargs,
                 **model.worker_kwargs(),
             ):
@@ -382,7 +385,6 @@ class InferenceRouter:
                 temperature=temperature,
                 top_k=top_k,
                 top_p=top_p,
-                user_id=user_id,
                 stop_at_eos=stop_at_eos,
                 fit_to_context=fit_to_limit,
                 should_stop=should_stop,

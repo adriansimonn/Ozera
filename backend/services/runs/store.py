@@ -38,9 +38,17 @@ from sqlalchemy import DateTime, bindparam, func, or_, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from core.runs import codec
 from models.database import Run, RunBlob, RunInputRef
 from services.blobstore import BlobNotFound, get_blobstore
-from services.credit_service import BACKEND_WRITE_BYTES_PER_USD, RECENT_DAYS, RECORD_DAYS
+from services.credit_service import (
+    BACKEND_WRITE_BYTES_PER_USD,
+    RECENT_BYTES_PER_USD,
+    RECENT_DAYS,
+    RECORD_DAYS,
+    calculate_inference_cost,
+    settle_inference_uncommitted,
+)
 from services.custom_models import custom_model_versions
 from services.runs import cache, kinds, usage
 
@@ -129,7 +137,12 @@ def model_changed(models: Optional[list], versions: Optional[dict[str, str]]) ->
 def info(row: Run, versions: Optional[dict[str, str]] = None) -> dict:
     """A run as lists and responses show it. With versions (the user's custom models' current ones), whether its model has changed."""
     expired = row.status in ("expiring", "expired")
+    capture = {}
+    if row.kind == "generation":
+        # A capture's attention can go before the rest of it (attention_expires_at)
+        capture = {"attention": None if expired else attention_state(row.parts), "attention_expires_at": _iso(row.attention_expires_at)}
     return {
+        **capture,
         "model_changed": model_changed(row.models, versions),
         "id": row.public_id,
         "kind": row.kind,
@@ -147,6 +160,19 @@ def info(row: Run, versions: Optional[dict[str, str]] = None) -> dict:
         "created_at": _iso(row.created_at),
         "expires_at": _iso(row.expires_at),
     }
+
+
+def attention_state(parts: Optional[dict]) -> Optional[str]:
+    """Whether a stored capture still has its attention: "kept", "dropped" (its time passed), or None (it never had any)."""
+    parts = parts or {}
+    if any(codec.attention_layer(name) is not None for name in parts):
+        return "kept"
+    return "dropped" if parts.get("attention") in ("dropping", "dropped") else None
+
+
+def _part_entries(parts: Optional[dict]) -> dict[str, dict]:
+    """A row's parts that are objects: {name: {key, bytes, type, encoding}} (without markers like attention: "dropped")."""
+    return {name: part for name, part in (parts or {}).items() if isinstance(part, dict)}
 
 
 # Writing
@@ -447,6 +473,9 @@ async def load(db: Session, user_id: int, public_id: str, kind: Optional[str] = 
         cache.drop(user_id, public_id)
 
     row = _check_readable(_row(db, user_id, public_id), kind)
+    if row.kind == "generation":
+        # A capture is read piece by piece (services/runs/captures.py), not as one document
+        raise RunNotFound()
     row_info, inline, parts, row_inputs, store_name, run_id = info(row), row.result, row.parts or {}, row.inputs or {}, row.store, row.id
     keys = dict(
         db.query(RunBlob.sha256, RunBlob.key).join(RunInputRef, RunInputRef.blob_id == RunBlob.id).filter(RunInputRef.run_id == run_id)
@@ -480,8 +509,8 @@ def get_info(db: Session, user_id: int, public_id: str) -> dict:
     names = []
     if row.result is not None:
         names.append({"name": "result", "bytes": len(row.result)})
-    for name, part in (row.parts or {}).items():
-        names.append({"name": name, "bytes": int(part.get("bytes") or 0)})
+    for name, part in _part_entries(row.parts).items():
+        names.append({"name": name, "bytes": int(part.get("bytes") or 0), "type": part.get("type") or "application/json"})
     blobs = db.query(RunBlob.sha256, RunBlob.bytes).join(RunInputRef, RunInputRef.blob_id == RunBlob.id).filter(RunInputRef.run_id == row.id)
     for sha, size in blobs:
         names.append({"name": f"in-{sha}", "bytes": int(size)})
@@ -491,19 +520,23 @@ def get_info(db: Session, user_id: int, public_id: str) -> dict:
 
 def part_location(db: Session, user_id: int, public_id: str, name: str) -> tuple[Optional[bytes], Optional[str], int, Optional[str]]:
     """
-    Where a part's stored (gzipped JSON) bytes are: (the bytes when they are in the row, else
+    Where a part's stored (gzipped) bytes are: (the bytes when they are in the row, else
     None; the object's key; its size; the store's name).
 
     Raises:
         RunNotFound: no such run or part
-        RunGone: the run expired or is lost
+        RunGone: the run expired or is lost, or the part is a capture's attention that is no
+            longer kept (code "part_dropped")
     """
     row = _check_readable(_row(db, user_id, public_id), None)
     if name == "result" and row.result is not None:
         return bytes(row.result), None, len(row.result), row.store
-    if name in (row.parts or {}):
-        part = row.parts[name]
+    parts = _part_entries(row.parts)
+    if name in parts:
+        part = parts[name]
         return None, part["key"], int(part.get("bytes") or 0), row.store
+    if codec.attention_layer(name) is not None and attention_state(row.parts) == "dropped":
+        raise RunGone("part_dropped", info(row))
     if name.startswith("in-"):
         blob = (
             db.query(RunBlob.key, RunBlob.bytes)
@@ -585,6 +618,11 @@ def save(db: Session, user_id: int, public_id: str) -> dict:
             .filter(Run.id.in_([r.id for r in unsaved]), Run.status == "stored", Run.pinned.is_(False))
             .update({"pinned": True, "expires_at": None}, synchronize_session=False)
         )
+        # A saved capture keeps the attention it still has (one whose attention is being
+        # dropped keeps its time, so that is finished)
+        whole = [r.id for r in unsaved if r.attention_expires_at is not None and attention_state(r.parts) == "kept"]
+        if whole:
+            db.query(Run).filter(Run.id.in_(whole)).update({"attention_expires_at": None}, synchronize_session=False)
         if marked != len(unsaved):
             # Another request saved, expired or deleted some of them meanwhile: this one claims nothing
             db.rollback()
@@ -608,10 +646,14 @@ def unsave(db: Session, user_id: int, public_id: str, now: Optional[datetime] = 
     row, tree = _tree(db, user_id, public_id)
     for r in [r for r in tree if r.pinned]:
         until = max(r.created_at + timedelta(days=RECENT_DAYS), now + UNSAVE_GRACE)
+        values = {"pinned": False, "expires_at": until}
+        if r.kind == "generation" and attention_state(r.parts) == "kept":
+            # Its attention's own time again, by the same rule
+            values["attention_expires_at"] = _attention_until(r, now)
         unmarked = (
             db.query(Run)
             .filter(Run.id == r.id, Run.status == "stored", Run.pinned.is_(True))
-            .update({"pinned": False, "expires_at": until}, synchronize_session=False)
+            .update(values, synchronize_session=False)
         )
         if unmarked:
             usage.release_saved(db, user_id, usage.run_counted(r), 1, recent=int(r.bytes or 0))
@@ -697,7 +739,7 @@ async def finish(db: Session, run_id: str) -> bool:
     if row is None:
         db.rollback()
         return False
-    user_id, status, kind, row_inputs, store_name = row.user_id, row.status, row.kind, row.inputs, row.store
+    user_id, status, kind, row_inputs, store_name, summary = row.user_id, row.status, row.kind, row.inputs, row.store, row.summary
     _end_read(db)
 
     store = _store_named(store_name)
@@ -707,7 +749,10 @@ async def finish(db: Session, run_id: str) -> bool:
 
     if status == "expiring":
         db.query(Run).filter(Run.id == run_id, Run.status == "expiring").update(
-            {"status": "expired", "parts": None, "result": None, "bytes": 0, "inputs": kinds.record_inputs(kind, row_inputs)},
+            {
+                "status": "expired", "parts": None, "result": None, "bytes": 0, "attention_expires_at": None,
+                "inputs": kinds.record_inputs(kind, row_inputs), "summary": kinds.record_summary(kind, summary),
+            },
             synchronize_session=False,
         )
     else:
@@ -811,24 +856,52 @@ def purge(db: Session, now: Optional[datetime] = None) -> int:
     return int(children or 0) + int(records or 0) + int(failed or 0)
 
 
-# Streaming generations: the up-front charge of one in flight, so that a stream whose process
-# died is refunded (its result isn't stored yet)
+# Generations. A row comes first: before the GPU starts, a pending row is written under the ID
+# the generation will be read by, with the up-front charge of a stream in the same transaction.
+# While the process that asked for it lives, it pushes the row's expires_at forward. When the
+# generation ends, one conditional update turns the row into a stored capture and settles the
+# charge to the tokens used; a row whose time passed belongs to a dead process and is the
+# sweeper's (services/maintenance.py), which does the same from what the worker recorded, or
+# refunds. A text-only stream has a pending row too, removed when it settles: its result isn't
+# stored yet.
 
 # A pending row is the sweeper's once its expires_at passes; the stream pushes it forward while it lives
 STREAM_HEARTBEAT_SECONDS = 20
 STREAM_STALE_SECONDS = 120
+# A capture's attention is kept at least this long, whatever its charge
+ATTENTION_MIN_DAYS = 1
 
 
-def open_stream(db: Session, user_id: int, model: str, hold_usd: float) -> str:
+@dataclass
+class StaleStream:
+    id: str
+    user_id: int
+    hold_usd: Optional[float]  # None: a request that is charged when it succeeds (nothing to give back)
+    model: Optional[str]
+    capture: bool  # Its capture was to be stored, so its worker recorded an outcome
+    since: datetime  # When its process last pushed its time forward
+
+
+def open_stream(db: Session, user_id: int, model: str, hold_usd: Optional[float], capture: Optional[dict] = None) -> str:
     """
-    A pending row for a stream that was just charged hold_usd up front. Not committed: the
-    caller commits it with the charge, so neither exists without the other. Returns its ID.
+    A pending row for a generation that is about to start. For a stream, hold_usd is what it
+    was just charged up front. Not committed: the caller commits it with the charge, so neither
+    exists without the other. Returns its ID.
+
+    Args:
+        capture: For a generation whose capture will be stored: what its row holds from the
+            start, {"inputs", "models", "summary"} (services/runs/captures.py: plan)
     """
     run_id = str(uuid.uuid4())
     now = datetime.utcnow()
+    capture = capture or {}
     db.add(Run(
         id=run_id, user_id=user_id, public_id=run_id, kind="generation", status="pending", root_id=run_id, model=model,
-        hold_usd=Decimal(str(round(float(hold_usd), 4))), created_at=now, expires_at=now + timedelta(seconds=STREAM_STALE_SECONDS),
+        title=kinds.generation_title(model) if capture else None,
+        inputs=capture.get("inputs"), models=capture.get("models"), summary=capture.get("summary"),
+        format=kinds.KINDS["generation"].format if capture else 1,
+        hold_usd=Decimal(str(round(float(hold_usd), 4))) if hold_usd is not None else None,
+        created_at=now, expires_at=now + timedelta(seconds=STREAM_STALE_SECONDS),
     ))
     return run_id
 
@@ -843,23 +916,30 @@ def beat_stream(db: Session, run_id: str) -> None:
 
 def close_stream(db: Session, run_id: str) -> bool:
     """
-    Remove a stream's pending row as it settles. Not committed: the caller commits it with the
-    settlement. False when the row is no longer pending: the sweeper took the stream for dead
-    and refunded it, so it must not be settled again.
+    Remove a generation's pending row as it settles with nothing stored (a text-only stream,
+    one that failed, or a capture that couldn't be kept). Not committed: the caller commits it
+    with the settlement. False when the row is no longer pending: the sweeper took the stream
+    for dead, so it must not be settled again.
     """
     return bool(db.query(Run).filter(Run.id == run_id, Run.status == "pending").delete(synchronize_session=False))
 
 
-def stale_streams(db: Session, now: Optional[datetime] = None, batch: int = 100) -> list[tuple[str, int, float, Optional[str]]]:
-    """(run ID, user, held USD, model) of pending generations whose process stopped pushing their time forward."""
+def stale_streams(db: Session, now: Optional[datetime] = None, batch: int = 100) -> list[StaleStream]:
+    """Pending generations whose process stopped pushing their time forward."""
     now = now or datetime.utcnow()
     rows = (
-        db.query(Run.id, Run.user_id, Run.hold_usd, Run.model)
+        db.query(Run.id, Run.user_id, Run.hold_usd, Run.model, Run.format, Run.expires_at)
         .filter(Run.kind == "generation", Run.status == "pending", Run.expires_at < now)
         .limit(batch)
         .all()
     )
-    return [(r.id, r.user_id, float(r.hold_usd or 0), r.model) for r in rows]
+    return [
+        StaleStream(
+            r.id, r.user_id, float(r.hold_usd) if r.hold_usd is not None else None, r.model,
+            r.format == kinds.KINDS["generation"].format, r.expires_at - timedelta(seconds=STREAM_STALE_SECONDS),
+        )
+        for r in rows
+    ]
 
 
 def fail_stream(db: Session, run_id: str, now: Optional[datetime] = None) -> bool:
@@ -874,3 +954,187 @@ def fail_stream(db: Session, run_id: str, now: Optional[datetime] = None) -> boo
         .filter(Run.id == run_id, Run.status == "pending", Run.expires_at < now)
         .update({"status": "failed", "finalized_at": now}, synchronize_session=False)
     )
+
+
+def stream_status(db: Session, run_id: str) -> Optional[str]:
+    """What became of a generation's row (None: it is gone)."""
+    return db.query(Run.status).filter(Run.id == run_id).scalar()
+
+
+def generation_parts(user_id: int, run_id: str, sizes: dict[str, int]) -> dict:
+    """A capture's parts as its row keeps them, from each part's stored size."""
+    prefix = run_prefix(user_id, run_id)
+    return {
+        name: {"key": prefix + codec.part_file(name), "bytes": int(size), "type": codec.part_type(name), "encoding": codec.ENCODING}
+        for name, size in sizes.items()
+    }
+
+
+def attention_days(cost_usd: float, other_bytes: int, attention_bytes: int) -> Optional[float]:
+    """
+    How many days a capture's attention is kept, when that is fewer than RECENT_DAYS. A run's
+    charge pays to keep RECENT_BYTES_PER_USD for RECENT_DAYS; a capture over that keeps
+    everything else for all of them and its attention for the days that are left. None: the
+    whole capture fits (or it has no attention), and goes together.
+    """
+    allowance = float(cost_usd) * RECENT_BYTES_PER_USD * RECENT_DAYS
+    if attention_bytes <= 0 or (other_bytes + attention_bytes) * RECENT_DAYS <= allowance:
+        return None
+    return max(ATTENTION_MIN_DAYS, (allowance - other_bytes * RECENT_DAYS) / attention_bytes)
+
+
+def _attention_until(row: Run, now: datetime) -> Optional[datetime]:
+    """When a capture that is no longer saved loses its attention: by its own rule, and no sooner than the rest may go."""
+    sizes = {name: int(part.get("bytes") or 0) for name, part in _part_entries(row.parts).items()}
+    attention = sum(size for name, size in sizes.items() if codec.attention_layer(name) is not None)
+    days = attention_days(float(row.cost_usd or 0), sum(sizes.values()) - attention, attention)
+    if days is None:
+        return None
+    return max(row.created_at + timedelta(days=days), now + UNSAVE_GRACE)
+
+
+def finalize_generation(
+    db: Session,
+    run_id: str,
+    outcome: dict,
+    *,
+    charged_usd: Optional[float] = None,
+    cost_usd: Optional[float] = None,
+    description: Optional[str] = None,
+    now: Optional[datetime] = None,
+    stale: bool = False,
+) -> Optional[dict]:
+    """
+    Turn a generation's pending row into its stored capture: one conditional update on
+    status = 'pending' (a second caller matches nothing), with the charge settled to the
+    tokens used and the bytes counted in the same transaction. Not committed: the caller
+    commits. The capture's parts are already in the store (object before row).
+
+    Args:
+        outcome: {"prompt_tokens", "generated_tokens", "finish_reason", "sizes": {part: bytes}}
+            (core.runs.capture.outcome)
+        charged_usd: A stream's up-front charge, settled here to what its tokens cost
+        cost_usd: What a request without an up-front charge was charged, by the caller, in this transaction
+        description: The settlement's line in the ledger
+        stale: Only take a row whose time has passed (the sweeper: a live stream is never taken)
+
+    Returns:
+        {"stored": what the response says of it, "refunded": USD given back, "cost": USD it
+        cost in the end}, or None when the row was no longer pending
+    """
+    now = now or datetime.utcnow()
+    row = db.query(Run).filter(Run.id == run_id).populate_existing().first()
+    if row is None or row.status != "pending" or row.kind != "generation":
+        return None
+    user_id, model, opening = row.user_id, row.model, dict(row.summary or {})
+    sizes = {name: int(size) for name, size in (outcome.get("sizes") or {}).items()}
+    total = sum(sizes.values())
+    prompt_tokens, generated_tokens = int(outcome.get("prompt_tokens") or 0), int(outcome.get("generated_tokens") or 0)
+    expires_at = now + timedelta(days=RECENT_DAYS)
+
+    conditions = [Run.id == run_id, Run.status == "pending"]
+    if stale:
+        conditions.append(Run.expires_at < now)
+    taken = db.query(Run).filter(*conditions).update(
+        {
+            "status": "stored", "parts": generation_parts(user_id, run_id, sizes), "store": get_blobstore().name, "bytes": total,
+            "summary": _fit_summary(kinds.generation_summary(opening, prompt_tokens, generated_tokens, outcome.get("finish_reason"))),
+            "hold_usd": None, "finalized_at": now, "expires_at": expires_at,
+        },
+        synchronize_session=False,
+    )
+    if not taken:
+        return None
+
+    refunded = 0.0
+    if charged_usd is not None:
+        actual = calculate_inference_cost(prompt_tokens, generated_tokens, model_id=model)
+        refunded = settle_inference_uncommitted(
+            db, user_id, charged_usd, actual,
+            description or f"Inference ({model}) settled: {prompt_tokens} input + {generated_tokens} output tokens",
+        )
+        cost = float(charged_usd) - refunded
+    else:
+        cost = float(cost_usd or 0)
+
+    attention = sum(size for name, size in sizes.items() if codec.attention_layer(name) is not None)
+    days = attention_days(cost, total - attention, attention)
+    attention_expires_at = now + timedelta(days=days) if days is not None else None
+    db.query(Run).filter(Run.id == run_id).update(
+        {"cost_usd": Decimal(str(round(cost, 4))), "attention_expires_at": attention_expires_at}, synchronize_session=False,
+    )
+    usage.add_recent(db, user_id, total)
+    stored = {"kept": True, "run_id": run_id, "bytes": total, "expires_at": _iso(expires_at), "attention_expires_at": _iso(attention_expires_at)}
+    return {"stored": stored, "refunded": refunded, "cost": cost}
+
+
+async def delete_prefix(user_id: int, run_id: str) -> None:
+    """Delete whatever a generation that failed or wasn't kept left in the store (a worker writes parts before its row is final). Never raises."""
+    try:
+        store = get_blobstore()
+        await store.delete([b.key for b in await store.list(run_prefix(user_id, run_id))])
+    except Exception:
+        logger.exception("Couldn't delete what run %s left in the store (the audit will)", run_id)
+
+
+async def expire_attention(db: Session, now: Optional[datetime] = None, batch: int = 200) -> int:
+    """
+    Drop the attention of captures whose attention's time has passed, leaving the rest of each
+    for its RECENT_DAYS: mark (its parts say attention is "dropping" and its bytes stop being
+    counted, in one transaction), delete the objects, then mark it "dropped". A drop cut short
+    is found again by its time, which is only cleared at the end. Returns how many were dropped.
+    """
+    now = now or datetime.utcnow()
+    due = [
+        run_id
+        for (run_id,) in db.query(Run.id)
+        .filter(Run.kind == "generation", Run.status == "stored", Run.attention_expires_at < now)
+        .order_by(Run.attention_expires_at)
+        .limit(batch)
+    ]
+    _end_read(db)
+    dropped = 0
+    for run_id in due:
+        try:
+            row = db.query(Run).filter(Run.id == run_id).populate_existing().first()
+            if row is None or row.status != "stored":
+                db.rollback()
+                continue
+            user_id, public_id, store_name, size = row.user_id, row.public_id, row.store, int(row.bytes or 0)
+            parts = dict(row.parts or {})
+            names = [name for name in parts if codec.attention_layer(name) is not None]
+            if names and row.pinned:
+                # A saved capture keeps its attention: its time should have been cleared with the save
+                db.query(Run).filter(Run.id == run_id, Run.pinned.is_(True)).update({"attention_expires_at": None}, synchronize_session=False)
+                db.commit()
+                continue
+            if names:
+                freed = sum(int(parts[name].get("bytes") or 0) for name in names)
+                kept = {name: part for name, part in parts.items() if name not in names}
+                marked = (
+                    db.query(Run)
+                    .filter(Run.id == run_id, Run.status == "stored", Run.pinned.is_(False), Run.attention_expires_at < now, Run.bytes == size)
+                    .update({"parts": {**kept, "attention": "dropping"}, "bytes": max(0, size - freed)}, synchronize_session=False)
+                )
+                if not marked:
+                    db.rollback()
+                    continue
+                usage.release_recent(db, user_id, freed)
+                db.commit()
+                cache.drop(user_id, public_id)
+                parts = {**kept, "attention": "dropping"}
+            else:
+                db.rollback()
+
+            store = _store_named(store_name)
+            await store.delete([b.key for b in await store.list(run_prefix(user_id, run_id) + "attn/")])
+            db.query(Run).filter(Run.id == run_id, Run.status == "stored").update(
+                {"parts": {**parts, "attention": "dropped"}, "attention_expires_at": None}, synchronize_session=False,
+            )
+            db.commit()
+            cache.drop(user_id, public_id)
+            dropped += 1
+        except Exception:
+            logger.exception("Couldn't drop the attention of run %s; it will be tried again", run_id)
+            db.rollback()
+    return dropped

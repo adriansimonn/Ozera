@@ -13,17 +13,22 @@ its own, so if the client disconnects mid-stream it's stopped and still settled.
 
 If the backend process dies mid-stream (a deploy), nothing here runs again to settle it. So the
 up-front charge is written with a pending row (services/runs/store.py: open_stream), in one
-transaction; the stream pushes the row's time forward while it lives and removes it in the
-transaction that settles it. A row whose time passed belongs to a dead process, and the
-sweeper refunds it in full (services/maintenance.py): Ozera absorbs the GPU time of an
-interrupted stream, as it does for failed requests.
+transaction; the stream pushes the row's time forward while it lives. A row whose time passed
+belongs to a dead process and is the sweeper's (services/maintenance.py).
+
+A generation with visualizations is kept: its pending row is the run it becomes, under the ID
+its views are read by (services/runs/captures.py). When it ends, one transaction turns the row
+into the stored capture and settles the charge (store.finalize_generation). If the process
+died instead, the sweeper does the same from the outcome the worker recorded, so the stream is
+charged for its tokens and kept; without an outcome it is refunded in full. A text-only stream's
+row is removed in the transaction that settles it, and a dead one is refunded in full.
 """
 
 import asyncio
 import json
 import logging
 import math
-from typing import AsyncIterator, Callable, Optional
+from typing import AsyncIterator, Optional
 
 from fastapi import HTTPException
 from fastapi.concurrency import run_in_threadpool
@@ -42,7 +47,7 @@ from services.credit_service import (
     settle_inference_uncommitted,
 )
 from services.generation_control import request_stop
-from services.runs import store
+from services.runs import captures, outcomes, store
 
 logger = logging.getLogger(__name__)
 
@@ -69,11 +74,17 @@ def _in_background(coro) -> asyncio.Task:
     return task
 
 
-def charge_up_front(db: Session, user_id: int, model_id: str, prompt: str, max_tokens: int) -> tuple[float, str]:
+def charge_up_front(
+    db: Session, user_id: int, model_id: str, prompt: str, max_tokens: int, capture: Optional[dict] = None,
+) -> tuple[float, str]:
     """
     Charge a streaming generation for max_tokens before it starts (settled to the tokens it
     actually uses when the stream ends), and write the pending row that lets the charge be
-    refunded if this process dies first, in one transaction.
+    settled or refunded if this process dies first, in one transaction.
+
+    Args:
+        capture: For a generation whose capture will be stored, what its row holds from the
+            start (captures.plan); the row's ID is then the ID the generation is read by
 
     Returns:
         (the amount charged in USD, the pending row's ID, for billed_generation_stream)
@@ -91,7 +102,7 @@ def charge_up_front(db: Session, user_id: int, model_id: str, prompt: str, max_t
             f"Inference ({model_id}): {prompt_tokens} input + {max_tokens} output tokens",
         )
         charged_usd = -float(transaction.amount_usd)
-        hold_id = store.open_stream(db, user_id, model_id, charged_usd)
+        hold_id = store.open_stream(db, user_id, model_id, charged_usd, capture=capture)
         db.commit()
     except InsufficientBalanceError:
         db.rollback()
@@ -141,6 +152,29 @@ async def _settle_or_keep_charge(user_id: int, charged_usd: float, actual_usd: f
     return refunded
 
 
+def _finalize(job: captures.Job, outcome: dict, charged_usd: float, description: str) -> tuple[Optional[dict], Optional[str]]:
+    """
+    Turn the generation's pending row into its stored capture and settle its charge, in one
+    transaction of a session of its own. Returns (what finalize_generation returned, None), or
+    (None, what the row's status is) when the row was no longer pending: the sweeper took the
+    stream for dead, and settled it from the worker's outcome ("stored") or refunded it ("failed").
+    """
+    db = SessionLocal()
+    try:
+        done = store.finalize_generation(db, job.run_id, outcome, charged_usd=charged_usd, description=description)
+        if done is None:
+            status = store.stream_status(db, job.run_id)
+            db.rollback()
+            return None, status
+        db.commit()
+        return done, None
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
 def _beat(hold_id: str) -> None:
     db = SessionLocal()
     try:
@@ -149,7 +183,7 @@ def _beat(hold_id: str) -> None:
         db.close()
 
 
-async def _keep_alive(hold_id: str) -> None:
+async def keep_alive(hold_id: str) -> None:
     """While the stream's task lives, keep its pending row out of the sweeper's reach."""
     while True:
         await asyncio.sleep(store.STREAM_HEARTBEAT_SECONDS)
@@ -172,20 +206,23 @@ async def _run_generation(
     user_id: int,
     model_id: str,
     charged_usd: float,
-    finalize: Optional[Callable[[dict], dict]],
     hold_id: Optional[str] = None,
+    capture: Optional[captures.Job] = None,
 ) -> None:
     """
     Consume a generation, putting its SSE events on `events` and settling its charge.
 
     Ends with a "done" or "error" event.
     """
-    alive = _in_background(_keep_alive(hold_id)) if hold_id is not None else None
+    alive = _in_background(keep_alive(hold_id)) if hold_id is not None else None
     try:
-        await _consume(chunks, events, user_id, model_id, charged_usd, finalize, hold_id)
+        await _consume(chunks, events, user_id, model_id, charged_usd, hold_id, capture)
     finally:
         if alive is not None:
             alive.cancel()
+        if capture is not None:
+            # Settled one way or the other: the worker's record of it has done its work
+            _in_background(outcomes.forget(capture.run_id))
 
 
 async def _consume(
@@ -194,10 +231,11 @@ async def _consume(
     user_id: int,
     model_id: str,
     charged_usd: float,
-    finalize: Optional[Callable[[dict], dict]],
     hold_id: Optional[str],
+    capture: Optional[captures.Job],
 ) -> None:
     result = None
+    kept = captures.Kept()
     try:
         async for chunk in chunks:
             if isinstance(chunk, str):
@@ -217,19 +255,24 @@ async def _consume(
             else:
                 result = chunk
 
-        extra = await run_in_threadpool(finalize, result) if finalize and result is not None else {}
+        if capture is not None and result is not None:
+            # The capture's parts in the store before its row says so (never raises)
+            kept = await captures.keep(capture, result)
 
     except Exception as e:
         logger.exception("Streaming generation failed")
         refunded = await _settle_or_keep_charge(
             user_id, charged_usd, 0.0, f"Inference ({model_id}) failed: charge refunded", hold_id,
         )
+        if capture is not None:
+            # Whatever the worker wrote before it failed
+            _in_background(store.delete_prefix(user_id, capture.run_id))
         # Activation limits say how many tokens fit, which the user needs to know
         message = str(e) if isinstance(e, ActivationLimitError) else safe_detail(e, "Generation failed")
         events.put_nowait({"type": "error", "message": message, "refunded_usd": round(refunded, 4)})
         return
 
-    done = {"type": "done", "charged": True, **extra}
+    done = {"type": "done", "charged": True}
     if result is None:
         logger.warning("Stream for %s ended without token counts; keeping the charge for max_tokens", model_id)
         # Nothing to settle to, but the stream is over: its pending row goes
@@ -239,15 +282,47 @@ async def _consume(
         actual_usd = calculate_inference_cost(prompt_tokens, generated_tokens, model_id=model_id)
         finish_reason = result.get("finish_reason")
         stopped = " (stopped)" if finish_reason == FINISH_STOP else ""
-        refunded = await _settle_or_keep_charge(
-            user_id, charged_usd, actual_usd,
-            f"Inference ({model_id}) settled{stopped}: {prompt_tokens} input + {generated_tokens} output tokens", hold_id,
-        )
+        description = f"Inference ({model_id}) settled{stopped}: {prompt_tokens} input + {generated_tokens} output tokens"
+        if kept.outcome is not None:
+            refunded, stored = await _finalize_or_keep_charge(capture, kept.outcome, charged_usd, actual_usd, description)
+        else:
+            refunded = await _settle_or_keep_charge(user_id, charged_usd, actual_usd, description, hold_id)
+            stored = {"kept": False, "reason": kept.reason or "error"} if kept.captured or kept.reason else None
         charged_usd -= refunded
         done.update(prompt_tokens=prompt_tokens, generated_tokens=generated_tokens, finish_reason=finish_reason)
+        if capture is not None:
+            # The ID its views are read by: its run when it was kept, and for a few hours this
+            # process's memory when it couldn't be
+            readable = stored is not None and (stored["kept"] or kept.captured)
+            done["activation_id"] = capture.run_id if readable else None
+            if stored is not None:
+                done["stored"] = stored
     done["charged_usd"] = round(charged_usd, 4)
 
     events.put_nowait(done)
+
+
+async def _finalize_or_keep_charge(
+    job: captures.Job, outcome: dict, charged_usd: float, actual_usd: float, description: str,
+) -> tuple[float, dict]:
+    """
+    Store the capture and settle the charge off the event loop; returns (what was refunded,
+    what the response says of the storing). If that fails, the up-front charge and the pending
+    row stand, and the sweeper settles the stream from the worker's outcome or refunds it.
+    """
+    try:
+        done, status = await run_in_threadpool(_finalize, job, outcome, charged_usd, description)
+    except Exception:
+        logger.exception("Failed to store and settle generation %s of user %s", job.run_id, job.user_id)
+        return 0.0, {"kept": False, "reason": "error"}
+    if done is not None:
+        return done["refunded"], done["stored"]
+    if status == "stored":
+        # The sweeper took the stream for dead and settled it from the worker's outcome
+        logger.warning("Generation %s of user %s had already been settled as interrupted", job.run_id, job.user_id)
+        return charged_usd - actual_usd, {"kept": True, "run_id": job.run_id}
+    logger.warning("Generation %s of user %s had already been refunded as interrupted", job.run_id, job.user_id)
+    return charged_usd, {"kept": False, "reason": "error"}
 
 
 async def billed_generation_stream(
@@ -257,8 +332,8 @@ async def billed_generation_stream(
     model_id: str,
     charged_usd: float,
     generation_id: str,
-    finalize: Optional[Callable[[dict], dict]] = None,
     hold_id: Optional[str] = None,
+    capture: Optional[captures.Job] = None,
 ) -> AsyncIterator[bytes]:
     """
     SSE events for a generation stream that was charged `charged_usd` up front.
@@ -273,12 +348,12 @@ async def billed_generation_stream(
             a dict of its result with the real token counts ({"prompt_tokens", "generated_tokens"}) and
             "finish_reason"
         generation_id: ID the generation is stopped by (with user_id)
-        finalize: Run (in a thread) on the result before settling; returns fields to add to
-            the "done" event. If it raises, the request fails and is refunded.
-        hold_id: The pending row charge_up_front wrote with the charge (removed when it settles)
+        hold_id: The pending row charge_up_front wrote with the charge
+        capture: For a generation whose capture is stored (captures.job, for the same row):
+            the "done" event then carries its "activation_id" and "stored"
     """
     events: asyncio.Queue = asyncio.Queue()
-    generation = _in_background(_run_generation(chunks, events, user_id, model_id, charged_usd, finalize, hold_id))
+    generation = _in_background(_run_generation(chunks, events, user_id, model_id, charged_usd, hold_id, capture))
     try:
         yield _event({"type": "start", "prompt": prompt, "generation_id": generation_id})
         while True:

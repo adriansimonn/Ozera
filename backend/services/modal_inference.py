@@ -69,6 +69,13 @@ SCALEDOWN_WINDOW_SECONDS = {
 STOP_SIGNALS_DICT_NAME = "ozera-generation-stops"
 stop_signals = modal.Dict.from_name(STOP_SIGNALS_DICT_NAME, create_if_missing=True)
 
+# What a finished generation leaves under its run ID, for the backend to settle it by if the
+# process that asked for it has died (a Modal call runs to its end whoever is listening): its
+# token counts, why it ended, and whether its capture is in the store (core.runs.capture.outcome).
+# The backend reads it in services/runs/outcomes.py. Entries expire after 7 days without reads or writes.
+RUN_OUTCOMES_DICT_NAME = "ozera-run-outcomes"
+run_outcomes = modal.Dict.from_name(RUN_OUTCOMES_DICT_NAME, create_if_missing=True)
+
 # Base model paths in volume
 BASE_MODEL_PATHS = {
     "nano": "/models/base/ozera-nano/model.pt",
@@ -636,11 +643,17 @@ class _InferenceWorker:
         version: Optional[str] = None,
         stop_at_eos: bool = False,
         fit_to_limit: bool = False,
+        capture: Optional[dict] = None,
     ) -> dict:
-        """Generate text and return activations for visualization (Ozera or open-source)."""
+        """
+        Generate text and return activations for visualization (Ozera or open-source).
+
+        With capture (core.runs.capture), the activations are packed for the store and written
+        to it, and the result carries "capture" in place of "activations".
+        """
         for item in self._generate_with_activations(
             model_id, prompt, max_tokens, temperature, top_k, top_p, owner_id, version,
-            stop_at_eos, fit_to_limit, stop_key=None,
+            stop_at_eos, fit_to_limit, stop_key=None, capture=capture,
         ):
             if isinstance(item, dict) and "event" not in item:
                 return item
@@ -661,6 +674,7 @@ class _InferenceWorker:
         fit_to_limit: bool = False,
         stop_key: Optional[str] = None,
         probe: Optional[dict] = None,
+        capture: Optional[dict] = None,
     ) -> Iterator[str | dict]:
         """
         Generate text with activation capture, streaming the text as it's generated.
@@ -673,7 +687,7 @@ class _InferenceWorker:
         """
         yield from self._generate_with_activations(
             model_id, prompt, max_tokens, temperature, top_k, top_p, owner_id, version,
-            stop_at_eos, fit_to_limit, stop_key, probe,
+            stop_at_eos, fit_to_limit, stop_key, probe, capture,
         )
 
     def _generate_with_activations(
@@ -690,6 +704,7 @@ class _InferenceWorker:
         fit_to_limit: bool,
         stop_key: Optional[str],
         probe: Optional[dict] = None,
+        capture: Optional[dict] = None,
     ) -> Iterator[str | dict]:
         """
         Generate with activation capture: yields text chunks, {"event": "generated"}, then
@@ -699,7 +714,21 @@ class _InferenceWorker:
         generates exactly max_tokens. With fit_to_limit, max_tokens is lowered to what can
         be visualized (the context window for Ozera models, the capture limit for open-source
         ones) instead of the request being refused.
+
+        With capture ({"format", "run", "sink", ...}, see core.runs.capture) the capture is
+        packed for the store: attention at half precision, the generation flow's slice, the
+        top-k logits and the readouts, without the hidden states nothing reads. Its parts are
+        written to the sink, what happened is recorded under the run ID, and the result
+        carries "capture" in place of "activations". Without it the result is the inline
+        payload it always was, so a backend from before stored captures keeps working.
         """
+        from core.runs import capture as run_capture
+
+        packing = run_capture.wanted(capture)
+        settings = {
+            "temperature": temperature, "top_k": top_k, "top_p": top_p,
+            "max_tokens": max_tokens, "stop_at_eos": stop_at_eos,
+        }
         should_stop = _StopWatcher(stop_key)
         monitor = self._probe_monitor(model_id, probe)
         try:
@@ -720,6 +749,7 @@ class _InferenceWorker:
                             should_stop=should_stop,
                             streamer=streamer,
                             fit_to_capture_limit=fit_to_limit,
+                            pack=packing,
                         )
 
                 for item in _stream_open_source(run, loader.tokenizer, skip_special_tokens=stop_at_eos):
@@ -730,6 +760,8 @@ class _InferenceWorker:
                         item["top_k"] = top_k
                         item["top_p"] = top_p
                         item["temperature"] = temperature
+                        if packing:
+                            self._deliver_capture(item, capture, settings, monitor)
                     yield item
                 return
 
@@ -769,6 +801,8 @@ class _InferenceWorker:
             }
             if stream.finish_reason == FINISH_STOP and len(token_list) == len(prompt_ids):
                 # Stopped before generating anything: nothing to capture
+                if packing:
+                    self._deliver_capture(result, capture, settings, monitor)
                 yield result
                 return
 
@@ -781,6 +815,15 @@ class _InferenceWorker:
                 )
             if monitor is not None:
                 yield from monitor.take_events()
+
+            if packing:
+                result["tokens"] = token_list
+                result["decoded_tokens"] = [self._tokenizer.decode([t]) for t in token_list]
+                result["capture"] = run_capture.pack_ozera(model, self._tokenizer, activations, token_list, result)
+                del activations
+                self._deliver_capture(result, capture, settings, monitor)
+                yield result
+                return
 
             # Extract logits for top-K computation before serializing other activations
             logits_tensor = activations.pop("logits", None)
@@ -804,6 +847,32 @@ class _InferenceWorker:
             yield result
         finally:
             should_stop.close()
+
+    @staticmethod
+    def _deliver_capture(result: dict, capture: dict, settings: dict, monitor) -> None:
+        """
+        Finish a generation that was asked for a stored capture: seal the packed capture in
+        the result (none if it was stopped before generating anything), hand its parts to
+        their sink, and record the outcome under the run ID before the result goes back.
+        """
+        from core.runs import capture as run_capture
+
+        packed = result.pop("capture", None)
+        delivered = None
+        if packed is not None:
+            parts = run_capture.seal(
+                packed, model=result.get("model"), metadata=settings,
+                probe=monitor.trace() if monitor is not None else None,
+            )
+            delivered = run_capture.deliver(parts, capture)
+            result["capture"] = delivered
+        run_id = capture.get("run")
+        if run_id:
+            try:
+                run_outcomes.put(run_id, run_capture.outcome(result, delivered))
+            except Exception as e:
+                # The backend that is listening settles from the result itself
+                print(f"Couldn't record the outcome of run {run_id}: {e}")
 
     def _serialize_value(self, value):
         """Recursively encode tensors in a value for transport (see core.tensor_codec)."""
@@ -1034,182 +1103,6 @@ class _InferenceWorker:
                 engine.delete_captured_activations(captured.id)
 
         # Convert to serializable format
-        return {
-            "baseline_output": result.baseline_output,
-            "patched_output": result.patched_output,
-            "baseline_tokens": result.baseline_tokens,
-            "patched_tokens": result.patched_tokens,
-            "baseline_decoded": result.baseline_decoded,
-            "patched_decoded": result.patched_decoded,
-            "source_activation_id": result.source_activation_id if result.source_activation_id else "",
-            "patches_applied": [p.to_dict() for p in result.patches_applied],
-            "effect_summary": result.effect_summary,
-        }
-
-    @modal.method()
-    def capture_activations(
-        self,
-        model_id: str,
-        prompt: str,
-        owner_id: Optional[int] = None,
-        version: Optional[str] = None,
-    ) -> dict:
-        """
-        Capture activations from a forward pass.
-
-        Args:
-            model_id: Model ID (Ozera or open-source)
-            prompt: Prompt to capture activations from
-
-        Returns:
-            Dict with activation metadata and serialized activations
-        """
-        import torch
-        from core.patching import get_patching_engine
-
-        engine = get_patching_engine()
-
-        if self._is_open_source_model(model_id):
-            loader = self._get_open_source_loader(model_id)
-            with loader.lock:
-                captured = engine.capture_source_activations(
-                    prompt=prompt,
-                    model_loader=loader,
-                    model_type="open_source",
-                    model_id=model_id,
-                )
-        else:
-            # Ozera model
-            model, config = self._get_model(model_id, owner_id, version)
-            captured = engine.capture_source_activations(
-                prompt=prompt,
-                model_loader=model,
-                model_type="ozera",
-                model_id=model_id,
-                tokenizer=self._tokenizer,
-            )
-
-        # The backend keeps the capture; drop the worker's copy (GPU tensors) once encoded
-        try:
-            # Serialize activations for transfer (compact raw bytes)
-            serialized_activations = {}
-            for key, tensor in captured.activations.items():
-                serialized_activations[key] = self._serialize_value(tensor)
-        finally:
-            engine.delete_captured_activations(captured.id)
-
-        return {
-            "id": captured.id,
-            "prompt": captured.prompt,
-            "tokens": captured.tokens,
-            "decoded_tokens": captured.decoded_tokens,
-            "model_type": captured.model_type,
-            "model_id": captured.model_id,
-            "num_layers": captured.num_layers,
-            "activations": serialized_activations,
-        }
-
-    @modal.method()
-    def run_patching_with_activations(
-        self,
-        model_id: str,
-        target_prompt: str,
-        patches: list[dict],
-        source_activations: dict,
-        max_tokens: int = 50,
-        temperature: float = 0.0,
-        owner_id: Optional[int] = None,
-        version: Optional[str] = None,
-    ) -> dict:
-        """
-        Run patching experiment using provided source activations.
-
-        Args:
-            model_id: Model ID (Ozera or open-source)
-            target_prompt: Prompt to run generation on
-            patches: List of patch configurations
-            source_activations: Pre-captured source activations (serialized)
-            max_tokens: Maximum tokens to generate
-            temperature: Sampling temperature
-
-        Returns:
-            Dict with baseline and patched outputs
-        """
-        import torch
-        from core.patching import get_patching_engine, PatchConfig, CapturedActivations
-        from core.tensor_codec import is_tensor_entry, to_float32
-
-        engine = get_patching_engine()
-
-        # Reconstruct activations from serialized data
-        reconstructed_activations = {}
-        for key, value in source_activations['activations'].items():
-            if is_tensor_entry(value):
-                reconstructed_activations[key] = torch.tensor(to_float32(value))
-            elif isinstance(value, list):
-                reconstructed_activations[key] = torch.tensor(value)
-            else:
-                reconstructed_activations[key] = value
-
-        # Create CapturedActivations object and register it
-        captured = CapturedActivations(
-            id=source_activations['id'],
-            prompt=source_activations['prompt'],
-            tokens=source_activations['tokens'],
-            decoded_tokens=source_activations['decoded_tokens'],
-            activations=reconstructed_activations,
-            model_type=source_activations['model_type'],
-            model_id=source_activations['model_id'],
-            num_layers=source_activations['num_layers'],
-        )
-
-        # Register in engine's cache
-        engine._captured_activations[captured.id] = captured
-
-        # Convert patch dicts to PatchConfig objects
-        patch_configs = [
-            PatchConfig(
-                layer=p['layer'],
-                patch_type=p['patch_type'],
-                positions=p.get('positions'),
-                heads=p.get('heads'),
-                neurons=p.get('neurons'),
-                blend_factor=p.get('blend_factor', 1.0),
-                intervention_type=p.get('intervention_type', 'patch'),
-            )
-            for p in patches
-        ]
-
-        try:
-            if self._is_open_source_model(model_id):
-                loader = self._get_open_source_loader(model_id)
-                with loader.lock:
-                    result = engine.run_patched_generation(
-                        target_prompt=target_prompt,
-                        source_activation_id=captured.id,
-                        patches=patch_configs,
-                        model_loader=loader,
-                        model_type="open_source",
-                        max_new_tokens=max_tokens,
-                        temperature=temperature,
-                    )
-            else:
-                # Ozera model
-                model, config = self._get_model(model_id, owner_id, version)
-                result = engine.run_patched_generation(
-                    target_prompt=target_prompt,
-                    source_activation_id=captured.id,
-                    patches=patch_configs,
-                    model_loader=model,
-                    model_type="ozera",
-                    tokenizer=self._tokenizer,
-                    max_new_tokens=max_tokens,
-                    temperature=temperature,
-                )
-        finally:
-            # Clean up cached activations, also when the experiment fails
-            engine.delete_captured_activations(captured.id)
-
         return {
             "baseline_output": result.baseline_output,
             "patched_output": result.patched_output,

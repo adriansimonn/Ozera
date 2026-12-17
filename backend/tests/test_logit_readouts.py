@@ -159,34 +159,42 @@ def test_frozen_norms():
         frozen_norm(torch.nn.Tanh())
 
 
-def test_readouts_are_stored_and_served(ozera):
-    from inference.activation_store import ActivationStore
+def _stored(ozera, prompt_tokens: int = 20):
+    """The fixture's capture as the store keeps it and reads it back (core.runs, services/runs/captures.py), with no database."""
+    from core.runs import capture as run_capture, codec
+    from services.runs.captures import Capture
 
     model, tokens, _, activations, _, _ = ozera
-    readouts = ozera_readouts(model, _Tokenizer(), activations, activations["logits"], tokens)
-    assert set(readouts) == {"logit_lens", "logit_attribution"}
+    result = {
+        "prompt": "prompt", "model": "nano", "text": "", "tokens": tokens, "decoded_tokens": [f"<{t}>" for t in tokens],
+        "prompt_tokens": prompt_tokens, "generated_tokens": len(tokens) - prompt_tokens, "total_tokens": len(tokens),
+    }
+    parts = run_capture.seal(run_capture.pack_ozera(model, _Tokenizer(), activations, tokens, result))
+    attention = {name: data for name, data in parts.items() if name != codec.CORE}
+    return Capture("capture-1", {"id": "capture-1"}, codec.unpack_core(parts[codec.CORE]), {}, held=attention)
 
-    store = ActivationStore()
-    activation_id = store.store_activations({**activations, **readouts}, tokens, "prompt", "nano", user_id=1)
 
-    info = store.get_activation_summary(activation_id, 1)["tensor_info"]
+def test_readouts_are_stored_and_served(ozera):
+    _, tokens, _, _, _, _ = ozera
+    stored = _stored(ozera)
+
+    info = stored.summary()["tensor_info"]
     assert info["logit_lens"] == {"seq_len": len(tokens), "rows": 4, "k": 5}
     assert info["logit_attribution"] == {"seq_len": len(tokens), "num_layers": 3, "num_heads": 4}
 
     for name in ("logit_lens", "logit_attribution"):
-        served = store.get_tensor_activation(activation_id, name, 1)
+        served = stored.tensor(name)
         json.dumps(served, allow_nan=False)  # No raw bytes or NaNs reach the client
         assert served["data"]["seq_len"] == len(tokens)
-        assert store.get_tensor_activation(activation_id, name, 2) is None, "other users' don't exist"
-    json.dumps(store.get_activations(activation_id, 1), allow_nan=False)
+    json.dumps(stored.summary(), allow_nan=False)
 
-    lens = store.get_readout(activation_id, "logit_lens", 1)
+    lens = stored.readout("logit_lens")
     assert lens["top_ids"].shape == (4, len(tokens), 5)
     # Every token the lens names has its text
     assert {str(int(i)) for i in lens["top_ids"].reshape(-1)} | {str(i) for i in lens["target_ids"]} <= set(lens["tokens"])
-    assert store.get_readout(activation_id, "top_k_logits", 1) is None
+    assert stored.readout("top_k_logits") is None
 
-    attribution = store.get_readout(activation_id, "logit_attribution", 1)
+    attribution = stored.readout("logit_attribution")
     total = attribution["embed"] + attribution["attn"].sum(axis=1) + attribution["mlp"].sum(axis=1) + attribution["bias"]
     assert abs(total - attribution["logit"]).max() < 1e-4
 
@@ -195,16 +203,15 @@ def test_the_assistant_reads_both_where_the_model_generated(ozera):
     import asyncio
     from types import SimpleNamespace
 
-    from inference.activation_store import get_activation_store
     from services.assistant_tools import DIRECT_PARTS, get_activation
+    from services.runs import cache
 
     model, tokens, _, activations, lens_model, capture = ozera
-    readouts = ozera_readouts(model, _Tokenizer(), activations, activations["logits"], tokens)
     prompt_tokens = 20
-    activation_id = get_activation_store().store_activations(
-        {**activations, **readouts}, tokens, "prompt", "nano", user_id=901,
-        metadata={"prompt_tokens": prompt_tokens, "decoded_tokens": [f"<{t}>" for t in tokens]},
-    )
+    stored = _stored(ozera, prompt_tokens)
+    # Held in memory under its ID, as a capture the store couldn't keep is: read without a database
+    activation_id = "capture-901"
+    cache.put(cache.Entry(901, activation_id, "generation", None, {"core": stored.core, "parts": stored.held}, {}, {"id": activation_id}, kept=False, size=1 << 20))
     outcome = asyncio.run(get_activation(None, SimpleNamespace(id=901), None, {"activation_id": activation_id}))
     predictions = outcome.content["predictions"]
     assert len(predictions) == len(tokens)

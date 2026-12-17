@@ -19,7 +19,6 @@ import json
 
 logger = logging.getLogger(__name__)
 
-from core.activation_limits import ActivationLimitError
 from core.open_source import OPEN_SOURCE_MODELS, ModelFamily
 from middleware.auth_middleware import get_current_user, require_admin
 from middleware.rate_limit import limiter
@@ -33,13 +32,10 @@ from services.credit_service import (
     min_gpu_request_charge,
     InsufficientBalanceError,
 )
-from inference.activation_store import get_activation_store
 from api.streaming import SSE_HEADERS, billed_generation_stream, charge_up_front
 from services.generation_control import GENERATION_ID_PATTERN, new_generation_id, stop_key
 
 router = APIRouter(prefix="/open-source", tags=["Open Source Models"])
-
-activation_store = get_activation_store()
 
 
 # Request/Response Models
@@ -485,95 +481,6 @@ async def generate_stream(
         media_type="text/event-stream; charset=utf-8",
         headers=SSE_HEADERS,
     )
-
-
-@router.post("/generate/with-activations")
-@limiter.limit("10/minute")
-async def generate_with_activations(
-    request: Request,
-    body: GenerateRequest,
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    """
-    Generate text and capture activations for interpretability visualization.
-
-    Returns an activation_id that can be used to retrieve full activation data.
-    Requires authentication and charges user credits.
-    """
-    if body.model not in OPEN_SOURCE_MODELS:
-        raise HTTPException(status_code=404, detail=f"Unknown model: {body.model}")
-
-    # Check credits (with model-size-based pricing)
-    estimated_cost = calculate_inference_cost(
-        prompt_tokens=len(body.prompt.split()) * 2,
-        generated_tokens=body.max_tokens,
-        model_id=body.model,
-    )
-    if not check_sufficient_balance(db, current_user.id, estimated_cost):
-        raise HTTPException(
-            status_code=402,
-            detail="Insufficient credits. Please add more credits to continue."
-        )
-
-    try:
-        worker = _get_inference_worker(body.model)
-        result = await worker().generate_with_activations.remote.aio(
-            model_id=body.model,
-            prompt=body.prompt,
-            max_tokens=body.max_tokens,
-            temperature=body.temperature,
-            top_k=body.top_k,
-            top_p=body.top_p,
-            stop_at_eos=body.stop_at_eos,
-            fit_to_limit=body.stop_at_eos,
-        )
-
-        # Store activations and return ID
-        if 'activations' in result:
-            activation_id = activation_store.store_activations(
-                user_id=current_user.id,
-                activations=result['activations'],
-                tokens=result.get('tokens', []),
-                prompt=result['prompt'],
-                model_name=result.get('model', body.model),
-                metadata={
-                    'temperature': result.get('temperature'),
-                    'top_k': result.get('top_k'),
-                    'top_p': result.get('top_p'),
-                    'prompt_tokens': result.get('prompt_tokens'),
-                    'generated_tokens': result.get('generated_tokens'),
-                    'total_tokens': result.get('total_tokens'),
-                    'generated_text': result.get('text'),
-                    'decoded_tokens': result.get('decoded_tokens', []),
-                    'model_family': OPEN_SOURCE_MODELS[body.model].family.value,
-                }
-            )
-            result['activation_id'] = activation_id
-            del result['activations']  # Don't send large activations inline
-
-        # Charge user — fail if charge fails
-        charge_inference(
-            db=db,
-            user_id=current_user.id,
-            prompt_tokens=result.get('prompt_tokens', 0),
-            generated_tokens=result.get('generated_tokens', 0),
-            model_name=body.model,
-        )
-        result['charged'] = True
-
-        return result
-
-    except InsufficientBalanceError:
-        raise HTTPException(status_code=402, detail="Insufficient credits.")
-    except ActivationLimitError as e:
-        # Too many tokens to visualize on this model; the message says how many fit
-        raise HTTPException(status_code=400, detail=str(e))
-    except HTTPException:
-        raise
-    except Exception:
-        logger.exception("Unhandled error")
-        raise HTTPException(status_code=500, detail="Generation failed")
 
 
 class DecodeTokensRequest(BaseModel):

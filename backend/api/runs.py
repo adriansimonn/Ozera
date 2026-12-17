@@ -21,6 +21,7 @@ from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
+from core.runs import codec
 from db import get_db
 from middleware.auth_middleware import get_current_user
 from middleware.rate_limit import limiter
@@ -49,7 +50,8 @@ class DeleteRequest(BaseModel):
     unsaved: bool = Field(default=False, description="Delete every run that isn't saved")
 
 
-def _gone(e: store.RunGone) -> JSONResponse:
+def gone(e: store.RunGone) -> JSONResponse:
+    """410 for a run whose result (or one part of it) is gone, with its record: `detail` a string, `code` which case."""
     if e.code == "expired":
         at = e.info.get("expires_at")
         try:
@@ -57,9 +59,14 @@ def _gone(e: store.RunGone) -> JSONResponse:
             detail = f"Expired {when.day} {when:%b}"
         except (AttributeError, ValueError):
             detail = "Expired"
+    elif e.code == "part_dropped":
+        detail = "Attention not kept"
     else:
         detail = "This run's result is missing"
     return JSONResponse(status_code=410, content={"detail": detail, "code": e.code, "run": e.info})
+
+
+_gone = gone
 
 
 @router.get("")
@@ -129,7 +136,8 @@ async def get_part(
     db: Session = Depends(get_db),
 ):
     """
-    A part's stored bytes (gzipped JSON, sent as such): `result`, or an input blob `in-<sha256>`.
+    A part's stored bytes (gzipped, sent as such): `result`, an input blob `in-<sha256>`, or a
+    stored generation's `core` and `attn-NNN` (a layer's attention, binary: core/runs/codec.py).
     Counted against the account's daily allowance of reads through the backend (429 with code
     read_limit once it is used up).
     """
@@ -154,7 +162,8 @@ async def get_part(
             return JSONResponse(status_code=410, content={"detail": "This run's result is missing", "code": "lost"})
     return Response(
         content=data,
-        media_type="application/json",
+        # A capture's attention parts are binary (core/runs/codec.py); every other part is JSON
+        media_type=codec.ATTENTION_TYPE if codec.attention_layer(name) is not None else "application/json",
         headers={"Content-Encoding": "gzip", "Cache-Control": CACHE_CONTROL, "Vary": "Accept-Encoding"},
     )
 

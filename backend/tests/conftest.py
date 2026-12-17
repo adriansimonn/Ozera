@@ -37,3 +37,22 @@ def blobs():
     yield store
     blobstore.set_blobstore(None)
     cache.clear()
+
+
+@pytest.fixture(autouse=True)
+def worker_outcomes(monkeypatch):
+    """
+    What a GPU worker records of a finished generation stays in this process: the worker's own
+    methods, run on the CPU by a test, would otherwise write to the deployed Modal Dict.
+    """
+    from services.runs import outcomes
+
+    outcomes.clear()
+    try:
+        import services.modal_inference as mi
+    except Exception:
+        yield outcomes
+    else:
+        monkeypatch.setattr(mi, "run_outcomes", outcomes.LocalRecord())
+        yield outcomes
+    outcomes.clear()

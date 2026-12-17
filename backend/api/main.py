@@ -28,7 +28,6 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 logger = logging.getLogger(__name__)
 
 from inference import ModelLoader
-from inference.activation_store import TENSOR_NAMES, get_activation_store
 from services.inference_router import get_inference_router
 from services.custom_models import list_custom_model_names, resolve_model
 from services.model_specs import model_specs
@@ -41,11 +40,13 @@ from services.credit_service import (
     calculate_inference_cost,
     charge_flat,
     charge_inference,
+    charge_uncommitted,
     min_gpu_request_charge,
     check_sufficient_balance,
     get_credit_balance,
     InsufficientBalanceError,
 )
+from services.runs import captures, store as run_store
 from api.datasets import router as datasets_router
 from api.training import router as training_router
 from api.auth import router as auth_router
@@ -64,8 +65,8 @@ from api.geometry import router as geometry_router
 from api.autointerp import router as autointerp_router
 from api.settings import router as settings_router
 from api.assistant import router as assistant_router
-from api.runs import router as runs_router
-from api.streaming import SSE_HEADERS, billed_generation_stream, charge_up_front
+from api.runs import gone as run_gone, router as runs_router
+from api.streaming import SSE_HEADERS, billed_generation_stream, charge_up_front, keep_alive
 from services.generation_control import GENERATION_ID_PATTERN, new_generation_id, request_stop, stop_key
 from middleware.auth_middleware import get_current_user
 from middleware.rate_limit import limiter, rate_limit_exceeded_handler
@@ -167,7 +168,6 @@ app.add_middleware(NoIndexMiddleware)
 BACKEND_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MODELS_DIR = os.path.join(BACKEND_DIR, "models")
 model_loader = ModelLoader(models_dir=MODELS_DIR)
-activation_store = get_activation_store()
 
 # Inference router for local/Modal routing
 inference_router = get_inference_router(models_dir=MODELS_DIR)
@@ -480,15 +480,18 @@ async def prepare_model(
         raise HTTPException(status_code=500, detail="Failed to prepare model")
 
 
-def _charge_before_streaming(db: Session, user_id: int, body: GenerateRequest) -> tuple[float, str]:
+def _charge_before_streaming(db: Session, user_id: int, body: GenerateRequest, capture: Optional[dict] = None) -> tuple[float, str]:
     """
     Charge a streaming generation for max_tokens before it starts (settled to the tokens it
     actually uses when the stream ends, see api/streaming.py).
 
+    Args:
+        capture: For a generation whose capture will be stored, what its row holds from the start (captures.plan)
+
     Returns:
         (the amount charged in USD, the pending row that goes with it)
     """
-    return charge_up_front(db, user_id, body.model, body.prompt, body.max_tokens)
+    return charge_up_front(db, user_id, body.model, body.prompt, body.max_tokens, capture=capture)
 
 
 @app.post("/generate/stream")
@@ -578,33 +581,6 @@ async def _check_visualizable(db: Session, user_id: int, body: GenerateRequest) 
         raise HTTPException(status_code=400, detail=str(e))
 
 
-def _store_activations(result: dict, user_id: int, model_id: str) -> dict:
-    """
-    Keep a Modal worker's inline activations in the activation store, replacing them in
-    the result with their activation_id. (Local generation stores them itself.)
-    """
-    if 'activations' in result and 'activation_id' not in result:
-        result['activation_id'] = activation_store.store_activations(
-            user_id=user_id,
-            activations=result.pop('activations'),  # Don't send large activations to frontend
-            tokens=result.get('tokens', []),
-            prompt=result['prompt'],
-            model_name=result.get('model', model_id),
-            metadata={
-                'temperature': result['temperature'],
-                'top_k': result['top_k'],
-                'top_p': result['top_p'],
-                'prompt_tokens': result['prompt_tokens'],
-                'generated_tokens': result['generated_tokens'],
-                'total_tokens': result['total_tokens'],
-                'generated_text': result['text'],
-                'decoded_tokens': result.get('decoded_tokens', []),
-                'model_family': OPEN_SOURCE_MODELS[model_id].family.value if model_id in OPEN_SOURCE_MODELS else 'ozera',
-            }
-        )
-    return result
-
-
 @app.post("/generate/with-activations")
 @limiter.limit("10/minute")
 async def generate_with_activations(
@@ -616,9 +592,8 @@ async def generate_with_activations(
     """
     Generate text and capture activations for visualization.
 
-    Note: For Modal mode, activations are returned inline. For local mode,
-    an activation_id is returned for later retrieval.
-    Requires authentication and charges user credits.
+    The capture is kept in the user's account under the activation_id in the response
+    (`stored` says whether it could be). Requires authentication and charges user credits.
     """
     return await generate_with_activations_for(db, current_user, body)
 
@@ -632,10 +607,41 @@ def generation_estimate(body: GenerateRequest) -> float:
     )
 
 
+async def _capture_job(db: Session, user_id: int, body: GenerateRequest, run_id: str, plan: dict) -> captures.Job:
+    """The job for a generation whose pending row was just written (where its worker writes the capture)."""
+    try:
+        layers = (await model_specs(db, user_id, body.model)).layers
+    except FileNotFoundError:
+        layers = None
+    # Nothing is open across the generation
+    db.commit()
+    return await captures.job(user_id, run_id, body.model, plan, layers)
+
+
+async def _abandon(db: Session, user_id: int, run_id: str) -> None:
+    """A generation that is charged when it succeeds didn't: its pending row and whatever its worker wrote go."""
+    try:
+        db.rollback()
+        run_store.close_stream(db, run_id)
+        db.commit()
+    except Exception:
+        logger.exception("Couldn't remove the pending row of generation %s", run_id)
+        db.rollback()
+    await run_store.delete_prefix(user_id, run_id)
+
+
 async def generate_with_activations_for(db: Session, current_user: User, body: GenerateRequest) -> dict:
     """
     Generate with activations as the user (the /generate/with-activations route, and the
     assistant's generate tool): checked, run, stored and charged on the tokens it used.
+
+    Charged after it succeeds: its pending row holds no charge, and the charge and the stored
+    run are written in one transaction. If this process dies first, the sweeper removes the
+    row (nothing was charged, and nobody got the result).
+
+    Returns:
+        The generation's result with "activation_id" (the stored run's ID; None if it was
+        stopped before generating anything) and "stored" (whether its capture was kept)
 
     Raises:
         HTTPException: as the route reports it
@@ -650,6 +656,12 @@ async def generate_with_activations_for(db: Session, current_user: User, body: G
             detail="Insufficient credits. Please add more credits to continue."
         )
 
+    user_id = current_user.id
+    plan = captures.plan(model, body)
+    run_id = run_store.open_stream(db, user_id, body.model, None, capture=plan)
+    db.commit()
+    job = await _capture_job(db, user_id, body, run_id, plan)
+    alive = asyncio.create_task(keep_alive(run_id))
     try:
         result = await inference_router.generate_with_activations(
             model=model,
@@ -658,40 +670,64 @@ async def generate_with_activations_for(db: Session, current_user: User, body: G
             temperature=body.temperature,
             top_k=body.top_k,
             top_p=body.top_p,
-            user_id=current_user.id,
             stop_at_eos=body.stop_at_eos,
             fit_to_limit=body.stop_at_eos,
+            capture=job.spec,
         )
+        kept = await captures.keep(job, result)
 
-        # If Modal mode returned inline activations, store them locally
-        _store_activations(result, current_user.id, body.model)
-
-        # Charge user — fail if charge fails
-        charge_inference(
-            db=db,
-            user_id=current_user.id,
-            prompt_tokens=result.get('prompt_tokens', 0),
-            generated_tokens=result.get('generated_tokens', 0),
-            model_name=body.model,
-        )
+        # The charge and the stored run, in one transaction — fail if the charge fails
+        prompt_tokens, generated_tokens = result.get('prompt_tokens', 0), result.get('generated_tokens', 0)
+        cost = calculate_inference_cost(prompt_tokens, generated_tokens, model_id=body.model)
+        stored = {"kept": False, "reason": kept.reason or "error"} if kept.captured or kept.reason else None
+        try:
+            charge_uncommitted(
+                db, user_id, cost, TransactionType.INFERENCE_CHARGE,
+                f"Inference ({body.model}): {prompt_tokens} input + {generated_tokens} output tokens",
+            )
+            done = run_store.finalize_generation(db, run_id, kept.outcome, cost_usd=cost) if kept.outcome is not None else None
+            if done is not None:
+                stored = done["stored"]
+            else:
+                run_store.close_stream(db, run_id)
+                if kept.outcome is not None:
+                    # The row was taken meanwhile (this request outlived its heartbeat): charged, not kept
+                    stored = {"kept": False, "reason": "error"}
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+        if kept.outcome is not None and done is None:
+            await run_store.delete_prefix(user_id, run_id)
         result['charged'] = True
+        result['activation_id'] = run_id if stored is not None and (stored["kept"] or kept.captured) else None
+        if stored is not None:
+            result['stored'] = stored
 
         return result
 
     except InsufficientBalanceError:
+        await _abandon(db, user_id, run_id)
         raise HTTPException(status_code=402, detail="Insufficient credits.")
     except ActivationLimitError as e:
         # Too many tokens to visualize on this model; the message says how many fit
+        await _abandon(db, user_id, run_id)
         raise HTTPException(status_code=400, detail=str(e))
     except ValueError as e:
+        await _abandon(db, user_id, run_id)
         raise HTTPException(status_code=400, detail=safe_detail(e, "Invalid request"))
     except FileNotFoundError as e:
+        await _abandon(db, user_id, run_id)
         raise HTTPException(status_code=404, detail=safe_detail(e, "Resource not found"))
     except HTTPException:
+        await _abandon(db, user_id, run_id)
         raise
     except Exception:
         logger.exception("Unhandled error")
+        await _abandon(db, user_id, run_id)
         raise HTTPException(status_code=500, detail="Internal server error")
+    finally:
+        alive.cancel()
 
 
 @app.post("/generate/with-activations/stream")
@@ -706,17 +742,24 @@ async def generate_with_activations_stream(
     Generate text and capture activations for visualization, streaming the text (SSE).
 
     Events as for /generate/stream, plus a "status" event ("capturing") when generation is
-    done and activations are being captured; the "done" event carries the activation_id.
+    done and activations are being captured; the "done" event carries the activation_id, the
+    ID of the run the capture is kept as in the user's account, and "stored" (whether it could
+    be kept: a capture that couldn't is readable for a few hours all the same).
     A stopped generation is captured as far as it got (no activation_id if it was stopped
     before generating anything). With stop_at_eos, max_tokens is lowered to what the model
     can visualize instead of the request being refused. A probe_id streams a saved probe's
     scores as for /generate/stream.
-    Charged like /generate/stream: max_tokens up front, settled to the tokens used.
+    Charged like /generate/stream: max_tokens up front, settled to the tokens used. If the
+    backend restarts mid-stream, a generation whose worker finished is charged for its tokens
+    and kept; otherwise the charge is refunded.
     """
     model = resolve_model(db, current_user.id, body.model)
     await _check_visualizable(db, current_user.id, body)
     probe = await monitor_probe(db, current_user.id, body.probe_id, body.model) if body.probe_id is not None else None
-    charged_usd, hold_id = _charge_before_streaming(db, current_user.id, body)
+    user_id = current_user.id
+    plan = captures.plan(model, body)
+    charged_usd, hold_id = _charge_before_streaming(db, user_id, body, capture=plan)
+    job = await _capture_job(db, user_id, body, hold_id, plan)
 
     generation_id = body.generation_id or new_generation_id()
     chunks = inference_router.generate_with_activations_stream(
@@ -726,72 +769,79 @@ async def generate_with_activations_stream(
         temperature=body.temperature,
         top_k=body.top_k,
         top_p=body.top_p,
-        user_id=current_user.id,
         stop_at_eos=body.stop_at_eos,
         fit_to_limit=body.stop_at_eos,
-        stop_key=stop_key(current_user.id, generation_id),
+        stop_key=stop_key(user_id, generation_id),
         probe=probe,
+        capture=job.spec,
     )
-
-    def finalize(result: dict) -> dict:
-        _store_activations(result, current_user.id, body.model)
-        return {"activation_id": result.get("activation_id")}
 
     return StreamingResponse(
         billed_generation_stream(
-            chunks, body.prompt, current_user.id, body.model, charged_usd, generation_id,
-            finalize=finalize, hold_id=hold_id,
+            chunks, body.prompt, user_id, body.model, charged_usd, generation_id,
+            hold_id=hold_id, capture=job,
         ),
         media_type="text/event-stream; charset=utf-8",
         headers=SSE_HEADERS,
     )
 
 
-def _tensor_json_response(request: Request, payload) -> Response:
+def _json_bytes(payload, accepts_gzip: bool) -> tuple[bytes, bool]:
+    """(the payload as JSON, whether it was gzipped)."""
+    body = json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
+    if accepts_gzip and len(body) >= 1024:
+        return gzip.compress(body, compresslevel=1), True
+    return body, False
+
+
+async def _tensor_json_response(request: Request, payload) -> Response:
     """
     Render a JSON payload carrying activation tensors.
 
     Tensor payloads run to megabytes per layer, so they are gzip-compressed (at a fast
-    level) when the client accepts it. Endpoints using this are sync so the encoding
-    and compression run in the threadpool instead of blocking the event loop.
+    level) when the client accepts it, and encoded and compressed in a thread instead of on
+    the event loop.
     """
-    body = json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
-    if len(body) >= 1024 and "gzip" in request.headers.get("accept-encoding", ""):
-        return Response(
-            gzip.compress(body, compresslevel=1),
-            media_type="application/json",
-            headers={"Content-Encoding": "gzip", "Vary": "Accept-Encoding"},
-        )
+    body, gzipped = await asyncio.to_thread(_json_bytes, payload, "gzip" in request.headers.get("accept-encoding", ""))
+    if gzipped:
+        return Response(body, media_type="application/json", headers={"Content-Encoding": "gzip", "Vary": "Accept-Encoding"})
     return Response(body, media_type="application/json")
 
 
-@app.get("/activations/{activation_id}")
-def get_activations(
-    request: Request,
-    activation_id: str,
-    current_user: User = Depends(get_current_user),
-):
-    """Retrieve stored activations by ID. Requires authentication."""
-    activations = activation_store.get_activations(activation_id, current_user.id)
-
-    if activations is None:
-        raise HTTPException(status_code=404, detail=f"Activations not found: {activation_id}")
-
-    return _tensor_json_response(request, activations)
+async def _open_capture(db: Session, user_id: int, activation_id: str):
+    """
+    The user's stored generation, or the response that says why it can't be read: 404 for one
+    that is missing or someone else's, 410 with its record once it has expired (as /runs does).
+    """
+    try:
+        return await captures.open(db, user_id, activation_id), None
+    except run_store.RunNotFound:
+        return None, JSONResponse(status_code=404, content={"detail": f"Activations not found: {activation_id}"})
+    except run_store.RunGone as e:
+        return None, run_gone(e)
 
 
 @app.get("/activations/{activation_id}/summary")
 async def get_activation_summary(
     activation_id: str,
     current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ):
-    """Get metadata summary for activations without full tensors. Requires authentication."""
-    summary = activation_store.get_activation_summary(activation_id, current_user.id)
-
-    if summary is None:
-        raise HTTPException(status_code=404, detail=f"Activations not found: {activation_id}")
-
-    return summary
+    """
+    A stored generation without its tensors: tokens, counts, each layer's attention shape, and
+    which views it has. Also `run` (the stored run: saved or not, when it expires) and
+    `attention`: its state ("kept", "dropped" once its time has passed, or null) and each
+    layer's part, with a signed URL when the store signs one. 404 for an ID that isn't the
+    user's; 410 with its record for one that has expired.
+    """
+    capture, refused = await _open_capture(db, current_user.id, activation_id)
+    if refused is not None:
+        return refused
+    return {
+        **capture.summary(),
+        "run": capture.info,
+        "attention": {"state": capture.attention_state, "parts": capture.attention_parts()},
+    }
 
 
 @app.post("/decode-tokens")
@@ -823,36 +873,29 @@ async def decode_tokens(request: dict):
         raise HTTPException(status_code=500, detail="Error decoding tokens")
 
 
-@app.get("/activations")
-async def list_activations(
-    current_user: User = Depends(get_current_user),
-):
-    """List the user's stored activations (summaries only). Requires authentication."""
-    return activation_store.list_activations(current_user.id)
-
-
 @app.get("/activations/{activation_id}/layer/{layer_idx}")
-def get_layer_activations(
+async def get_layer_activations(
     request: Request,
     activation_id: str,
     layer_idx: int,
     current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ):
     """
-    Get activations for a specific layer (lazy loading).
-
-    This endpoint supports lazy loading of activation data by allowing
-    the frontend to fetch individual layers on-demand instead of loading
-    all layers at once.
-
-    Args:
-        activation_id: UUID of stored activations
-        layer_idx: Index of the layer to retrieve (0-indexed)
-
-    Returns:
-        Layer activation data including attention weights, hidden states, etc.
+    A layer's attention weights of a stored generation (all that is stored of a layer), as
+    JSON. The page reads a layer's part by its signed URL when the summary gives one, and
+    from here otherwise (a store that signs nothing, or a capture that couldn't be kept).
+    410 with code part_dropped once the capture's attention is no longer kept.
     """
-    result = activation_store.get_layer_activations(activation_id, layer_idx, current_user.id)
+    capture, refused = await _open_capture(db, current_user.id, activation_id)
+    if refused is not None:
+        return refused
+    try:
+        result = await capture.layer(layer_idx)
+    except captures.AttentionDropped:
+        return JSONResponse(status_code=410, content={"detail": "Attention not kept", "code": "part_dropped", "run": capture.info})
+    except run_store.RunGone as e:
+        return run_gone(e)
 
     if result is None:
         raise HTTPException(
@@ -860,66 +903,53 @@ def get_layer_activations(
             detail=f"Layer {layer_idx} not found for activation {activation_id}"
         )
 
-    return _tensor_json_response(request, result)
+    return await _tensor_json_response(request, result)
 
 
 @app.get("/activations/{activation_id}/flow")
-def get_flow_activations(
+async def get_flow_activations(
     request: Request,
     activation_id: str,
     dims: int = Query(default=10, ge=1, le=256),
     current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ):
     """
     Get the per-layer residual stream slices the generation flow visualization reads.
 
-    Returns only the first `dims` hidden dimensions of each layer's post-FFN state
-    (and of the input embeddings), with statistics of the full tensors, instead of
-    every layer's full activations.
+    Returns the first `dims` hidden dimensions (at most the 10 that are stored) of each
+    layer's post-FFN state and of the input embeddings, with statistics of the full tensors.
     """
-    result = activation_store.get_flow_activations(activation_id, dims, current_user.id)
-
-    if result is None:
-        raise HTTPException(status_code=404, detail=f"Activations not found: {activation_id}")
-
-    return _tensor_json_response(request, result)
+    capture, refused = await _open_capture(db, current_user.id, activation_id)
+    if refused is not None:
+        return refused
+    return await _tensor_json_response(request, capture.flow(dims))
 
 
 @app.get("/activations/{activation_id}/tensor/{tensor_name}")
-def get_tensor_activation(
+async def get_tensor_activation(
     request: Request,
     activation_id: str,
     tensor_name: str,
     current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ):
     """
-    Get a specific top-level tensor activation (lazy loading).
-
-    This endpoint supports lazy loading of activation data by allowing
-    the frontend to fetch specific tensors on-demand.
-
-    Args:
-        activation_id: UUID of stored activations
-        tensor_name: Name of tensor to retrieve. Valid options:
-            - token_embeddings
-            - positional_embeddings
-            - combined_embeddings
-            - final_layer_norm
-            - logits
-            - top_k_logits
-            - logit_lens (see core.lens.readouts)
-            - logit_attribution
+    What a stored generation keeps by name: top_k_logits, logit_lens (see core.lens.readouts)
+    or logit_attribution.
 
     Returns:
-        Tensor data with values, shape, and statistics (the logit readouts: a dict of them)
+        {"tensor_name", "data"}: the top-k logits, or a readout as a dict of tensors
     """
-    if tensor_name not in TENSOR_NAMES:
+    if tensor_name not in captures.TENSOR_NAMES:
         raise HTTPException(
             status_code=400,
-            detail=f"Invalid tensor name: {tensor_name}. Valid options: {list(TENSOR_NAMES)}"
+            detail=f"Invalid tensor name: {tensor_name}. Valid options: {list(captures.TENSOR_NAMES)}"
         )
-
-    result = activation_store.get_tensor_activation(activation_id, tensor_name, current_user.id)
+    capture, refused = await _open_capture(db, current_user.id, activation_id)
+    if refused is not None:
+        return refused
+    result = capture.tensor(tensor_name)
 
     if result is None:
         raise HTTPException(
@@ -927,26 +957,22 @@ def get_tensor_activation(
             detail=f"Tensor {tensor_name} not found for activation {activation_id}"
         )
 
-    return _tensor_json_response(request, result)
+    return await _tensor_json_response(request, result)
 
 
 @app.delete("/activations/{activation_id}")
 async def delete_activations(
     activation_id: str,
     current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ):
-    """
-    Delete stored activations.
+    """Delete a stored generation: its run and everything kept of it (as DELETE /runs/{id} does)."""
+    deleted = captures.forget(current_user.id, activation_id)
+    row = run_store._row(db, current_user.id, activation_id)
+    if row is not None and row.kind == "generation":
+        deleted = bool(await run_store.delete(db, current_user.id, [activation_id])) or deleted
 
-    Args:
-        activation_id: UUID of stored activations
-
-    Returns:
-        Success status
-    """
-    success = activation_store.delete_activations(activation_id, current_user.id)
-
-    if not success:
+    if not deleted:
         raise HTTPException(status_code=404, detail=f"Activations not found: {activation_id}")
 
     return {"status": "deleted", "activation_id": activation_id}

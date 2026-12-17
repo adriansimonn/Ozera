@@ -12,10 +12,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 from core.transformer.model_torch import TransformerLM
 from core.transformer.sampling import FINISH_EOS, FINISH_STOP, TextDeltas, TokenStream
 from core.activation_limits import check_fits_context
-from core.lens import ozera_readouts
 from core.probes.monitor import ProbeMonitor
+from core.runs import capture, codec
 from core.tokenizer import get_tokenizer
-from inference.activation_store import get_activation_store
 
 
 class TextGenerator:
@@ -35,7 +34,6 @@ class TextGenerator:
         self.model_name = model_name
         self.tokenizer = get_tokenizer()
         self.model.eval()
-        self.activation_store = get_activation_store()
 
     def _token_stream(
         self,
@@ -240,7 +238,6 @@ class TextGenerator:
         temperature: float = 0.8,
         top_k: Optional[int] = 40,
         top_p: Optional[float] = None,
-        user_id: Optional[int] = None,
         stop_at_eos: bool = False,
         fit_to_context: bool = False,
     ) -> Dict[str, Any]:
@@ -250,7 +247,7 @@ class TextGenerator:
         See generate_with_activations_stream; this returns only its result.
         """
         for item in self.generate_with_activations_stream(
-            prompt, max_tokens, temperature, top_k, top_p, user_id, stop_at_eos, fit_to_context,
+            prompt, max_tokens, temperature, top_k, top_p, stop_at_eos, fit_to_context,
         ):
             if isinstance(item, dict) and 'event' not in item:
                 return item
@@ -263,7 +260,6 @@ class TextGenerator:
         temperature: float = 0.8,
         top_k: Optional[int] = 40,
         top_p: Optional[float] = None,
-        user_id: Optional[int] = None,
         stop_at_eos: bool = False,
         fit_to_context: bool = False,
         should_stop: Optional[Callable[[], bool]] = None,
@@ -278,7 +274,6 @@ class TextGenerator:
             temperature: Sampling temperature
             top_k: Top-k sampling parameter
             top_p: Nucleus sampling parameter
-            user_id: User the stored activations belong to
             stop_at_eos: End at the end-of-sequence token; otherwise generate exactly max_tokens
             fit_to_context: Lower max_tokens to what fits the context window instead of
                 refusing the request
@@ -288,14 +283,16 @@ class TextGenerator:
 
         Yields:
             Text chunks, then {"event": "generated"} when the capture starts, then a dict
-            with the generated text, activation ID (none if stopped before generating
-            anything), and metadata (and with a probe, its {"event": "probe", ...} scores)
+            with the generated text, its metadata and "capture": the capture packed for the
+            store, its parts inline (core.runs.capture; none if stopped before generating
+            anything). With a probe, its {"event": "probe", ...} scores along the way.
 
         Raises:
             ActivationLimitError: the prompt plus max_tokens doesn't fit the model's context window
         """
         prompt_ids = self.tokenizer.encode(prompt)
         context_len = self.model.config.max_seq_len
+        requested_tokens = max_tokens
         if fit_to_context and len(prompt_ids) < context_len:
             max_tokens = min(max_tokens, context_len - len(prompt_ids))
         # The whole sequence has to fit the context window for the capture to match the tokens
@@ -341,31 +338,17 @@ class TextGenerator:
         if monitor is not None:
             yield from monitor.take_events()
 
-        # The logit lens and logit attribution, from the same pass
-        activations.update(ozera_readouts(self.model, self.tokenizer, activations, activations['logits'], token_list))
-
-        # Decode individual tokens for visualization
-        decoded_tokens = [self.tokenizer.decode([token_id]) for token_id in token_list]
-
-        # Store activations
-        result['activation_id'] = self.activation_store.store_activations(
-            user_id=user_id,
-            activations=activations,
-            tokens=token_list,
-            prompt=prompt,
-            model_name=self.model_name,
-            metadata={
-                'temperature': temperature,
-                'top_k': top_k,
-                'top_p': top_p,
-                'max_tokens': max_tokens,
-                'prompt_tokens': len(prompt_ids),
-                'generated_tokens': len(token_list) - len(prompt_ids),
-                'total_tokens': len(token_list),
-                'generated_text': generated_text,
-                'decoded_tokens': decoded_tokens
-            }
+        # Packed as the store keeps it (the top-k logits and the logit readouts in place of the
+        # full logits and hidden states), as a GPU worker does
+        result['tokens'] = token_list
+        result['decoded_tokens'] = [self.tokenizer.decode([token_id]) for token_id in token_list]
+        packed = capture.pack_ozera(self.model, self.tokenizer, activations, token_list, {**result, 'model': self.model_name})
+        parts = capture.seal(
+            packed,
+            metadata={'max_tokens': requested_tokens, 'stop_at_eos': stop_at_eos},
+            probe=monitor.trace() if monitor is not None else None,
         )
+        result['capture'] = capture.deliver(parts, {'format': codec.FORMAT, 'sink': 'inline'})
         yield result
 
     @torch.no_grad()

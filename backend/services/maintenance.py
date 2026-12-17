@@ -5,9 +5,9 @@ update of the task's row in maintenance_tasks makes it the holder. Every task is
 repeat (its steps are conditional updates), so a lease that runs out mid-task costs nothing.
 
 | Task | Every | Does |
-| recover | 60 s | Refunds streams whose process died; frees assistant turns whose process died |
+| recover | 60 s | Settles or refunds generations whose process died; frees assistant turns whose process died |
 | finish | 5 min | Finishes expiries and deletions left marked |
-| expire | 10 min | Expires runs, purges old records, and settles jobs whose worker never reported back |
+| expire | 10 min | Expires runs and captures' attention, purges old records, and settles jobs whose worker never reported back |
 | recount | daily | Sets each user's storage counters from their rows |
 | audit | weekly | Compares the blob store's objects with the rows |
 
@@ -28,8 +28,9 @@ from sqlalchemy.exc import IntegrityError
 
 from db import SessionLocal
 from models.database import MaintenanceTask, Run, RunBlob, StorageUsage, TransactionType
+from core.runs import codec
 from services.blobstore import get_blobstore
-from services.runs import store, usage
+from services.runs import outcomes, store, usage
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +44,9 @@ AUDIT_MIN_AGE = timedelta(days=1)
 # The audit refuses to delete when this share of the store's objects look like orphans: that is a bug, not garbage
 AUDIT_MAX_ORPHAN_SHARE = 0.5
 AUDIT_KEYS_REMEMBERED = 5000
+# A dead stream whose worker's outcome can't be read (Modal or the store unreachable) is left
+# for the next pass this long, then refunded like one that left none
+OUTCOME_RETRY = timedelta(hours=1)
 
 
 @dataclass(frozen=True)
@@ -119,37 +123,98 @@ async def run_task(task: Task) -> bool:
 
 # Tasks
 
-def recover_streams(now: Optional[datetime] = None) -> int:
+async def _stored_outcome(stream: store.StaleStream) -> Optional[dict]:
     """
-    Refund streaming generations whose process died: a pending row whose time passed is taken
-    with one conditional update, and its up-front charge is given back in the same transaction.
-    A stream that is alive keeps pushing its row's time forward and is never taken. Returns how many.
+    What a dead stream's worker recorded, if its capture is in the store: the outcome, with
+    every part it names found there at its size. None when the worker left none, didn't write
+    the capture itself, or a part is missing. Raises when Modal or the store can't be reached.
+    """
+    outcome = await outcomes.read(stream.id)
+    if not isinstance(outcome, dict) or not outcome.get("stored") or codec.CORE not in (outcome.get("sizes") or {}):
+        return None
+    prefix = store.run_prefix(stream.user_id, stream.id)
+    found = {blob.key: blob.bytes for blob in await get_blobstore().list(prefix)}
+    for name, size in outcome["sizes"].items():
+        if found.get(prefix + codec.part_file(name)) != int(size):
+            logger.error("Run %s's worker recorded %s (%s bytes), which isn't in the store", stream.id, name, size)
+            return None
+    return outcome
+
+
+async def recover_streams(now: Optional[datetime] = None) -> int:
+    """
+    Settle generations whose process died: a pending row whose time passed is taken with one
+    conditional update (a stream that is alive keeps pushing its row's time forward and is
+    never taken), and in the same transaction either
+
+    - its worker finished and wrote the capture (it left an outcome): the row becomes the
+      stored run and the up-front charge is settled to the tokens used, so the user is charged
+      for the generation and finds it in their account; or
+    - the up-front charge is given back in full (a text-only stream, or one whose worker left
+      nothing: Ozera absorbs the GPU time, as it does for failed requests).
+
+    A request that is charged only when it succeeds (no up-front charge) is just removed.
+    Returns how many were recovered.
     """
     from services.credit_service import credit_refund
 
-    refunded = 0
+    now = now or datetime.utcnow()
+    recovered = 0
     db = SessionLocal()
     try:
         stale = store.stale_streams(db, now)
         db.commit()
-        for run_id, user_id, hold_usd, model in stale:
+        for stream in stale:
             try:
-                if not store.fail_stream(db, run_id, now):
-                    db.rollback()
-                    continue
-                credit_refund(
-                    db, user_id, hold_usd, TransactionType.INFERENCE_REFUND,
-                    f"Inference ({model}) interrupted: charge refunded", minimum=0.0001,
-                )
-                db.commit()
-                refunded += 1
-                logger.warning("Refunded $%.4f to user %s for a stream that was cut off (%s)", hold_usd, user_id, run_id)
+                outcome = None
+                if stream.capture and stream.hold_usd:
+                    try:
+                        outcome = await _stored_outcome(stream)
+                    except Exception:
+                        if now - stream.since < OUTCOME_RETRY:
+                            logger.warning("Couldn't read the outcome of the interrupted stream %s; trying again later", stream.id, exc_info=True)
+                            continue
+                        logger.exception("Couldn't read the outcome of the interrupted stream %s; refunding it", stream.id)
+
+                if outcome is not None:
+                    done = store.finalize_generation(
+                        db, stream.id, outcome, charged_usd=stream.hold_usd, now=now, stale=True,
+                        description=(
+                            f"Inference ({stream.model}) settled after an interruption: "
+                            f"{int(outcome.get('prompt_tokens') or 0)} input + {int(outcome.get('generated_tokens') or 0)} output tokens"
+                        ),
+                    )
+                    if done is None:
+                        db.rollback()
+                        continue
+                    db.commit()
+                    recovered += 1
+                    logger.warning(
+                        "Settled the interrupted stream %s of user %s to $%.4f and kept its capture", stream.id, stream.user_id, done["cost"],
+                    )
+                else:
+                    if not store.fail_stream(db, stream.id, now):
+                        db.rollback()
+                        continue
+                    if stream.hold_usd:
+                        credit_refund(
+                            db, stream.user_id, stream.hold_usd, TransactionType.INFERENCE_REFUND,
+                            f"Inference ({stream.model}) interrupted: charge refunded", minimum=0.0001,
+                        )
+                    db.commit()
+                    recovered += 1
+                    logger.warning("Refunded $%.4f to user %s for a stream that was cut off (%s)", stream.hold_usd or 0, stream.user_id, stream.id)
+                    if stream.capture:
+                        # Whatever its worker wrote before the row failed
+                        await store.delete_prefix(stream.user_id, stream.id)
+                if stream.capture:
+                    await outcomes.forget(stream.id)
             except Exception:
                 db.rollback()
-                logger.exception("Couldn't refund the interrupted stream %s", run_id)
+                logger.exception("Couldn't recover the interrupted stream %s", stream.id)
     finally:
         db.close()
-    return refunded
+    return recovered
 
 
 def recover_turns(now: Optional[datetime] = None) -> int:
@@ -164,7 +229,10 @@ def recover_turns(now: Optional[datetime] = None) -> int:
 
 
 async def recover() -> None:
-    recover_streams()
+    try:
+        await recover_streams()
+    except Exception:
+        logger.exception("Recovering interrupted streams failed")
     recover_turns()
 
 
@@ -177,10 +245,12 @@ async def finish_removals() -> int:
 
 
 async def expire_runs(now: Optional[datetime] = None) -> tuple[int, int]:
-    """(runs expired, records purged)."""
+    """(runs expired, records purged). Captures whose attention's time passed first lose that, and keep the rest."""
     db = SessionLocal()
     try:
-        return await store.expire(db, now), store.purge(db, now)
+        expired = await store.expire(db, now)
+        await store.expire_attention(db, now)
+        return expired, store.purge(db, now)
     finally:
         db.close()
 
@@ -274,7 +344,7 @@ async def audit(now: Optional[datetime] = None) -> dict:
 
         lost = 0
         for run_id, parts, user_id in stored:
-            missing = [part["key"] for part in (parts or {}).values() if part.get("key") and part["key"] not in present]
+            missing = [part["key"] for part in store._part_entries(parts).values() if part.get("key") and part["key"] not in present]
             if missing and store._mark(db, run_id, "lost", ("stored",)):
                 lost += 1
                 logger.error("Run %s of user %s is stored but %s is missing: marked lost", run_id, user_id, missing[0])

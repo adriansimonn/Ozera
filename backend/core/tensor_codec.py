@@ -18,16 +18,23 @@ RAW_ENCODING = "raw"
 WIRE_ENCODING = "base64_float32"
 
 
+def tensor_stats(tensor: torch.Tensor) -> dict:
+    """A tensor's mean, std, min and max at full precision, computed on its device."""
+    x = tensor.detach().float()
+    std, mean = torch.std_mean(x, correction=0)
+    lo, hi = torch.aminmax(x)
+    mean, std, lo, hi = torch.stack([mean, std, lo, hi]).tolist()
+    return {"mean": mean, "std": std, "min": lo, "max": hi}
+
+
 def encode_tensor(tensor: torch.Tensor) -> dict:
     """Encode a tensor as raw bytes plus mean/std/min/max computed on its device."""
     t = tensor.detach()
     if t.dtype not in (torch.bfloat16, torch.float32):
         t = t.float()
 
-    x = t.float()
-    std, mean = torch.std_mean(x, correction=0)
-    lo, hi = torch.aminmax(x)
-    mean, std, lo, hi = torch.stack([mean, std, lo, hi]).tolist()
+    stats = tensor_stats(t)
+    mean, std, lo, hi = stats["mean"], stats["std"], stats["min"], stats["max"]
 
     data = t.contiguous().cpu()
     if data.dtype == torch.bfloat16:
@@ -61,7 +68,8 @@ def to_float32(entry: dict) -> np.ndarray:
     return arr.reshape(entry["shape"])
 
 
-def _wire(arr: np.ndarray, stats_from: dict) -> dict:
+def wire_entry(arr: np.ndarray, stats_from: dict) -> dict:
+    """An array in the base64 float32 wire format the frontend decodes, with the given statistics."""
     return {
         "values": base64.b64encode(np.ascontiguousarray(arr, dtype=np.float32)).decode("ascii"),
         "shape": list(arr.shape),
@@ -77,7 +85,7 @@ def _wire(arr: np.ndarray, stats_from: dict) -> dict:
 def to_wire(value: Any) -> Any:
     """Convert a compact entry to the base64 float32 wire format; other values pass through."""
     if isinstance(value, dict) and value.get("encoding") == RAW_ENCODING:
-        return _wire(to_float32(value), value)
+        return wire_entry(to_float32(value), value)
     return value
 
 
@@ -94,4 +102,4 @@ def to_wire_deep(value: Any) -> Any:
 
 def slice_last_dim(entry: dict, n: int) -> dict:
     """Wire-format view of the first n entries of the last dimension, keeping the full-tensor stats."""
-    return _wire(to_float32(entry)[..., :n], entry)
+    return wire_entry(to_float32(entry)[..., :n], entry)

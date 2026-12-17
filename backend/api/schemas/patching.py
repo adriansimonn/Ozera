@@ -34,12 +34,6 @@ class PatchSpec(BaseModel):
 
 # Request schemas
 
-class CaptureActivationsRequest(BaseModel):
-    """Request to capture source activations."""
-    prompt: str = Field(..., min_length=1, description="Source prompt to capture activations from")
-    model: str = Field(..., description="Model ID (e.g., 'nano', 'mini', 'smollm-135m')")
-
-
 class RunPatchingRequest(BaseModel):
     """Request to run a patching experiment."""
     source_prompt: Optional[str] = Field(
@@ -53,34 +47,7 @@ class RunPatchingRequest(BaseModel):
     temperature: float = Field(default=0.0, ge=0.0, le=2.0, description="Sampling temperature (0 = deterministic)")
 
 
-class RunPatchingWithCapturedRequest(BaseModel):
-    """Request to run patching with pre-captured activations."""
-    source_activation_id: str = Field(..., description="ID of pre-captured source activations")
-    target_prompt: str = Field(..., min_length=1, description="Target prompt to run generation on")
-    model: str = Field(..., description="Model ID (must match source activations)")
-    patches: list[PatchSpec] = Field(..., min_length=1, description="List of patches to apply")
-    max_tokens: int = Field(default=50, ge=1, le=500, description="Maximum tokens to generate")
-    temperature: float = Field(default=0.0, ge=0.0, le=2.0, description="Sampling temperature")
-
-
 # Response schemas
-
-class CapturedActivationSummary(BaseModel):
-    """Summary of captured activations."""
-    id: str
-    prompt: str
-    model_type: Literal['ozera', 'open_source']
-    model_id: str
-    num_tokens: int
-    num_layers: int
-
-
-class CapturedActivationDetail(CapturedActivationSummary):
-    """Detailed captured activation info including tokens."""
-    tokens: list[int]
-    decoded_tokens: list[str]
-    available_keys: list[str] = Field(description="Available activation keys")
-
 
 class ChangedToken(BaseModel):
     """Information about a changed token."""
@@ -116,12 +83,3 @@ class PatchingResult(BaseModel):
     effect_summary: EffectSummary
 
 
-class CaptureActivationsResponse(BaseModel):
-    """Response from capturing activations."""
-    activation_id: str
-    prompt: str
-    model_type: Literal['ozera', 'open_source']
-    model_id: str
-    num_tokens: int
-    num_layers: int
-    decoded_tokens: list[str]
