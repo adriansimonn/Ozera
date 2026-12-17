@@ -92,10 +92,14 @@ def attempts_cost(attempts: list[tuple[str, Usage]]) -> tuple[float, float]:
 
 
 def turn_estimate(model_id: str) -> float:
-    """A typical turn's charge on a model (for the model picker; the pilot measures real ones)."""
+    """
+    A typical turn's charge on a model (for the model picker; the pilot measures real ones). Its
+    calls are priced one by one: a model's long-prompt price is by a call's own prompt, not a turn's.
+    """
     t = TYPICAL_TURN_TOKENS
-    usage = Usage(cache_write_tokens=t["written"], cache_read_tokens=t["read"], output_tokens=t["output"])
-    return claude_cost(model_id, usage) * PRICE_MARKUP
+    calls = max(1, int(t.get("calls", 1)))
+    usage = Usage(cache_write_tokens=t["written"] // calls, cache_read_tokens=t["read"] // calls, output_tokens=t["output"] // calls)
+    return claude_cost(model_id, usage) * calls * PRICE_MARKUP
 
 
 def first_hold(model_id: str) -> float:

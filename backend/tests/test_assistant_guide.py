@@ -210,6 +210,26 @@ def test_every_tool_has_its_words():
     assert set(re.findall(r"\b([a-z_]+): '", actions)) == set(RUN_TOOLS), "estimate names every run it can price"
 
 
+def test_the_prefix_is_about_the_size_it_was_measured_at():
+    """The prompt's size is what the estimates assume: a prompt that has grown or shrunk since is measured again (core/assistant/models.py)."""
+    import json
+
+    from core.assistant import models as am
+    from services import assistant_billing as billing
+
+    chars = len(system_prompt()) + len(json.dumps(definitions(), ensure_ascii=False, separators=(",", ":")))
+    assert abs(chars - am.PREFIX_CHARS) <= am.PREFIX_DRIFT * am.PREFIX_CHARS, (
+        f"the prompt is {chars} characters and was measured at {am.PREFIX_CHARS}: count its tokens again and update PREFIX_TOKENS, "
+        "PREFIX_CHARS and the TYPICAL_* estimates")
+    # The estimates stand on the measured prefix: a first call holds it with a margin, a turn reads it once per call
+    assert am.PREFIX_TOKENS < am.TYPICAL_FIRST_PROMPT_TOKENS <= am.PREFIX_TOKENS + 4_000
+    turn = am.TYPICAL_TURN_TOKENS
+    assert turn["read"] == pytest.approx(turn["calls"] * am.PREFIX_TOKENS, rel=0.02)
+    # A typical call is under Haiku 5.5's long-prompt line, so a turn isn't priced as one long prompt
+    assert (turn["read"] + turn["written"]) // turn["calls"] < 100_000 < am.CHAT_TOKEN_CAP + 1
+    assert billing.turn_estimate(am.HAIKU) < billing.turn_estimate(am.SONNET) / 10 < billing.turn_estimate(am.OPUS) / 10
+
+
 def test_patches_are_checked():
     patches, problem = check_patches('[{"layer": 2, "patch_type": "residual", "intervention_type": "patch", "positions": [3, 1], "heads": [], "blend_factor": 1}]')
     assert problem is None and patches[0]["positions"] == [1, 3] and patches[0]["heads"] is None
