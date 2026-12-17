@@ -13,6 +13,7 @@ credits: its service charges it, free messages or not.
 
 import logging
 import math
+import re
 from typing import Awaitable, Callable, Optional, Sequence
 
 from fastapi import HTTPException
@@ -143,18 +144,38 @@ async def quote_generate(db: Session, user: User, ctx: ToolContext, args: dict) 
     )
 
 
+def _generation_summary(activation_id: Optional[str], model: Optional[str], result: dict) -> dict:
+    """A generation with visualizations for Claude: its text and counts (get_activation reads its positions)."""
+    return {
+        "activation_id": activation_id, "model": model, "prompt_tokens": result.get("prompt_tokens"),
+        "generated_tokens": result.get("generated_tokens"), "finish_reason": result.get("finish_reason"),
+        "text": _cut(result.get("text"), SUMMARY_TEXT_CHARS),
+        "note": "Opened on the Generate page; get_activation reads each position's top predictions",
+    }
+
+
+def _text_generation_summary(doc: dict) -> dict:
+    """A text-only generation for Claude: its prompt, text, counts and settings (it has no activations to read)."""
+    probe = doc.get("probe") or {}
+    scores = [s for s in probe.get("scores") or [] if isinstance(s, (int, float))]
+    return {
+        "model": doc.get("model"), "prompt": _cut(doc.get("prompt"), SUMMARY_TEXT_CHARS), "text": _cut(doc.get("text"), SUMMARY_TEXT_CHARS),
+        "prompt_tokens": doc.get("prompt_tokens"), "generated_tokens": doc.get("generated_tokens"), "finish_reason": doc.get("finish_reason"),
+        "settings": {key: doc.get(key) for key in ("max_tokens", "temperature", "top_k", "top_p", "stop_at_eos") if doc.get(key) is not None},
+        **({"probe": {"probe_id": doc.get("probe_id"), "layer": probe.get("layer"), "positions_scored": len(scores),
+                      "mean_score": _round(sum(scores) / len(scores)) if scores else None}} if doc.get("probe_id") is not None else {}),
+        "note": "A text-only generation (tokens mode): no activations were captured, so get_activation can't read it. A probe's "
+                "mean_score is over the positions it scored as the text was generated",
+    }
+
+
 async def run_generate(db: Session, user: User, ctx: ToolContext, args: dict) -> ToolOutcome:
     from api.main import generate_with_activations_for
 
     body = _generate_request(db, user, args)
     result = await generate_with_activations_for(db, user, body)
     activation_id = result.get("activation_id")
-    out = {
-        "activation_id": activation_id, "model": body.model, "prompt_tokens": result.get("prompt_tokens"),
-        "generated_tokens": result.get("generated_tokens"), "finish_reason": result.get("finish_reason"),
-        "text": _cut(result.get("text"), SUMMARY_TEXT_CHARS),
-        "note": "Opened on the Generate page; get_activation reads each position's top predictions",
-    }
+    out = _generation_summary(activation_id, body.model, result)
     return ToolOutcome(out, chip=f"Generated · {_model_name(body.model)}", result={
         "page": "generate",
         "route": f"{PAGES['generate'].route}?id={activation_id}" if activation_id else None,
@@ -245,7 +266,9 @@ def _analysis_summary(response: dict, key: str, model: Optional[str], asked: Seq
         if position < ANALYSIS_TOKENS:
             by_token.append({"position": position, "token": token(position), "active": len(ranked),
                              "top": [[feature, _round(value)] for feature, value in ranked[:TOKEN_FEATURES]]})
-    strongest = sorted(response.get("top_features") or [], key=lambda f: -(f.get("activation") or 0))[:STRONGEST_FEATURES]
+    # A stored analysis is the SAE service's response as it arrived: an entry without its feature is left out
+    strongest = sorted((f for f in response.get("top_features") or [] if isinstance(f, dict) and "feature_id" in f),
+                       key=lambda f: -(f.get("activation") or 0))[:STRONGEST_FEATURES]
     density = l0 / width if l0 is not None and width else None
     out = {
         "sae": key, "tokens": response.get("num_tokens"),
@@ -964,7 +987,8 @@ async def quote_compare_probe_sae(db: Session, user: User, ctx: ToolContext, arg
     )
 
 
-def _comparison_summary(r: dict, key: str, probe) -> dict:
+def _comparison_summary(r: dict, key: str, probe: dict) -> dict:
+    """A probe compared with an SAE's features, for Claude (probe: _probe_facts)."""
     alignment = r.get("alignment") or {}
     contributions = alignment.get("contributions") or {}
 
@@ -986,7 +1010,7 @@ def _comparison_summary(r: dict, key: str, probe) -> dict:
     sae = r.get("sae") or {}
     dataset = r.get("dataset") or {}
     return {
-        "probe": {"id": probe.id, "name": probe.name, "layer": r.get("layer"), "pooling": r.get("pooling"), "method": r.get("method")},
+        "probe": {"id": probe["id"], "name": probe["name"], "layer": r.get("layer"), "pooling": r.get("pooling"), "method": r.get("method")},
         "sae": key, "sae_name": (sae.get("info") or {}).get("name"), "width": (sae.get("info") or {}).get("width"),
         "l0": _round(sae.get("l0"), 1), "fvu": _round(sae.get("fvu")),
         "nearest": [feature(f) for f in (alignment.get("features") or [])[:8]],
@@ -1009,7 +1033,7 @@ async def run_compare_probe_sae(db: Session, user: User, ctx: ToolContext, args:
 
     probe, key, name, body, _, _ = _compare_request(db, user, args)
     result = SaeProbeResponse.model_validate(await sae_probe_for(db, user, body)).model_dump(mode="json")
-    summary = {**_comparison_summary(result, key, probe), "opened": "the Probe Lab's SAE view"}
+    summary = {**_comparison_summary(result, key, _probe_facts(probe)), "opened": "the Probe Lab's SAE view"}
     return ToolOutcome(summary, chip=f"Probe vs {_short(name)}", result={
         "page": "probes", "data": {"probe_id": probe.id, "sae": key, "response": result},
     })
@@ -1286,14 +1310,11 @@ async def quote_run_patching(db: Session, user: User, ctx: ToolContext, args: di
     return RunQuote("Patched continuation", details, estimate, note="Charged on the tokens it generates", chip=f"Patching · {_model_name(body.model)}")
 
 
-async def run_run_patching(db: Session, user: User, ctx: ToolContext, args: dict) -> ToolOutcome:
-    from api.patching import run_patching_experiment
-
-    body = await _patching_request(db, user, args)
-    result = (await run_patching_experiment(request=body, current_user=user, db=db)).model_dump(mode="json")
+def _continuation_summary(result: dict, model: Optional[str]) -> dict:
+    """A patched continuation for Claude: both texts and where they differ."""
     effect = result.get("effect_summary") or {}
-    out = {
-        "model": body.model, "baseline_output": _cut(result.get("baseline_output"), 800), "patched_output": _cut(result.get("patched_output"), 800),
+    return {
+        "model": model, "baseline_output": _cut(result.get("baseline_output"), 800), "patched_output": _cut(result.get("patched_output"), 800),
         "first_divergence_position": effect.get("first_divergence_position"), "token_changes": effect.get("token_changes"),
         "baseline_length": effect.get("baseline_length"), "patched_length": effect.get("patched_length"),
         "changed": _changed_spans(result),
@@ -1303,7 +1324,14 @@ async def run_run_patching(db: Session, user: User, ctx: ToolContext, args: dict
                 "patch at every position replaces the target's whole state at that layer with the source's, so the text is "
                 "expected to follow the source: patch single positions to localize. Opened in the Attribution page's continuation view",
     }
-    return ToolOutcome(out, chip=f"Patched · {_model_name(body.model)}", result={
+
+
+async def run_run_patching(db: Session, user: User, ctx: ToolContext, args: dict) -> ToolOutcome:
+    from api.patching import run_patching_experiment
+
+    body = await _patching_request(db, user, args)
+    result = (await run_patching_experiment(request=body, current_user=user, db=db)).model_dump(mode="json")
+    return ToolOutcome(_continuation_summary(result, body.model), chip=f"Patched · {_model_name(body.model)}", result={
         "page": "attribution", "data": {"request": body.model_dump(mode="json"), "result": result},
     })
 
@@ -1452,6 +1480,13 @@ def _labels_of(probe) -> list[str]:
     return [str(n) for n in names] if isinstance(names, list) and len(names) == 2 else ["label 0", "label 1"]
 
 
+def _probe_facts(probe) -> dict:
+    """A saved probe as the summaries of what it ran name it."""
+    normalization = probe.normalization or {}
+    return {"id": probe.id, "name": probe.name, "layer": probe.layer, "pooling": probe.pooling, "method": probe.method,
+            "labels": _labels_of(probe), "score_std": normalization.get("score_std"), "label_means": normalization.get("label_means")}
+
+
 def _probe_detail(probe) -> str:
     return f"{probe.name} · layer {probe.layer}, {probe.pooling}, {probe.method}"
 
@@ -1482,19 +1517,11 @@ async def quote_score_probe(db: Session, user: User, ctx: ToolContext, args: dic
     )
 
 
-async def run_score_probe(db: Session, user: User, ctx: ToolContext, args: dict) -> ToolOutcome:
-    from api.probes import score_probe_for
-    from api.schemas.probes import ScoreProbeRequest, ScoreProbeResponse
-
-    probe = _saved(db, user, args)
-    texts = _score_texts(args)
-    result = ScoreProbeResponse.model_validate(
-        await score_probe_for(db, user, ScoreProbeRequest(probe_id=probe.id, texts=texts))
-    ).model_dump(mode="json")
-    labels = _labels_of(probe)
-    normalization = probe.normalization or {}
-    std = normalization.get("score_std")
-    means = normalization.get("label_means")
+def _score_summary(result: dict, probe: dict) -> dict:
+    """Texts scored by a probe, for Claude (probe: _probe_facts)."""
+    labels = probe["labels"]
+    std = probe.get("score_std")
+    means = probe.get("label_means")
 
     def strongest(r: dict) -> list:
         start, end = r["span"]
@@ -1519,13 +1546,13 @@ async def run_score_probe(db: Session, user: User, ctx: ToolContext, args: dict)
             )
         if start == 0 and len(scores) > 1:
             out["first_token_score"] = _round(scores[0])
-            if probe.pooling == "mean":
+            if probe["pooling"] == "mean":
                 out["mean_without_first_token"] = _round(sum(scores[1:]) / len(scores[1:]))
         out["strongest_tokens"] = strongest(r)
         return out
 
-    out = {
-        "probe": {"id": probe.id, "name": probe.name, "layer": probe.layer, "pooling": probe.pooling, "labels": labels},
+    return {
+        "probe": {"id": probe["id"], "name": probe["name"], "layer": probe["layer"], "pooling": probe["pooling"], "labels": labels},
         "label_mean_scores": {labels[i]: _round(means[i]) for i in (0, 1)} if isinstance(means, list) and len(means) == 2 else None,
         "training_score_std": _round(std),
         "texts": [entry(r) for r in result["results"]],
@@ -1535,9 +1562,22 @@ async def run_score_probe(db: Session, user: User, ctx: ToolContext, args: dict)
                 "includes it: mean_without_first_token leaves it out. A last-pooled score is the last token's alone. "
                 "Opened in the Probe Lab's score view (the first text)",
     }
-    return ToolOutcome(out, chip=f"Scored · {_short(probe.name)}", result={
+
+
+async def run_score_probe(db: Session, user: User, ctx: ToolContext, args: dict) -> ToolOutcome:
+    from api.probes import score_probe_for
+    from api.schemas.probes import ScoreProbeRequest, ScoreProbeResponse
+
+    probe = _saved(db, user, args)
+    texts = _score_texts(args)
+    result = ScoreProbeResponse.model_validate(
+        await score_probe_for(db, user, ScoreProbeRequest(probe_id=probe.id, texts=texts))
+    ).model_dump(mode="json")
+    facts = _probe_facts(probe)
+    std = facts["score_std"]
+    return ToolOutcome(_score_summary(result, facts), chip=f"Scored · {_short(probe.name)}", result={
         "page": "probes", "data": {
-            "probe_id": probe.id, "texts": texts, "response": result, "labels": labels,
+            "probe_id": probe.id, "texts": texts, "response": result, "labels": facts["labels"],
             "scale": 2 * std if std else None, "description": f"{probe.name} ({probe.model_id}, layer {probe.layer})",
         },
     })
@@ -1618,13 +1658,9 @@ def _steer_finding(controls: list, baseline: Optional[dict], steered: dict) -> O
     return out + ". One prompt, one continuation each"
 
 
-async def run_steer_probe(db: Session, user: User, ctx: ToolContext, args: dict) -> ToolOutcome:
-    from api.probes import steer_probe_for
-    from api.schemas.probes import SteerProbeResponse
-
-    probe, body, _ = _steer_request(db, user, args)
-    result = SteerProbeResponse.model_validate(await steer_probe_for(db, user, body)).model_dump(mode="json")
-    labels = _labels_of(probe)
+def _steer_summary(result: dict, probe: dict) -> dict:
+    """Generations steered along a probe's direction, next to their controls, for Claude (probe: _probe_facts)."""
+    labels = probe["labels"]
     by_alpha: dict[float, list] = {}
     for c in result.get("controls") or []:
         by_alpha.setdefault(c["alpha"], []).append(c)
@@ -1645,9 +1681,9 @@ async def run_steer_probe(db: Session, user: User, ctx: ToolContext, args: dict)
             "control_perplexities": [_round(c["perplexity"], 2) for c in entries],
             "beats_every_control": _beats_controls(own, shifts, alpha),
         })
-    out = {
-        "probe": {"id": probe.id, "name": probe.name, "layer": result["layer"], "method": result["method"], "labels": labels},
-        "prompt": _cut(body.prompt, 200), "unit_norm": _round(result["unit_norm"]), "prompt_tokens": result["prompt_tokens"],
+    return {
+        "probe": {"id": probe["id"], "name": probe["name"], "layer": result["layer"], "method": result["method"], "labels": labels},
+        "prompt": _cut(result.get("prompt"), 200), "unit_norm": _round(result["unit_norm"]), "prompt_tokens": result["prompt_tokens"],
         "generations": [
             {"kind": g["kind"], "alpha": g["alpha"], "text": _cut(g["text"], 400), "probe_score": _round(g["probe_score"]),
              "perplexity": _round(g["perplexity"], 2), "first_divergence": g["first_divergence"], "tokens_changed": g["tokens_changed"]}
@@ -1663,7 +1699,15 @@ async def run_steer_probe(db: Session, user: User, ctx: ToolContext, args: dict)
                 "baseline's (a text that scores high because it broke down isn't steering). Without controls (controls 0) a moving "
                 "score alone shows nothing. One prompt and one continuation each: a single example. Opened in the Probe Lab's steer view",
     }
-    return ToolOutcome(out, chip=f"Steered · {_short(probe.name)}", result={
+
+
+async def run_steer_probe(db: Session, user: User, ctx: ToolContext, args: dict) -> ToolOutcome:
+    from api.probes import steer_probe_for
+    from api.schemas.probes import SteerProbeResponse
+
+    probe, body, _ = _steer_request(db, user, args)
+    result = SteerProbeResponse.model_validate(await steer_probe_for(db, user, body)).model_dump(mode="json")
+    return ToolOutcome(_steer_summary(result, _probe_facts(probe)), chip=f"Steered · {_short(probe.name)}", result={
         "page": "probes", "data": {"probe_id": probe.id, "request": body.model_dump(mode="json"), "response": result},
     })
 
@@ -1708,12 +1752,8 @@ async def quote_ablate_probe(db: Session, user: User, ctx: ToolContext, args: di
     )
 
 
-async def run_ablate_probe(db: Session, user: User, ctx: ToolContext, args: dict) -> ToolOutcome:
-    from api.probes import ablate_probe_for
-    from api.schemas.probes import AblateProbeResponse
-
-    probe, body = _ablate_request(db, user, args)
-    result = AblateProbeResponse.model_validate(await ablate_probe_for(db, user, body)).model_dump(mode="json")
+def _ablate_summary(result: dict, probe: dict) -> dict:
+    """A probe's direction ablated, next to control directions, for Claude (probe: _probe_facts)."""
     curves = result["curves"]
     reads = result["layer"] + 1
 
@@ -1748,8 +1788,8 @@ async def run_ablate_probe(db: Session, user: User, ctx: ToolContext, args: dict
     verdict = ("Both tests say the model uses the direction" if kl_above and refit_falls else
                "One of the two tests says the model uses the direction" if kl_above or refit_falls else
                "Neither test shows the model uses the direction")
-    out = {
-        "probe": {"id": probe.id, "name": probe.name, "layer": result["layer"], "method": result["method"], "pooling": result["pooling"]},
+    return {
+        "probe": {"id": probe["id"], "name": probe["name"], "layer": result["layer"], "method": result["method"], "pooling": result["pooling"]},
         "dataset": result["dataset"]["name"], "examples": {"train": result["dataset"]["n_train"], "test": result["dataset"]["n_test"]},
         "finding": f"{verdict}: " + "; ".join(parts) if parts else None,
         "behaviour": sides,
@@ -1764,7 +1804,15 @@ async def run_ablate_probe(db: Session, user: User, ctx: ToolContext, args: dict
                 "stream, energy_fraction), and probe_retrained falling further than control_retrained (the label can no longer "
                 "be read at all). Opened in the Probe Lab's ablate view",
     }
-    return ToolOutcome(out, chip=f"Ablated · {_short(probe.name)}", result={
+
+
+async def run_ablate_probe(db: Session, user: User, ctx: ToolContext, args: dict) -> ToolOutcome:
+    from api.probes import ablate_probe_for
+    from api.schemas.probes import AblateProbeResponse
+
+    probe, body = _ablate_request(db, user, args)
+    result = AblateProbeResponse.model_validate(await ablate_probe_for(db, user, body)).model_dump(mode="json")
+    return ToolOutcome(_ablate_summary(result, _probe_facts(probe)), chip=f"Ablated · {_short(probe.name)}", result={
         "page": "probes", "data": {"probe_id": probe.id, "response": result},
     })
 
@@ -1851,12 +1899,8 @@ async def quote_generalize_probes(db: Session, user: User, ctx: ToolContext, arg
     )
 
 
-async def run_generalize_probes(db: Session, user: User, ctx: ToolContext, args: dict) -> ToolOutcome:
-    from api.probes import generalize_probes_for
-    from api.schemas.probes import GeneralizeResponse
-
-    body = _generalize_request(db, user, args)
-    result = GeneralizeResponse.model_validate(await generalize_probes_for(db, user, body)).model_dump(mode="json")
+def _generalize_summary(result: dict) -> dict:
+    """A generalization matrix for Claude: each method's train-by-test AUROC at its best position, and how each cell reads."""
     names = [d["name"] for d in result["datasets"]]
     conditions = [f"{m} · {n}" if len(result["models"]) > 1 else n for m in result["models"] for n in names]
     # Each test set's chance band (about two standard errors of an AUROC of 0.5 on it)
@@ -1891,7 +1935,7 @@ async def run_generalize_probes(db: Session, user: User, ctx: ToolContext, args:
         positives = d.get("n_test_positive")
         negatives = d["n_test"] - positives if positives is not None else None
         tests.append({"dataset": d["name"], "test_examples": d["n_test"], "chance_auroc_pm": auroc_pm(0.5, positives, negatives)})
-    out = {
+    return {
         "conditions": conditions,
         "pooling": result["pooling"],
         "by_method": {method: matrices(method) for method in result["auroc"]},
@@ -1905,7 +1949,15 @@ async def run_generalize_probes(db: Session, user: User, ctx: ToolContext, args:
                 "activations is applied to the other's as is. overlap counts test texts also in another dataset's training split. "
                 "Opened in the Probe Lab's generalize view",
     }
-    return ToolOutcome(out, chip=f"Generalization · {_model_name(body.model)}", result={
+
+
+async def run_generalize_probes(db: Session, user: User, ctx: ToolContext, args: dict) -> ToolOutcome:
+    from api.probes import generalize_probes_for
+    from api.schemas.probes import GeneralizeResponse
+
+    body = _generalize_request(db, user, args)
+    result = GeneralizeResponse.model_validate(await generalize_probes_for(db, user, body)).model_dump(mode="json")
+    return ToolOutcome(_generalize_summary(result), chip=f"Generalization · {_model_name(body.model)}", result={
         "page": "probes", "data": {"request": body.model_dump(mode="json"), "response": result},
     })
 
@@ -1984,35 +2036,31 @@ async def quote_steer_geometry(db: Session, user: User, ctx: ToolContext, args: 
     )
 
 
-async def run_steer_geometry(db: Session, user: User, ctx: ToolContext, args: dict) -> ToolOutcome:
-    from api.geometry import steer_for
-    from api.schemas.geometry import SteerResponse
-
-    run_id, run, body = await _geometry_steer_request(db, user, args)
-    result = SteerResponse.model_validate(await steer_for(db, user, body)).model_dump(mode="json")
+def _geometry_steer_summary(result: dict) -> dict:
+    """A walk along a concept's shape for Claude: where each method's steps land."""
     values = result["values"]
-
+    source, target = result["source"], result["target"]
     reference = result["reference"]
     readable = result["readable"]
-    target_other = reference["nearest_other"][body.target] if body.target < len(reference["nearest_other"]) else None
+    target_other = reference["nearest_other"][target] if target < len(reference["nearest_other"]) else None
 
     def walk(method: str) -> dict:
         m = result["methods"][method]
         nearest = [values[i] for i in m["nearest"]]
-        reached = next((step for step, i in enumerate(m["nearest"]) if i == body.target), None)
+        reached = next((step for step, i in enumerate(m["nearest"]) if i == target), None)
         final = m["to_target"][-1] if m["to_target"] else None
         # The values the walk is nearest to, in order (each once per stretch)
         visits = [value for i, value in enumerate(nearest) if i == 0 or value != nearest[i - 1]]
-        target_name = values[body.target]
+        target_name = values[target]
         # What it passes on the way: the values it's nearest to before it first reaches the target
         between = visits[1:visits.index(target_name)] if target_name in visits else []
         lands = final is not None and target_other is not None and final < 0.5 * target_other
         if reached is None:
-            says = f"never reaches {values[body.target]}: it ends nearest {nearest[-1]}" if nearest else "has no steps"
+            says = f"never reaches {values[target]}: it ends nearest {nearest[-1]}" if nearest else "has no steps"
         elif between:
-            says = f"passes through {', '.join(dict.fromkeys(between))} on the way and reaches {values[body.target]} at step {reached}"
+            says = f"passes through {', '.join(dict.fromkeys(between))} on the way and reaches {values[target]} at step {reached}"
         else:
-            says = f"jumps to {values[body.target]} at step {reached} without passing through another value"
+            says = f"jumps to {values[target]} at step {reached} without passing through another value"
         return {
             "finding": f"The {method} walk {says}" + ("" if reached is None else ("; it lands on it" if lands else "; at the end it's nearest the target but not close to it")),
             "values_in_order": visits, "nearest_value_by_step": nearest, "reaches_target_at_step": reached,
@@ -2022,9 +2070,9 @@ async def run_steer_geometry(db: Session, user: User, ctx: ToolContext, args: di
             "max_edit_size": _round(max((v for v in m["edit_size"] if v is not None), default=None)),
         }
 
-    out = {
-        "walk": f"{values[body.source]} → {values[body.target]}", "position": body.position, "reads": _layer_text(body.position),
-        "dims": body.dims, "steps": body.steps, "prompt": result.get("prompt"),
+    return {
+        "walk": f"{values[source]} → {values[target]}", "position": result["position"], "reads": _layer_text(result["position"]),
+        "dims": result["dims"], "steps": result["steps"], "prompt": result.get("prompt"),
         "explained": _round(result["explained"]), "eval_decoding": _round(result["eval_decoding"]),
         "readable_values": [values[i] for i in readable],
         "target_nearest_other": _round(target_other),
@@ -2040,7 +2088,16 @@ async def run_steer_geometry(db: Session, user: User, ctx: ToolContext, args: di
                 "so steering it shows little). final_mass: probability on the values' tokens at the last step. max_edit_size: the "
                 "edit's norm over the activation's. Opened in the Geometry Lab's steer view",
     }
-    return ToolOutcome(out, chip=f"Steered · {values[body.source]} → {values[body.target]}", result={
+
+
+async def run_steer_geometry(db: Session, user: User, ctx: ToolContext, args: dict) -> ToolOutcome:
+    from api.geometry import steer_for
+    from api.schemas.geometry import SteerResponse
+
+    run_id, run, body = await _geometry_steer_request(db, user, args)
+    result = SteerResponse.model_validate(await steer_for(db, user, body)).model_dump(mode="json")
+    values = result["values"]
+    return ToolOutcome(_geometry_steer_summary(result), chip=f"Steered · {values[body.source]} → {values[body.target]}", result={
         "page": "geometry", "data": {"run_id": run_id, "response": result},
     })
 
@@ -2071,16 +2128,13 @@ async def quote_geometry_sae(db: Session, user: User, ctx: ToolContext, args: di
     )
 
 
-async def run_geometry_sae(db: Session, user: User, ctx: ToolContext, args: dict) -> ToolOutcome:
-    from api.geometry import sae_geometry_for
-    from api.schemas.geometry import GeometrySaeResponse
-
-    run_id, run, key, name, body = await _geometry_sae_request(db, user, args)
-    result = GeometrySaeResponse.model_validate(await sae_geometry_for(db, user, body)).model_dump(mode="json")
+def _geometry_sae_summary(result: dict, key: str, name: Optional[str] = None) -> dict:
+    """A concept read through an SAE, for Claude: the SAE's fit and each fit's verdict with its features."""
     sae = result["sae"]
-    width = (sae.get("info") or {}).get("width")
-    out = {
-        "sae": key, "sae_name": name, "layer": result["layer"], "width": width, "l0": _round(sae.get("l0"), 1),
+    info = sae.get("info") or {}
+    width = info.get("width")
+    return {
+        "sae": key, "sae_name": name or info.get("name"), "layer": result["layer"], "width": width, "l0": _round(sae.get("l0"), 1),
         "density": _round(sae["l0"] / width, 4) if sae.get("l0") is not None and width else None, "fvu": _round(sae.get("fvu")),
         "active_features": result["active_features"], "varying_features": result["varying_features"],
         "fits": [
@@ -2095,7 +2149,15 @@ async def run_geometry_sae(db: Session, user: User, ctx: ToolContext, args: dict
                 "are nearly never active together), dilute (it takes many), missed (all features together write under 90%). fvu is the "
                 "SAE's unexplained variance on these activations: high fvu makes every verdict unreliable. Opened in the Geometry Lab's SAE view",
     }
-    return ToolOutcome(out, chip=f"Geometry SAE · {_short(name)}", result={
+
+
+async def run_geometry_sae(db: Session, user: User, ctx: ToolContext, args: dict) -> ToolOutcome:
+    from api.geometry import sae_geometry_for
+    from api.schemas.geometry import GeometrySaeResponse
+
+    run_id, run, key, name, body = await _geometry_sae_request(db, user, args)
+    result = GeometrySaeResponse.model_validate(await sae_geometry_for(db, user, body)).model_dump(mode="json")
+    return ToolOutcome(_geometry_sae_summary(result, key, name), chip=f"Geometry SAE · {_short(name)}", result={
         "page": "geometry", "data": {"run_id": run_id, "sae": key, "response": result},
     })
 
@@ -2350,36 +2412,35 @@ def _cell_name(cell: dict) -> str:
     return f"L{cell['layer']} {cell['kind']}{where}"
 
 
-async def run_verify_attribution(db: Session, user: User, ctx: ToolContext, args: dict) -> ToolOutcome:
-    from api.attribution import verify_for
-    from api.schemas.attribution import VerifyResponse
-
-    run, described, body = await _verify_request(db, user, args)
-    run_id = (args.get("run_id") or "").strip()
-    what = args.get("cells")
-    result = VerifyResponse.model_validate(await verify_for(db, user, body)).model_dump(mode="json")
+def _verify_summary(result: dict, sweep: Optional[dict], run_id: Optional[str], described: Optional[str] = None) -> dict:
+    """
+    Exact patching of a sweep's cells for Claude: each cell's exact effect next to its estimate, and
+    which hold up. sweep: the sweep they are cells of, for the token at a position and where the
+    model's early layers end (None when it can't be read any more: those two are then left out).
+    """
+    sweep = sweep or {}
     cells = sorted(result["cells"], key=lambda c: -abs(c["effect"]))
-    classes = {c["id"]: c for c in run.get("classes") or []}
+    classes = {c["id"]: c for c in sweep.get("classes") or []}
 
     def entry(c: dict) -> dict:
         out = {"cell": _cell_name(c), "exact": _round(c["effect"]), "se": _round(c["se"]), "estimate": _round(c["estimate"]),
                # Beyond two standard errors and a tenth of the gap: an effect worth ablating
                "holds_up": abs(c["effect"]) > 2 * (c["se"] or 0.0) and abs(c["effect"]) >= 0.1}
         if c.get("position") is not None and c.get("cls") in classes:
-            out["token"] = _position_token(run, classes[c["cls"]], c["position"])
+            out["token"] = _position_token(sweep, classes[c["cls"]], c["position"])
         return out
 
     entries = [entry(c) for c in cells]
     # A whole early layer whose patch restores about all of the gap is where the prompts' difference enters, not a component
-    early = max(2, int(run.get("num_layers") or 0) // 4)
+    early = max(2, int(sweep.get("num_layers") or 0) // 4)
     for c, e in zip(cells, entries):
         if result["normalized"] and c["kind"] != "head" and c.get("position") is None and c["layer"] < early and c["effect"] >= 0.9:
             e["difference_enters_here"] = True
     enters = [e["cell"] for e in entries if e.get("difference_enters_here")]
     held = [e["cell"] for e in entries if e["holds_up"] and not e.get("difference_enters_here")] if result["normalized"] else []
     correlation = result["rank_correlation"]
-    out = {
-        "run_id": run_id, "checked": described, "cells_patched": len(cells), "pairs": result["num_pairs"],
+    return {
+        "run_id": run_id, "checked": described or f"{len(cells)} cells of the sweep", "cells_patched": len(cells), "pairs": result["num_pairs"],
         "rank_correlation": _round(correlation),
         "finding": (
             (f"{len(held)} of {len(cells)} cells hold up under exact patching: {', '.join(held[:12])}" + (" …" if len(held) > 12 else "")
@@ -2404,7 +2465,17 @@ async def run_verify_attribution(db: Session, user: User, ctx: ToolContext, args
                 "between estimates and exact effects over these cells; cells picked for their large estimates say nothing of the "
                 "ones the estimate missed. Opened in the Attribution page's verify view",
     }
-    return ToolOutcome(out, chip=f"Verified · {len(cells)} cells", result={
+
+
+async def run_verify_attribution(db: Session, user: User, ctx: ToolContext, args: dict) -> ToolOutcome:
+    from api.attribution import verify_for
+    from api.schemas.attribution import VerifyResponse
+
+    run, described, body = await _verify_request(db, user, args)
+    run_id = (args.get("run_id") or "").strip()
+    what = args.get("cells")
+    result = VerifyResponse.model_validate(await verify_for(db, user, body)).model_dump(mode="json")
+    return ToolOutcome(_verify_summary(result, run, run_id, described), chip=f"Verified · {len(result['cells'])} cells", result={
         "page": "attribution", "data": {"run_id": run_id, "what": what if what in ("top", "heads", "positions", "resid") else "top", "response": result},
     })
 
@@ -2449,13 +2520,8 @@ async def quote_ablate_components(db: Session, user: User, ctx: ToolContext, arg
     )
 
 
-async def run_ablate_components(db: Session, user: User, ctx: ToolContext, args: dict) -> ToolOutcome:
-    from api.attribution import ablate_for
-    from api.schemas.attribution import AblateResponse
-
-    run, body = await _ablate_components_request(db, user, args)
-    run_id = (args.get("run_id") or "").strip()
-    result = AblateResponse.model_validate(await ablate_for(db, user, body)).model_dump(mode="json")
+def _ablate_components_summary(result: dict, run_id: Optional[str]) -> dict:
+    """Components ablated together, next to random sets of as many, for Claude."""
     methods = {}
     for name, r in result["methods"].items():
         random = r["random"]
@@ -2465,7 +2531,7 @@ async def run_ablate_components(db: Session, user: User, ctx: ToolContext, args:
             "below_every_random_set": bool(random) and r["value"] < min(random),
         }
     needed = [name for name, m in methods.items() if m["below_every_random_set"]]
-    out = {
+    return {
         "run_id": run_id, "components": [_component_name(c) for c in result["components"]], "pairs": result["num_pairs"],
         "finding": (
             f"Ablating these {len(result['components'])} components together lowers the metric below every random set of as many under "
@@ -2481,7 +2547,16 @@ async def run_ablate_components(db: Session, user: User, ctx: ToolContext, args:
                 "many components gives (below_every_random_set); one joint number can't say which component of the set carries "
                 "it: ablate one alone for that (another call). Opened in the Attribution page's ablate view",
     }
-    return ToolOutcome(out, chip=f"Ablated · {len(result['components'])} components", result={
+
+
+async def run_ablate_components(db: Session, user: User, ctx: ToolContext, args: dict) -> ToolOutcome:
+    from api.attribution import ablate_for
+    from api.schemas.attribution import AblateResponse
+
+    run, body = await _ablate_components_request(db, user, args)
+    run_id = (args.get("run_id") or "").strip()
+    result = AblateResponse.model_validate(await ablate_for(db, user, body)).model_dump(mode="json")
+    return ToolOutcome(_ablate_components_summary(result, run_id), chip=f"Ablated · {len(result['components'])} components", result={
         "page": "attribution", "data": {"run_id": run_id, "response": result},
     })
 
@@ -2602,15 +2677,17 @@ def _by_token(nodes: list[dict]) -> dict:
     return out
 
 
-async def run_intervene_circuit(db: Session, user: User, ctx: ToolContext, args: dict) -> ToolOutcome:
-    from api.circuits import intervene_for
-    from api.schemas.circuits import InterveneResponse
-
-    graph, body = await _intervene_request(db, user, args)
-    result = InterveneResponse.model_validate(await intervene_for(db, user, body)).model_dump(mode="json")
+def _intervention_summary(result: dict, graph: Optional[dict]) -> dict:
+    """
+    An intervention on a circuit graph for Claude: the target before and after, next to its
+    controls. graph: the graph it was made on, for where each node sits (None when it can't be
+    read any more: the nodes are then named by their IDs alone).
+    """
+    graph = graph or {}
     chosen, base = result["chosen"], result["base"]
-    by_id = {n["id"]: n for n in graph["nodes"] if n["kind"] == "feature"}
-    tokens = graph["tokens"]
+    by_id = {n["id"]: n for n in graph.get("nodes") or [] if n["kind"] == "feature"}
+    tokens = graph.get("tokens") or []
+    scale = result["scale"]
 
     def described(node_id: str) -> dict:
         n = by_id.get(node_id)
@@ -2628,10 +2705,10 @@ async def run_intervene_circuit(db: Session, user: User, ctx: ToolContext, args:
             "nodes_change_is_larger_than_all": bool(changes) and all(abs(chosen["change"]) > abs(c) for c in changes),
         }
     strictest = max((abs(c) for kind in controls.values() for c in kind["changes"] if c is not None), default=None)
-    out = {
-        "graph_id": body.job_id, "change": _scale_words(body.scale), "nodes": [described(n["id"]) for n in result["nodes"]],
-        "nodes_by_token": _by_token([described(n["id"]) for n in result["nodes"]]),
-        "nodes_support_together": _round(sum(by_id[n["id"]].get("support") or 0.0 for n in result["nodes"] if n["id"] in by_id)),
+    return {
+        "graph_id": result.get("job_id"), "change": _scale_words(scale), "nodes": [described(n["id"]) for n in result["nodes"]],
+        "nodes_by_token": _by_token([described(n["id"]) for n in result["nodes"]]) if by_id else None,
+        "nodes_support_together": _round(sum(by_id[n["id"]].get("support") or 0.0 for n in result["nodes"] if n["id"] in by_id)) if by_id else None,
         "target": result["target"]["token"],
         "target_logit": {"before": _round(base["logit"]), "after": _round(chosen["logit"]), "change": _round(chosen["change"])},
         "target_prob": {"before": _round(base["prob"]), "after": _round(chosen["prob"])},
@@ -2656,7 +2733,15 @@ async def run_intervene_circuit(db: Session, user: User, ctx: ToolContext, args:
                 "path's tokens and steps the set covered from it, not from memory. Opened in the Circuit Tracing page's "
                 "intervene view",
     }
-    return ToolOutcome(out, chip=f"Intervened · {len(result['nodes'])} nodes", result={"page": "circuits", "data": {"response": result}})
+
+
+async def run_intervene_circuit(db: Session, user: User, ctx: ToolContext, args: dict) -> ToolOutcome:
+    from api.circuits import intervene_for
+    from api.schemas.circuits import InterveneResponse
+
+    graph, body = await _intervene_request(db, user, args)
+    result = InterveneResponse.model_validate(await intervene_for(db, user, body)).model_dump(mode="json")
+    return ToolOutcome(_intervention_summary(result, graph), chip=f"Intervened · {len(result['nodes'])} nodes", result={"page": "circuits", "data": {"response": result}})
 
 
 
@@ -2960,6 +3045,360 @@ async def run_diff_patch(db: Session, user: User, ctx: ToolContext, args: dict) 
     return ToolOutcome(out, chip=f"Diff patch · {_short(run['other_name'])}", result={"page": "diff", "data": {"response": run}})
 
 
+# Stored runs: any kind read again as its run tool reports it (get_run), and saved (save_run)
+
+async def _followed(db: Session, user: User, kept, kind: str) -> Optional[dict]:
+    """The run a stored follow-up was made from, when it can still be read (free), else None."""
+    from services.runs import store
+
+    parent = kept.info.get("parent") or ((kept.inputs or {}).get("job_id") if kind == "circuit" else None)
+    if not parent:
+        return None
+    try:
+        return (await store.load(db, user.id, parent, kind=kind)).doc
+    except (store.RunNotFound, store.RunGone):
+        return None
+
+
+def _stored_probe(db: Session, user: User, kept, sweep: Optional[dict]) -> dict:
+    """
+    The probe a stored Probe Lab follow-up ran with, as _probe_facts gives one: the saved probe
+    its request names while the user still has it, else the sweep's own probe, which the page sent
+    with the request (its labels are the sweep's dataset's).
+    """
+    from models.database import Probe
+
+    inputs, doc = kept.inputs or {}, kept.doc
+    probe_id = inputs.get("probe_id")
+    if probe_id is not None:
+        row = db.query(Probe).filter(Probe.id == probe_id, Probe.user_id == user.id).first()
+        if row is not None:
+            return _probe_facts(row)
+    spec = inputs.get("probe") if isinstance(inputs.get("probe"), dict) else {}
+    names = ((sweep or {}).get("dataset") or {}).get("label_names")
+    return {
+        "id": probe_id, "name": "a saved probe that has since been deleted" if probe_id is not None else "the sweep's probe (not a saved one)",
+        "layer": doc.get("layer", spec.get("layer")), "pooling": doc.get("pooling", spec.get("pooling")),
+        "method": doc.get("method", spec.get("method")),
+        "labels": [str(n) for n in names] if isinstance(names, list) and len(names) == 2 else ["label 0", "label 1"],
+        "score_std": None, "label_means": None,
+    }
+
+
+def _stored_sae(inputs: dict) -> Optional[str]:
+    """The SAE key of a stored run's request: its `sae` reference, or the SAE page's own fields (None: an SAE no key names)."""
+    from core.assistant.pages import sae_key
+
+    ref = inputs.get("sae")
+    if isinstance(ref, dict) and ref.get("kind") in ("ozera", "external"):
+        return sae_key(ref)
+    if inputs.get("sae_id"):
+        return f"external:{inputs['sae_id']}"
+    if inputs.get("model") in ("nano", "mini") and inputs.get("layer") is not None and (inputs.get("activation_type") or "residual") == "residual":
+        return f"ozera:{inputs['model']}:{inputs['layer']}"
+    return None
+
+
+async def _read_analysis(db: Session, user: User, kept) -> dict:
+    """A stored SAE analysis as analyze_sae reports one, with its features' stored explanations where they can be read."""
+    from services.runs import kinds
+
+    inputs = kept.inputs or {}
+    key = _stored_sae(inputs)
+    model, labels = None, {}
+    if key is not None:
+        try:
+            _, _, _, model = _sae_target(db, user, {"sae": key})
+            strongest = sorted(kept.doc.get("top_features") or [], key=lambda f: -(f.get("activation") or 0))[:STRONGEST_FEATURES]
+            labels, _ = await _analysis_labels(db, user, model, key, [f["feature_id"] for f in strongest if "feature_id" in f])
+        except Exception:
+            # The SAE is no longer in the user's list, or its atlas can't be reached: the analysis reads without them
+            labels = {}
+    summary = _analysis_summary(kept.doc, key or kinds._sae_name(inputs), model, labels=labels)
+    summary["text"] = _cut(inputs.get("text") if isinstance(inputs.get("text"), str) else None, SUMMARY_TEXT_CHARS)
+    if key is None:
+        # No feature page for an SAE without a key
+        summary.pop("feature_link_format", None)
+        for pair in summary.get("strongest_pairs") or []:
+            pair.pop("link", None)
+    return summary
+
+
+def _sae_compare_summary(doc: dict, view: Optional[str]) -> dict:
+    """A comparison of two SAEs on one text (the SAE page's compare view) for Claude, from the SAE service's response as it arrived."""
+    if view == "layers":
+        matrix = doc.get("cka_matrix") or []
+        layers_a, layers_b = doc.get("layers_a") or [], doc.get("layers_b") or []
+        nearest = []
+        for i, row in enumerate(matrix):
+            scored = [(v, j) for j, v in enumerate(row) if isinstance(v, (int, float))]
+            if scored:
+                value, j = max(scored)
+                nearest.append({"layer_a": layers_a[i] if i < len(layers_a) else i, "layer_b": layers_b[j] if j < len(layers_b) else j, "cka": _round(value)})
+        return {
+            "view": "layers", "tokens": doc.get("num_tokens"),
+            "a": {"model": doc.get("model_a"), "activation": doc.get("activation_type_a"), "layers": layers_a},
+            "b": {"model": doc.get("model_b"), "activation": doc.get("activation_type_b"), "layers": layers_b},
+            "cka_a_by_b": [[_round(v) for v in row[:40]] for row in matrix[:40]],
+            "nearest_layer_of_b": nearest[:40],
+            "note": "cka_a_by_b[i][j]: linear CKA between a's i-th layer and b's j-th on this one text's tokens (1: the same up to "
+                    "rotation and scaling). With few tokens CKA runs high for any two layers, and nothing here has a baseline: say so",
+        }
+    matches = doc.get("top_matches") or []
+    return {
+        "view": "features", "tokens": doc.get("num_tokens"), "a": doc.get("sae_a"), "b": doc.get("sae_b"),
+        "cka": _round(doc.get("cka_score")), "overall_similarity": _round(doc.get("overall_similarity")),
+        "matched_features": doc.get("matched_features"), "unmatched_a": doc.get("unmatched_a"), "unmatched_b": doc.get("unmatched_b"),
+        "top_matches": [
+            {"feature_a": m.get("feature_a"), "feature_b": m.get("feature_b"), "similarity": _round(m.get("similarity")),
+             "method": m.get("method"), "shared_tokens": (m.get("shared_tokens") or [])[:6]}
+            for m in matches[:15] if isinstance(m, dict)
+        ],
+        "active_only_in_a": (doc.get("divergent_features_a") or [])[:12], "active_only_in_b": (doc.get("divergent_features_b") or [])[:12],
+        "note": "Two SAEs on one text. cka: linear CKA between their activations on its tokens. A match pairs a feature of a with one "
+                "of b by decoder cosine (SAEs of the same width of model) or by how their activations correlate over this text's "
+                "tokens (method says which); a feature number means nothing across SAEs. overall_similarity is the page's own blend "
+                "of the two, with no baseline. One short text: correlations over a few tokens are weak evidence",
+    }
+
+
+async def _read_sweep(db: Session, user: User, kept) -> dict:
+    return _sweep_summary(kept.doc)
+
+
+async def _read_geometry(db: Session, user: User, kept) -> dict:
+    return _geometry_summary(kept.doc)
+
+
+async def _read_attribution(db: Session, user: User, kept) -> dict:
+    return _attribution_summary(kept.doc, every_head=True)
+
+
+async def _read_diff(db: Session, user: User, kept) -> dict:
+    view = kept.info.get("view")
+    summarize = {"layers": _diff_layers_summary, "directions": _diff_directions_summary}.get(view, _diff_patch_summary)
+    return {"view": view, **summarize(kept.doc)}
+
+
+async def _read_text_generation(db: Session, user: User, kept) -> dict:
+    return _text_generation_summary(kept.doc)
+
+
+def _read_probe_run(summarize: Callable[[dict, dict], dict]):
+    async def read(db: Session, user: User, kept) -> dict:
+        return summarize(kept.doc, _stored_probe(db, user, kept, await _followed(db, user, kept, "sweep")))
+
+    return read
+
+
+async def _read_probe_sae(db: Session, user: User, kept) -> dict:
+    probe = _stored_probe(db, user, kept, await _followed(db, user, kept, "sweep"))
+    return _comparison_summary(kept.doc, _stored_sae(kept.inputs or {}) or "", probe)
+
+
+async def _read_generalization(db: Session, user: User, kept) -> dict:
+    return _generalize_summary(kept.doc)
+
+
+async def _read_geometry_steer(db: Session, user: User, kept) -> dict:
+    return _geometry_steer_summary(kept.doc)
+
+
+async def _read_geometry_sae(db: Session, user: User, kept) -> dict:
+    return _geometry_sae_summary(kept.doc, _stored_sae(kept.inputs or {}) or "")
+
+
+async def _read_verify(db: Session, user: User, kept) -> dict:
+    return _verify_summary(kept.doc, await _followed(db, user, kept, "attribution"), kept.info.get("parent"))
+
+
+async def _read_component_ablation(db: Session, user: User, kept) -> dict:
+    return _ablate_components_summary(kept.doc, kept.info.get("parent"))
+
+
+async def _read_continuation(db: Session, user: User, kept) -> dict:
+    return _continuation_summary(kept.doc, (kept.inputs or {}).get("model"))
+
+
+async def _read_circuit(db: Session, user: User, kept) -> dict:
+    from services.assistant_tools import circuit_brief
+
+    # The worker's graph as it was written: its job's ID is the run's
+    return circuit_brief({**kept.doc, "job_id": kept.info.get("id")})
+
+
+async def _read_intervention(db: Session, user: User, kept) -> dict:
+    return _intervention_summary(kept.doc, await _followed(db, user, kept, "circuit"))
+
+
+async def _read_sae_compare(db: Session, user: User, kept) -> dict:
+    return _sae_compare_summary(kept.doc, kept.info.get("view"))
+
+
+# One reader per kind the store holds (services/runs/kinds.py), each built on the summary function of the run tool that makes that kind
+READERS: dict[str, Callable[[Session, User, object], Awaitable[dict]]] = {
+    "sweep": _read_sweep, "geometry": _read_geometry, "attribution": _read_attribution, "diff": _read_diff,
+    "generation": _read_text_generation,
+    "probe_score": _read_probe_run(_score_summary), "probe_steer": _read_probe_run(_steer_summary),
+    "probe_ablate": _read_probe_run(_ablate_summary), "probe_sae": _read_probe_sae, "probe_generalize": _read_generalization,
+    "geometry_steer": _read_geometry_steer, "geometry_sae": _read_geometry_sae,
+    "attribution_verify": _read_verify, "attribution_ablate": _read_component_ablation,
+    "continuation": _read_continuation, "circuit": _read_circuit, "circuit_intervene": _read_intervention,
+    "sae_analyze": _read_analysis, "sae_compare": _read_sae_compare,
+}
+
+_OPENED = re.compile(r"\.? ?Opened (?:in|on) [^.]*\.?$")
+
+
+async def read_stored(db: Session, user: User, run_id: str) -> tuple[dict, dict, bool]:
+    """
+    One of the user's stored runs, of any kind, by its ID: (what lists show of it, its summary
+    as its run tool reports one, whether it is kept in the account or only in memory). Free: read
+    from the account, no GPU and no charge.
+
+    Raises:
+        store.RunNotFound: no such run of this user
+        store.RunGone: it expired, or its parts are missing
+    """
+    from services.runs import captures, store
+
+    try:
+        kept = await store.load(db, user.id, run_id)
+    except store.RunNotFound:
+        # A generation with visualizations is no one document: its capture is read (a missing ID is not found there either)
+        try:
+            capture = await captures.open(db, user.id, run_id)
+        except captures.TextOnly:
+            raise store.RunNotFound() from None
+        shown = capture.summary()
+        meta = shown.get("metadata") or {}
+        summary = _generation_summary(run_id, shown.get("model"), {**meta, "text": meta.get("generated_text")})
+        summary["prompt"] = _cut(shown.get("prompt"), SUMMARY_TEXT_CHARS)
+        summary["attention"] = {"kept": "kept", "dropped": "no longer kept (the rest of the generation is)"}.get(capture.attention_state, "none captured")
+        summary["note"] = "A generation with visualizations: get_activation reads each position's top predictions, its logit lens and attribution, and a head's attention"
+        return capture.info, summary, capture.kept
+    kind = kept.info.get("kind")
+    if kind not in READERS:
+        raise store.RunNotFound()
+    # A result written before its ID was minted has none inside
+    kept = type(kept)(kept.info, {**kept.doc, "run_id": kept.info.get("id")}, kept.inputs, kept.kept)
+    summary = await READERS[kind](db, user, kept)
+    if isinstance(summary.get("note"), str):
+        # Reading a run opens nothing: where its run tool's result opened isn't true of this read
+        summary = {**summary, "note": _OPENED.sub("", summary["note"])}
+    return kept.info, summary, kept.kept
+
+
+def storage_mb(used: int, limit: int) -> dict:
+    """What an account stores against its limit, in MB (a million bytes, as the Storage tab counts)."""
+    from services.credit_service import MB
+
+    return {"used_mb": round(used / MB, 2), "limit_mb": round(limit / MB, 2)}
+
+
+def _storage_full(db: Session, user: User, needs: Optional[int] = None) -> ToolOutcome:
+    """Why a save didn't happen, with what the account uses, its limit and both ways out (nothing fails, nothing is deleted)."""
+    from services.credit_service import MB, SAVED_BYTES_PER_USD
+    from services.runs import usage
+
+    used, limit = usage.used_and_limit(db, user.id)
+    needed = f", and this run takes {usage._mb(needs)}" if needs else ""
+    return ToolOutcome({
+        "saved": False,
+        "error": f"Not saved: the user's storage is full ({usage._mb(used)} of {usage._mb(limit)} used{needed}). Nothing was changed or "
+                 f"deleted. Two ways out, both the user's to take: delete saved runs, saved probes or chats (Settings → Storage lists "
+                 f"what is stored), or buy credits (every $1 bought adds {SAVED_BYTES_PER_USD // MB} MB of storage)",
+        "storage": {**storage_mb(used, limit), **({"this_run_mb": round(needs / MB, 2)} if needs else {})},
+    }, error=True, chip="Save run · storage full")
+
+
+def _save_run_request(db: Session, user: User, args: dict) -> dict:
+    """
+    What save_run would do, checked: {"given": the run whose ID was given, "root": the run that
+    is saved (the run it follows, for a follow-up: a run is saved with its follow-ups, as one),
+    "name": the new name or "", "unsaved": the tree's rows still to save, "counted": what they
+    count for against the limit}. Raises HTTPException with the reason when there is nothing to save.
+    """
+    from services.runs import store, usage
+
+    run_id = (args.get("run_id") or "").strip()
+    name = " ".join(str(args.get("name") or "").split())
+    if len(name) > 200:
+        _bad("A run's name is at most 200 characters")
+    try:
+        given = store.get_info(db, user.id, run_id)
+    except store.RunNotFound:
+        raise HTTPException(status_code=404, detail="No run with that run_id among the user's stored runs: it was deleted, it couldn't be "
+                                                    "stored, or the ID is wrong (get_run with \"\" lists the runs they have)")
+    if given["status"] != "stored":
+        gone = "expired (a run is kept 30 days unless it is saved before then)" if given["status"] == "expired" else "can't be read any more"
+        _bad(f"That run {gone}: only a record of it is left, so there is nothing to save. Running it again makes a new one")
+    try:
+        root = store.get_info(db, user.id, given["parent"]) if given.get("parent") else given
+        _, tree = store._tree(db, user.id, root["id"])
+    except (store.RunNotFound, store.RunGone):
+        raise HTTPException(status_code=404, detail="The run that one follows can't be read any more, so it can't be saved")
+    unsaved = [r for r in tree if not r.pinned]
+    if not unsaved and (not name or name == given["title"]):
+        _bad(f"That run is already saved as {given['title']!r}: nothing to do (give a name to rename it)")
+    return {"given": given, "root": root, "name": name, "unsaved": unsaved, "follow_ups": max(0, len(tree) - 1),
+            "counted": sum(usage.run_counted(r) for r in unsaved)}
+
+
+async def quote_save_run(db: Session, user: User, ctx: ToolContext, args: dict) -> "RunQuote | ToolOutcome":
+    from core.assistant.pages import PAGES
+    from services.runs import usage
+
+    plan = _save_run_request(db, user, args)
+    given, root, name = plan["given"], plan["root"], plan["name"]
+    if plan["unsaved"]:
+        used, limit = usage.used_and_limit(db, user.id)
+        if used + plan["counted"] > limit:
+            return _storage_full(db, user, plan["counted"])
+    page = PAGES[root["page"]].title if root.get("page") in PAGES else "its page"
+    details = [["Run", f"{root['title']} · {page}"]]
+    if plan["follow_ups"]:
+        details.append(["With", f"its {plan['follow_ups']} follow-up{'' if plan['follow_ups'] == 1 else 's'}"])
+    if given["id"] != root["id"]:
+        details.append(["Given", f"{given['title']}, which follows it (they are saved together)"])
+    if name and name != given["title"]:
+        details.append(["Name", name])
+    if plan["unsaved"]:
+        details.append(["Storage", f"{usage._mb(plan['counted'])} of your limit"])
+        return RunQuote("Save a run", details, 0.0, note="Free; kept until you delete it", chip=f"Save run · {_short(name or root['title'])}")
+    return RunQuote("Rename a saved run", details, 0.0, note="Free", chip=f"Rename run · {_short(name)}")
+
+
+async def run_save_run(db: Session, user: User, ctx: ToolContext, args: dict) -> ToolOutcome:
+    from services.runs import store, usage
+
+    plan = _save_run_request(db, user, args)
+    given, root, name = plan["given"], plan["root"], plan["name"]
+    # Saved first: a save that doesn't fit changes nothing, the name included
+    try:
+        saved = store.save(db, user.id, root["id"])
+    except usage.StorageFull:
+        return _storage_full(db, user, plan["counted"])
+    except (store.RunNotFound, store.RunGone):
+        raise HTTPException(status_code=404, detail="That run has just expired or been deleted: nothing was saved")
+    renamed = store.rename(db, user.id, given["id"], name) if name and name != given["title"] else None
+    title = (renamed or given)["title"]
+    used, limit = usage.used_and_limit(db, user.id)
+    out = {
+        "saved": bool(saved["saved"]), "run_id": root["id"], "name": renamed["title"] if renamed and given["id"] == root["id"] else saved["title"],
+        "kept": "until the user deletes it (it no longer expires)", "follow_ups_saved_with_it": plan["follow_ups"],
+        "storage": storage_mb(used, limit),
+        "note": "Saved in the user's account: it counts against their storage, and only they can unsave or delete it (its page's "
+                "Runs list, or Settings → Storage). Nothing was run or charged",
+    }
+    if given["id"] != root["id"]:
+        out["given"] = {"run_id": given["id"], "name": title,
+                        "note": "The run whose ID was given follows the saved one: a run and its follow-ups are saved as one"}
+    # Its row in the chat opens it (a comparison of SAEs opens on no page)
+    opens = {"id": given["id"], "page": given["page"]} if given.get("page") and given["kind"] != "sae_compare" else None
+    return ToolOutcome(out, chip=f"{'Saved' if plan['unsaved'] else 'Renamed'} run · {_short(title)}", run=opens)
+
+
 Quote = Callable[[Session, User, ToolContext, dict], Awaitable[RunQuote]]
 Run = Callable[[Session, User, ToolContext, dict], Awaitable[ToolOutcome]]
 
@@ -2982,6 +3421,7 @@ RUNS: dict[str, tuple[Quote, Run]] = {
     "run_geometry": (quote_run_geometry, run_run_geometry),
     "run_patching": (quote_run_patching, run_run_patching),
     "save_probe": (quote_save_probe, run_save_probe),
+    "save_run": (quote_save_run, run_save_run),
     "score_probe": (quote_score_probe, run_score_probe),
     "start_autointerp_job": (quote_start_autointerp_job, run_start_autointerp_job),
     "steer_geometry": (quote_steer_geometry, run_steer_geometry),

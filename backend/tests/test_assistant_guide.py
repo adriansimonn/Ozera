@@ -13,9 +13,9 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from core.assistant.pages import PAGES, ControlNames, check_patches, check_value, control_names, sae_key, sae_ref  # noqa: E402
+from core.assistant.pages import PAGES, ControlNames, check_patches, check_value, control_names, run_route, sae_key, sae_ref  # noqa: E402
 from core.assistant.prompt import ROLE, render_guide, system_prompt  # noqa: E402
-from core.assistant.tools import BY_NAME, ESTIMATE_ACTIONS, MAX_STRICT_TOOLS, RUN_TOOLS, TOOLS, check_input, definitions  # noqa: E402
+from core.assistant.tools import BY_NAME, ESTIMATE_ACTIONS, MAX_STRICT_TOOLS, RUN_PAGES, RUN_TOOLS, TOOLS, check_input, definitions  # noqa: E402
 
 FRONTEND = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "frontend", "src")
 BRIDGES = os.path.join(FRONTEND, "components", "assistant", "pages")
@@ -43,9 +43,14 @@ def test_guide_tools_exist():
     called = set(re.findall(r"`([a-z_]+)\(\)`", text))
     assert called, "the guide names tools as `name()`"
     assert called <= set(BY_NAME), f"unknown tools: {called - set(BY_NAME)}"
-    # Tool-like names anywhere in the role and guide
-    mentioned = set(re.findall(r"\b((?:get|list|search|set)_[a-z_]+)\b", text)) | set(re.findall(r"\b(navigate|highlight|estimate)\b", ROLE))
+    # Tool-like names anywhere in the role and guide, and in the tools' own descriptions
+    described = " ".join(t.description + " " + " ".join(str(p.get("description", "")) for p in t.properties.values()) for t in TOOLS)
+    # (not a control's ID: probes.save_button)
+    mentioned = set(re.findall(r"(?<![.\w])((?:get|list|search|set|open|save)_[a-z_]+)\b", text + " " + described)) | set(re.findall(r"\b(navigate|highlight|estimate)\b", ROLE))
     assert mentioned <= set(BY_NAME), f"unknown tools: {mentioned - set(BY_NAME)}"
+    # Runs are listed by get_run itself (run_id ""): there is no list tool for them, and nothing may name one
+    assert "list_runs" not in text and "list_runs" not in described and "list_runs" not in BY_NAME
+    assert all(name in BY_NAME for name in re.findall(r"\blist_[a-z_]+\b", text + " " + described))
     # The rules on runs name every run tool
     runs = ROLE[ROLE.index("# Runs"):]
     assert all(re.search(rf"\b{name}\b", runs) for name in RUN_TOOLS), "the Runs section lists every run tool"
@@ -127,6 +132,82 @@ def test_run_tools_can_be_priced_and_run():
     assert not set(RUN_TOOLS) & set(EXECUTORS), "run tools only run through assistant_runs, after approval"
     assert {t.name for t in TOOLS if t.kind != "run"} == set(EXECUTORS)
     assert set(ESTIMATE_ACTIONS) == set(RUN_TOOLS), "estimate prices every run (with the run's own quote)"
+
+
+def test_stored_runs_are_opened_and_saved_by_their_own_tools():
+    """open_run is a UI tool and save_run a free run tool with a card, each in its sorted place with a closed schema; get_run lists by page."""
+    from services.assistant_runs import READERS, RUNS
+    from services.assistant_tools import EXECUTORS
+    from services.runs import kinds
+
+    names = [t.name for t in TOOLS]
+    assert "open_run" in EXECUTORS and BY_NAME["open_run"].kind == "ui" and "open_run" not in RUNS
+    assert "save_run" in RUNS and "save_run" in ESTIMATE_ACTIONS and BY_NAME["save_run"].kind == "run" and "save_run" not in EXECUTORS
+    assert list(ESTIMATE_ACTIONS) == sorted(ESTIMATE_ACTIONS)
+    assert names == sorted(names) and names[names.index("open_run") - 1] == "navigate" and names[names.index("save_run") - 1] == "save_probe"
+    for name, properties in (("open_run", ["run_id"]), ("save_run", ["run_id", "name"]), ("get_run", ["run_id", "page"])):
+        schema = BY_NAME[name].input_schema
+        assert list(schema["properties"]) == properties == schema["required"] and schema["additionalProperties"] is False, name
+        assert not BY_NAME[name].strict, "the strict set is unchanged (its grammar's size was measured)"
+    assert sum(t.strict for t in TOOLS) == 3
+    # get_run's pages are the pages whose runs are stored, and it has a reader for every kind
+    assert BY_NAME["get_run"].properties["page"]["enum"] == ["", *RUN_PAGES] and set(RUN_PAGES) == {k.page for k in kinds.KINDS.values()}
+    assert set(READERS) == set(kinds.KINDS)
+    # The assistant never unsaves or deletes: no tool does either
+    assert not [n for n in names if re.search(r"delete|unsave|remove", n)]
+
+
+def test_the_guide_fills_the_storage_limit_from_the_constants(monkeypatch):
+    from services import credit_service
+
+    stored = render_guide()
+    section = stored[stored.index("## Stored runs"):stored.index("## Data and sharing")]
+    assert "for 30 days" in section and "50 MB for every $1 of credits bought, at least 100 MB and at most 50 GB" in section
+    for name in ("`get_run()`", "`open_run()`", "`save_run()`", "`get_balance()`"):
+        assert name in section, name
+    monkeypatch.setattr(credit_service, "SAVED_BYTES_PER_USD", 20 * credit_service.MB)
+    monkeypatch.setattr(credit_service, "FREE_ACCOUNT_BYTES", 40 * credit_service.MB)
+    monkeypatch.setattr(credit_service, "SAVED_BYTES_MAX", 7 * credit_service.GB)
+    monkeypatch.setattr(credit_service, "RECENT_DAYS", 9)
+    changed = render_guide()
+    assert "for 9 days" in changed and "20 MB for every $1 of credits bought, at least 40 MB and at most 7 GB" in changed
+
+
+@pytest.mark.skipif(not os.path.isdir(BRIDGES), reason="needs the frontend next to the backend")
+def test_every_stored_kind_opens_where_open_run_sends_it():
+    """Every kind the store holds has an opener in the frontend's lib/runs.ts, and open_run's address for it is the one runPath gives."""
+    from services.runs import kinds
+
+    with open(os.path.join(FRONTEND, "lib", "runs.ts")) as f:
+        source = f.read()
+    openers = source[source.index("export const OPENERS"):]
+    openers = openers[: openers.index("\n}\n")]
+    assert set(re.findall(r"^  ([a-z_]+): \(read, loaders(?:, focus(?:, root)?)?\) =>", openers, re.M)) == set(kinds.KINDS)
+    pages = source[source.index("export const RUN_PAGES"):]
+    pages = pages[: pages.index("\n}\n")]
+    frontend = {page: (path, param or "run") for page, path, param in re.findall(r"^  ([a-z]+): \{ path: '([^']+)'[^}]*?(?:param: '([a-z]+)')? \}", pages, re.M)}
+    assert set(frontend) == set(RUN_PAGES)
+    # runPath: `${page.path}?${page.param ?? 'run'}=${encodeURIComponent(run.id)}`
+    assert "`${page.path}?${page.param ?? 'run'}=${encodeURIComponent(run.id)}`" in source
+    for kind in kinds.KINDS.values():
+        path, param = frontend[kind.page]
+        assert run_route(kind.page, "sweep-1a2b3c4d") == f"{path}?{param}=sweep-1a2b3c4d", kind.id
+    assert frontend["generate"][1] == "id" and run_route("generate", "a b/c") == "/generate?id=a%20b%2Fc"
+
+
+@pytest.mark.skipif(not os.path.isdir(BRIDGES), reason="needs the frontend next to the backend")
+def test_every_tool_has_its_words():
+    """Each tool reads as what it does: in replies (a tool name written as code) and on its row in the panel."""
+    from core.assistant.pages import _TOOL_WORDS
+
+    assert set(_TOOL_WORDS) == set(BY_NAME)
+    assert control_names("I'll use `open_run` then `save_run()`.") == "I'll use opening the run then saving the run."
+    with open(os.path.join(FRONTEND, "components", "assistant", "toolWords.ts")) as f:
+        source = f.read()
+    phrases = source[source.index("const PHRASES"):source.index("// What an estimate was for")]
+    assert set(re.findall(r"^  '?([a-z_]+)'?: \{ says:", phrases, re.M)) == set(BY_NAME)
+    actions = source[source.index("const ACTIONS"):source.index("/** A tool call in words")]
+    assert set(re.findall(r"\b([a-z_]+): '", actions)) == set(RUN_TOOLS), "estimate names every run it can price"
 
 
 def test_patches_are_checked():

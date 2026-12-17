@@ -60,6 +60,7 @@ ESTIMATE_ACTIONS = (
     "run_geometry",
     "run_patching",
     "save_probe",
+    "save_run",
     "score_probe",
     "start_autointerp_job",
     "steer_geometry",
@@ -170,6 +171,8 @@ CORPUS = _string("Which of the SAE's atlases to read, by corpus (openwebtext, wi
 FEATURE = _integer("The feature's index")
 PROBE_ID = _integer("A saved probe's ID (list_probes gives them; save_probe saves one from a sweep)")
 BRIDGED = tuple(p for p in PAGE_IDS if PAGES[p].bridged)
+# The pages whose runs are stored (services/runs/kinds.py's pages; a test checks they match)
+RUN_PAGES = ("generate", "attribution", "circuits", "sae", "probes", "geometry", "diff")
 
 # core.attribution.tasks.TASKS and core.attribution.budget.ABLATION_METHODS (a test checks they match)
 ATTRIBUTION_TASKS = ("ioi", "induction", "agreement", "capitals")
@@ -349,8 +352,9 @@ TOOLS: tuple[Tool, ...] = tuple(sorted((
     ),
     Tool(
         "get_balance", READ,
-        "The user's available credit balance, and the free assistant messages left today (the note before each user "
-        "message already gives the balance: call this for the free messages, or after runs).",
+        "The user's available credit balance, the free assistant messages left today, and their storage used and its "
+        "limit (the note before each user message already gives the balance: call this for the free messages or "
+        "storage, or after runs).",
         {},
         lambda a: "Balance",
     ),
@@ -408,13 +412,17 @@ TOOLS: tuple[Tool, ...] = tuple(sorted((
     ),
     Tool(
         "get_run", READ,
-        "A kept run read again by its run_id, free: a Probe Lab sweep (every probe type's best position and its test "
-        "and control AUROC at every position), a Geometry Lab run (every hypothesis's fit at every position), an "
-        "Attribution sweep (the gap, every head's estimate, the top layers and position cells) or a Model Diff run. "
-        "It also says until when the run is kept (runs are stored in the user's account for 30 days). Use it for a run "
-        "on the user's screen (its page state gives the run_id) or one from earlier in the chat, before any charged rerun.",
-        {"run_id": _string("The run's ID (sweep-…, geometry-…, attribution-… or diff-…)")},
-        lambda a: f"Run · {a.get('run_id', '')}",
+        "A stored run of the user's read again by its run_id, free: any run the instrument pages keep, as its own run "
+        "tool reports it (a sweep's AUROC at every position, a geometry run's fits, an attribution sweep with every "
+        "head's estimate, a verify, a steer, a graph, an SAE analysis, a generation's text …), with its name, whether "
+        "it's saved or until when it's kept, and the runs made from it. With run_id \"\": the user's newest 20 runs "
+        "instead, on every page or one. Use it for a run on the user's screen (its page state gives the run_id), one "
+        "from earlier in the chat or one the user describes, before any charged rerun.",
+        {
+            "run_id": _string("A run's ID (a generation's is its activation ID, a circuit graph's its graph_id), or \"\" to list the user's runs"),
+            "page": _enum(("",) + RUN_PAGES, "With run_id \"\": only this page's runs, or \"\" for every page's"),
+        },
+        lambda a: f"Run · {a.get('run_id', '')}" if a.get("run_id") else "Your runs",
     ),
     Tool(
         "get_transactions", READ,
@@ -469,6 +477,14 @@ TOOLS: tuple[Tool, ...] = tuple(sorted((
         "control too, call set_inputs and highlight in the same reply as this (they wait for the page to open).",
         {"page": {"type": "string", "enum": list(PAGE_IDS)}},
         lambda a: f"Opened {PAGES[a['page']].title if a.get('page') in PAGES else a.get('page', '')}",
+    ),
+    Tool(
+        "open_run", UI,
+        "Open a stored run on its page in the user's browser, by its run_id: the page reads it from the user's account "
+        "with its inputs back in the form (free; nothing runs). A run made from another opens with that run, in its "
+        "own view. An expired or deleted run isn't opened: the result says so.",
+        {"run_id": _string("The run's ID (get_run with \"\" lists the user's runs)")},
+        lambda a: f"Open run · {a.get('run_id', '')}",
     ),
     Tool(
         "search_features", READ,
@@ -814,6 +830,19 @@ TOOLS: tuple[Tool, ...] = tuple(sorted((
             "name": _string("Its name, or \"\" for one from its dataset and layer"),
         },
         lambda a: f"Save probe · position {a.get('layer', '')}",
+    ),
+    Tool(
+        "save_run", RUN,
+        "Save a stored run of the user's (free): it's then kept until they delete it, under the name you give, and "
+        "counts against their storage. When the storage is full nothing is saved, and the result says what is used and "
+        "the two ways to make room. A run is saved together with the runs made from it: given a follow-up's run_id, "
+        "it saves the run that one follows and the name goes to the follow-up. On a run that is already saved it only "
+        "renames. Unsaving and deleting are the user's alone." + RUN_NOTE,
+        {
+            "run_id": _string("The run's ID"),
+            "name": _string("Its new name, or \"\" to keep the name it has"),
+        },
+        lambda a: f"Save run · {a.get('name') or a.get('run_id', '')}",
     ),
     Tool(
         "score_probe", RUN,

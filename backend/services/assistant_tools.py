@@ -966,16 +966,20 @@ def _available(db: Session, user: User) -> float:
 
 async def get_balance(db: Session, user: User, ctx: ToolContext, args: dict) -> ToolOutcome:
     from services.assistant import free_left
+    from services.assistant_runs import storage_mb
     from services.credit_service import get_credit_balance
+    from services.runs import usage
 
     balance = get_credit_balance(db, user.id)
     return ToolOutcome({
         "available_usd": _round(float(balance.available_balance), 2) if balance else 0.0,
         "reserved_usd": _round(float(balance.reserved_usd), 2) if balance else 0.0,
         "free_messages_left_today": free_left(db, user.id),
+        "storage": storage_mb(*usage.used_and_limit(db, user.id)),
         "note": "available_usd is what runs and messages can spend; reserved_usd is held by running jobs. Free messages are "
                 "the assistant's on Claude Haiku 5.5 only. Credits are bought on the Settings page ($5 to $500 a purchase); "
-                "get_transactions reads what was spent on what",
+                "get_transactions reads what was spent on what. storage: what the account's saved runs, saved probes, chats, "
+                "custom model, dataset and uploaded SAE count for against its limit (Settings → Storage lists them)",
     })
 
 
@@ -1228,58 +1232,96 @@ async def compare_geometry(db: Session, user: User, ctx: ToolContext, args: dict
     })
 
 
-RUN_KINDS = {"sweep": ("train_probe", "the Probe Lab"), "geometry": ("run_geometry", "the Geometry Lab"),
-             "attribution": ("run_attribution", "the Attribution page"), "diff": ("a Model Diff run", "the Model Diff page")}
+RUNS_LISTED = 20
+FOLLOW_UPS_LISTED = 12
+
+
+def _run_brief(run: dict) -> dict:
+    """A stored run as a list shows it (services/runs/store.py's info)."""
+    out = {
+        "run_id": run["id"], "kind": run["label"], "page": run["page"], "name": run["title"],
+        "shows": (run.get("summary") or {}).get("line"), "model": run.get("model"), "made": run["created_at"],
+    }
+    if run["status"] != "stored":
+        out["expired"] = True
+    elif run["saved"]:
+        out["saved"] = True
+    else:
+        out["kept_until"] = run.get("expires_at")
+    return out
+
+
+def _list_runs(db: Session, user: User, page: str) -> ToolOutcome:
+    """The user's newest runs that nothing precedes, on every page or one (free)."""
+    from datetime import datetime
+
+    from services.runs import kinds, store
+
+    pages = sorted({kind.page for kind in kinds.KINDS.values()})
+    if page and page not in pages:
+        return ToolOutcome({"error": f"page is \"\" or one of: {', '.join(pages)}"}, error=True, chip="Your runs")
+    runs, total = store.list_runs(db, user.id, page=page or None, limit=RUNS_LISTED)
+    out: dict[str, Any] = {
+        "now": datetime.utcnow().isoformat(timespec="seconds") + "Z",
+        "runs": [_run_brief(run) for run in runs],
+        "listed": f"the newest {len(runs)} of {total}" + (f" on {PAGES[page].title}" if page else ""),
+        "note": "Newest first; times are UTC and now is the server's time. A run made from another (a steer of a sweep, a verify, "
+                "an intervention on a graph) isn't listed here: reading its run lists it. name is what the user's Runs lists "
+                "show; an expired run has only this record left. open_run opens one on its page and save_run keeps one, both free",
+    }
+    if total > len(runs) and not page:
+        out["more"] = "Give page to list one page's runs"
+    return ToolOutcome(out, chip="Your runs" + (f" · {PAGES[page].title}" if page else ""))
+
+
+def _run_missing(run_id: str) -> str:
+    return ("No run with that run_id among the user's stored runs: it was deleted, it couldn't be stored, or the ID is wrong "
+            "(get_run with \"\" lists the runs they have)")
 
 
 async def get_run(db: Session, user: User, ctx: ToolContext, args: dict) -> ToolOutcome:
-    """A stored Probe Lab sweep, Geometry Lab run, Attribution sweep or Model Diff run, read again by its run_id (free)."""
+    """One of the user's stored runs, of any kind, read again by its run_id; or with "" the list of their newest ones (free)."""
     from services import assistant_runs
     from services.runs import store
 
     run_id = (args.get("run_id") or "").strip()
-    chip = f"Run · {run_id}"
     if not run_id:
-        return ToolOutcome({"error": "Give a run_id (a run's result or its page's state gives it)"}, error=True, chip=chip)
+        return _list_runs(db, user, (args.get("page") or "").strip())
+    chip = f"Run · {run_id}"
     try:
-        kept = await store.load(db, user.id, run_id)
+        info, summary, kept = await assistant_runs.read_stored(db, user, run_id)
     except store.RunGone as e:
-        tool_name, page = RUN_KINDS.get(e.info.get("kind"), ("the run", "its page"))
         record = {k: e.info.get(k) for k in ("kind", "title", "model", "summary", "created_at", "expires_at")}
         return ToolOutcome({
             "kept": False, "record": record,
             "error": f"This run's result is gone: {'it expired (runs are kept 30 days unless saved)' if e.code == 'expired' else 'its stored parts are missing'}. "
-                     f"record is what is left of it; tools that take a run_id need it run again ({tool_name})",
+                     "record is what is left of it; it can't be opened or saved, and tools that take a run_id need it run again",
         }, error=True, chip=chip)
     except store.RunNotFound:
-        return ToolOutcome({
-            "kept": False,
-            "error": "No run with that run_id among the user's stored runs: it was deleted, or the ID is wrong. Its page may still "
-                     "show it, and then the page state has its numbers; tools that take a run_id need it run again",
-        }, error=True, chip=chip)
-    run, kind, view = kept.doc, kept.info.get("kind"), kept.info.get("view")
-    if kind == "sweep":
-        summary = assistant_runs._sweep_summary(run)
-    elif kind == "geometry":
-        summary = assistant_runs._geometry_summary(run)
-    elif kind == "attribution":
-        summary = assistant_runs._attribution_summary({**run, "run_id": run_id}, every_head=True)
-    elif kind == "diff":
-        if view == "layers":
-            summary = assistant_runs._diff_layers_summary(run)
-        elif view == "directions":
-            summary = assistant_runs._diff_directions_summary(run)
-        else:
-            summary = assistant_runs._diff_patch_summary(run)
-        summary = {"view": view, **summary}
-    else:
-        return ToolOutcome({"error": f"get_run doesn't read {kind} runs yet"}, error=True, chip=chip)
-    if kept.kept:
-        summary = {**summary, "run_id": run_id, "kept": True, "kept_until": kept.info.get("expires_at")}
-    else:
+        return ToolOutcome({"kept": False, "error": _run_missing(run_id) + ". Its page may still show it, and then the page state has its numbers"},
+                           error=True, chip=chip)
+    head: dict[str, Any] = {"run_id": run_id, "kind": info.get("label"), "name": info.get("title"), "made": info.get("created_at")}
+    if not kept:
         # It couldn't be stored: it is only in the server's memory, for a few hours
-        summary = {**summary, "run_id": run_id, "kept": False, "note": "This run couldn't be stored; it can be read again for a few hours only"}
-    return ToolOutcome(summary, chip=chip)
+        return ToolOutcome({**summary, **head, "kept": False, "note": "This run couldn't be stored; it can be read again for a few hours only"}, chip=chip)
+    head["kept"] = True
+    if info.get("saved"):
+        head["saved"] = True
+    else:
+        head["kept_until"] = info.get("expires_at")
+    if info.get("parent"):
+        head["follows"] = info["parent"]
+    else:
+        try:
+            follow_ups = store.get_info(db, user.id, run_id).get("follow_ups") or []
+        except store.RunNotFound:
+            follow_ups = []
+        if follow_ups:
+            head["follow_ups"] = [
+                {"run_id": f["id"], "kind": f["label"], "name": f["title"], "shows": (f.get("summary") or {}).get("line"), "made": f["created_at"]}
+                for f in follow_ups[:FOLLOW_UPS_LISTED]
+            ]
+    return ToolOutcome({**summary, **head}, chip=f"Run · {_short(info.get('title') or run_id)}")
 
 
 COUNTED_TEXTS = 40
@@ -1357,6 +1399,45 @@ async def navigate(db: Session, user: User, ctx: ToolContext, args: dict) -> Too
     return ToolOutcome(
         {"status": "sent", "page": page.id, "note": f"{page.title} opens in the user's browser"},
         chip=f"Opened {page.title}", ui={"type": "navigate", "page": page.id, "route": page.route},
+    )
+
+
+async def open_run(db: Session, user: User, ctx: ToolContext, args: dict) -> ToolOutcome:
+    """A stored run opened on its page by its address (the browser reads it from the account: no GPU, no charge)."""
+    from core.assistant.pages import run_route
+    from services.runs import cache, kinds, store
+
+    run_id = (args.get("run_id") or "").strip()
+    chip = "Open run"
+    try:
+        run = store.get_info(db, user.id, run_id)
+    except store.RunNotFound:
+        held = cache.get(user.id, run_id) if run_id else None
+        if held is not None and not held.kept:
+            return ToolOutcome({"error": "This run couldn't be stored, so it has no address to open; its page shows it while it is open there"},
+                               error=True, chip=chip)
+        return ToolOutcome({"error": _run_missing(run_id) + ". Nothing was opened"}, error=True, chip=chip)
+    title = run.get("title") or run_id
+    chip = f"Open run · {_short(title)}"
+    if run["status"] != "stored":
+        gone = (f"expired on {(run.get('expires_at') or '')[:10]} (runs are kept 30 days unless saved)" if run["status"] == "expired"
+                else "can't be read any more: its stored parts are missing")
+        return ToolOutcome({"error": f"{title!r} {gone}. Only a record of it is left, so nothing was opened; running it again makes a new one",
+                            "record": {k: run.get(k) for k in ("kind", "title", "model", "summary", "created_at", "expires_at")}},
+                           error=True, chip=chip)
+    kind = kinds.KINDS.get(run["kind"])
+    page = PAGES.get(kind.page) if kind else None
+    if page is None or run["kind"] == "sae_compare":
+        return ToolOutcome({"error": f"{title!r} is kept, but a comparison of SAEs can't be reopened on its page: it downloads from the SAE "
+                                     "page's Runs list and from Settings → Storage. get_run reads its numbers. Nothing was opened"},
+                           error=True, chip=chip)
+    return ToolOutcome(
+        {"status": "sent", "run_id": run_id, "name": title, "page": page.id,
+         "note": f"It opens on {page.title} in the user's browser, read from their account with its inputs back in the form: "
+                 "nothing runs and nothing is charged"
+                 + (" (with the run it follows, in its own view)" if run.get("parent") else "")},
+        chip=f"Opened {_short(title)}", ui={"type": "navigate", "page": page.id, "route": run_route(page.id, run_id)},
+        run={"id": run_id, "page": page.id},
     )
 
 
@@ -1608,6 +1689,7 @@ EXECUTORS: dict[str, Callable[[Session, User, ToolContext, dict], Awaitable[Tool
     "list_probes": list_probes,
     "list_saes": list_saes,
     "navigate": navigate,
+    "open_run": open_run,
     "search_features": search_features,
     "set_inputs": set_inputs,
 }

@@ -295,6 +295,17 @@ def sae_key(ref: dict) -> str:
     return f"external:{ref['sae_id']}"
 
 
+# The address parameter a page's stored runs open by (the frontend's RUN_PAGES in lib/runs.ts): `run`, unless it says otherwise
+RUN_PARAMS = {"generate": "id"}
+
+
+def run_route(page_id: str, run_id: str) -> str:
+    """Where a stored run opens: its page with ?run=<id> (a generation: ?id=), as the frontend's runPath gives it."""
+    from urllib.parse import quote
+
+    return f"{PAGES[page_id].route}?{RUN_PARAMS.get(page_id, 'run')}={quote(run_id, safe='')}"
+
+
 def page_for_route(route: str) -> Optional[Page]:
     path = (route or "").split("?")[0].rstrip("/") or "/"
     return next((p for p in PAGES.values() if p.route == path), None)
@@ -324,9 +335,9 @@ _TOOL_WORDS = {
     "get_community": "a read of the community", "get_feature": "a read of the feature", "get_probe": "a read of the saved probe",
     "get_run": "a read of the kept run", "get_transactions": "a read of your transactions", "highlight": "a pointer to the control",
     "intervene_circuit": "an intervention on the graph", "list_jobs": "a look at your jobs", "list_models": "the model list",
-    "list_probes": "your saved probes", "list_saes": "the SAE list", "navigate": "opening the page",
+    "list_probes": "your saved probes", "list_saes": "the SAE list", "navigate": "opening the page", "open_run": "opening the run",
     "run_attribution": "an attribution sweep", "run_geometry": "a geometry run", "run_patching": "a patched continuation",
-    "save_probe": "saving the probe", "score_probe": "probe scoring", "search_features": "a feature search",
+    "save_probe": "saving the probe", "save_run": "saving the run", "score_probe": "probe scoring", "search_features": "a feature search",
     "set_inputs": "filling the page", "start_autointerp_job": "an autointerp job", "steer_geometry": "steering along the concept",
     "steer_probe": "probe steering", "test_hypothesis": "a hypothesis test", "trace_circuit": "a circuit trace",
     "train_probe": "a probe sweep", "verify_attribution": "exact patching",

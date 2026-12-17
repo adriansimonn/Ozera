@@ -78,7 +78,8 @@ class ToolOutcome:
     What a tool gives back: its result for Claude, and for the panel a chip and maybe a UI
     action. A run also gives the page its full result ({"page", "data"}, opened there) and what
     its service charged. A run that was kept in the user's account is named on its chip
-    (run_id and the page it opens on), so the chip opens it after a reload and on a later day.
+    (run_id and the page it opens on), so the chip opens it after a reload and on a later day;
+    a tool that is about a stored run without making one (opening it, saving it) names it in `run`.
     """
 
     content: Any
@@ -87,6 +88,8 @@ class ToolOutcome:
     ui: Optional[dict] = None
     result: Optional[dict] = None
     charged: Optional[float] = None
+    # The stored run it is about, {"id", "page"}, when its result isn't one
+    run: Optional[dict] = None
 
 
 @dataclass
@@ -527,7 +530,7 @@ def _finish_chip(chip: dict, outcome: ToolOutcome, emit: Emit) -> dict:
     chip["status"] = "error" if outcome.error else "done"
     if outcome.charged is not None:
         chip["charged"] = round(outcome.charged, 4)
-    run = kept_run(outcome.result) if not outcome.error else None
+    run = (kept_run(outcome.result) or outcome.run) if not outcome.error else None
     if run is not None:
         chip["run_id"], chip["run_page"] = run["id"], run["page"]
     emit({"type": "tool", **chip})
