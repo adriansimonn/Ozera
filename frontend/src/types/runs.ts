@@ -32,8 +32,12 @@ export interface StoredRun {
   models: RunModel[]
   /** Display facts; `line` is what a list prints under the title */
   summary: { line?: string } & Record<string, unknown>
-  status: 'stored' | 'expired' | 'lost'
+  /** "unkept": a generation that couldn't be stored, held by the server for a few hours */
+  status: 'stored' | 'expired' | 'lost' | 'unkept'
   saved: boolean
+  /** A stored generation's attention: kept, or dropped once its own time has passed */
+  attention?: 'kept' | 'dropped' | null
+  attention_expires_at?: string | null
   /** A custom model it was made on has since been retrained, replaced or deleted */
   model_changed?: boolean
   bytes: number
@@ -47,6 +51,8 @@ export interface RunPart {
   /** `result`, or `in-<sha256>` for an uploaded input the request refers to as {"$blob": sha256} */
   name: string
   bytes: number
+  /** application/json, or application/octet-stream for a stored generation's attention */
+  type?: string
   /** A signed URL to read it from directly (with a bare fetch), or null: read it through the backend */
   url: string | null
 }

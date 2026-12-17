@@ -6,27 +6,19 @@ import { getSupabaseToken } from '../lib/supabase'
 import { useAuthStore } from '../stores/authStore'
 
 import type {
-  ActivationData,
-  ActivationSummary,
   ActivationSummaryWithInfo,
   FlowActivations,
-  GenerateWithActivationsResponse,
+  LayerActivations,
   LogitAttribution,
   LogitLens,
   OpenSourceModelInfo,
   ModelCacheStatus,
   ModelDownloadResponse,
   ModelFamilyInfo,
-  TensorData,
   TopKLogits,
 } from '../types/model'
 import type {
-  CaptureActivationsRequest,
-  CaptureActivationsResponse,
-  CapturedActivationSummary,
-  CapturedActivationDetail,
   RunPatchingRequest,
-  RunPatchingWithCapturedRequest,
   PatchingResult,
   PatchingModelInfo,
   ModelLayerInfo,
@@ -155,7 +147,7 @@ import type {
   BatchExportRequest,
 } from '../types/export'
 
-import type { RunDetail, RunListResponse, RunPart, RunSort, RunUsage, StoredRun } from '../types/runs'
+import type { RunDetail, RunListResponse, RunPart, RunSort, RunUsage, Stored, StoredRun } from '../types/runs'
 
 const API_BASE_URL = import.meta.env.VITE_API_URL || (import.meta.env.VITE_APP_ENV === 'production' ? 'https://api.ozera.app' : 'http://localhost:8000')
 
@@ -462,8 +454,10 @@ export interface GenerationDone {
   generated_tokens?: number
   finish_reason?: FinishReason | null
   charged_usd?: number
-  // Streams with activations: none if stopped before any tokens were generated
+  // Streams with activations: the stored generation's ID (none if stopped before any tokens were generated)
   activation_id?: string | null
+  // Streams with activations: whether the capture was kept in the account
+  stored?: Stored | null
 }
 
 interface StreamEvent extends GenerationDone {
@@ -809,119 +803,71 @@ class OzeraAPIClient {
   }
 
   /**
-   * Get activation data by ID.
-   */
-  async getActivations(activationId: string): Promise<ActivationData> {
-    const response = await fetchWithTimeout(`${this.baseUrl}/activations/${activationId}`, {
-      headers: getAuthHeaders(),
-    })
-
-    if (!response.ok) {
-      throw new Error(`Failed to get activations: ${response.statusText}`)
-    }
-
-    const data = await response.json()
-    return decodeTensorData(data)
-  }
-
-  /**
-   * Get activation summary (metadata only, no tensors).
-   * Enhanced with layer info and tensor info for lazy loading.
+   * A stored generation without its tensors: tokens, counts, shapes, which views it has, the
+   * run it is kept as, and where each layer's attention is read from. Fails with status 404
+   * for an ID that isn't the user's and 410 (code "expired", with its record) once it has expired.
    */
   async getActivationSummary(activationId: string): Promise<ActivationSummaryWithInfo> {
-    const response = await fetchWithTimeout(`${this.baseUrl}/activations/${activationId}/summary`, {
-      headers: getAuthHeaders(),
-    })
-
-    if (!response.ok) {
-      throw new Error(`Failed to get activation summary: ${response.statusText}`)
-    }
-
+    const response = await fetchWithTimeout(
+      `${this.baseUrl}/activations/${encodeURIComponent(activationId)}/summary`,
+      { headers: getAuthHeaders() },
+      RUN_READ_TIMEOUT_MS,
+    )
+    if (!response.ok) throw await responseError(response, 'Failed to load the generation')
     return response.json()
   }
 
   /**
-   * Get activations for a specific layer (lazy loading).
-   * Use this to load individual layers on-demand instead of loading all at once.
+   * A layer's attention weights through the backend, as JSON: for a store that signs no URL,
+   * and for a generation that couldn't be kept. (A stored one is read by getAttentionPart.)
    */
-  async getLayerActivations(activationId: string, layerIdx: number): Promise<{ layer_idx: number; activations: Record<string, any> }> {
-    const response = await fetchWithTimeout(`${this.baseUrl}/activations/${activationId}/layer/${layerIdx}`, {
-      headers: getAuthHeaders(),
-    })
+  async getLayerActivations(activationId: string, layerIdx: number): Promise<{ layer_idx: number; activations: LayerActivations }> {
+    const response = await fetchWithTimeout(
+      `${this.baseUrl}/activations/${encodeURIComponent(activationId)}/layer/${layerIdx}`,
+      { headers: getAuthHeaders() },
+      RUN_READ_TIMEOUT_MS,
+    )
+    if (!response.ok) throw await responseError(response, 'Failed to load attention')
+    return decodeTensorData(await response.json())
+  }
 
-    if (!response.ok) {
-      throw new Error(`Failed to get layer activations: ${response.statusText}`)
-    }
-
-    const data = await response.json()
-    return decodeTensorData(data)
+  /**
+   * A layer's attention part from its signed URL (lib/attention.ts decodes it). A bare fetch:
+   * the bucket refuses a request with any custom header, and the same URL again comes from
+   * the browser's cache. The part is stored gzipped; the browser inflates it.
+   */
+  async getAttentionPart(url: string): Promise<ArrayBuffer> {
+    const response = await fetchWithTimeout(url, undefined, RUN_READ_TIMEOUT_MS)
+    if (!response.ok) throw new Error('Failed to load attention')
+    return response.arrayBuffer()
   }
 
   /**
    * Get the first `dims` hidden dimensions of every layer's residual stream and of the
-   * input embeddings: all the generation flow visualization reads, instead of every layer in full.
+   * input embeddings: all the generation flow visualization reads.
    */
   async getFlowActivations(activationId: string, dims: number): Promise<FlowActivations> {
-    const response = await fetchWithTimeout(`${this.baseUrl}/activations/${activationId}/flow?dims=${dims}`, {
-      headers: getAuthHeaders(),
-    })
-
-    if (!response.ok) {
-      throw new Error(`Failed to get flow activations: ${response.statusText}`)
-    }
-
-    const data = await response.json()
-    return decodeTensorData(data)
+    const response = await fetchWithTimeout(
+      `${this.baseUrl}/activations/${encodeURIComponent(activationId)}/flow?dims=${dims}`,
+      { headers: getAuthHeaders() },
+      RUN_READ_TIMEOUT_MS,
+    )
+    if (!response.ok) throw await responseError(response, 'Failed to load the generation flow')
+    return decodeTensorData(await response.json())
   }
 
-  /**
-   * Get a specific top-level tensor (lazy loading).
-   * Valid tensor names: token_embeddings, positional_embeddings, combined_embeddings, final_layer_norm, logits,
-   * top_k_logits, logit_lens, logit_attribution
-   */
+  /** What a stored generation keeps by name: top_k_logits, logit_lens or logit_attribution. */
   async getTensorActivation(
     activationId: string,
     tensorName: string,
-  ): Promise<{ tensor_name: string; data: TensorData | TopKLogits | LogitLens | LogitAttribution }> {
-    const response = await fetchWithTimeout(`${this.baseUrl}/activations/${activationId}/tensor/${tensorName}`, {
-      headers: getAuthHeaders(),
-    })
-
-    if (!response.ok) {
-      throw new Error(`Failed to get tensor activation: ${response.statusText}`)
-    }
-
-    const data = await response.json()
-    return decodeTensorData(data)
-  }
-
-  /**
-   * List all stored activations.
-   */
-  async listActivations(): Promise<ActivationSummary[]> {
-    const response = await fetchWithTimeout(`${this.baseUrl}/activations`, {
-      headers: getAuthHeaders(),
-    })
-
-    if (!response.ok) {
-      throw new Error(`Failed to list activations: ${response.statusText}`)
-    }
-
-    return response.json()
-  }
-
-  /**
-   * Delete activation data.
-   */
-  async deleteActivations(activationId: string): Promise<void> {
-    const response = await fetchWithTimeout(`${this.baseUrl}/activations/${activationId}`, {
-      method: 'DELETE',
-      headers: getAuthHeaders(),
-    })
-
-    if (!response.ok) {
-      throw new Error(`Failed to delete activations: ${response.statusText}`)
-    }
+  ): Promise<{ tensor_name: string; data: TopKLogits | LogitLens | LogitAttribution }> {
+    const response = await fetchWithTimeout(
+      `${this.baseUrl}/activations/${encodeURIComponent(activationId)}/tensor/${tensorName}`,
+      { headers: getAuthHeaders() },
+      RUN_READ_TIMEOUT_MS,
+    )
+    if (!response.ok) throw await responseError(response, 'Failed to load the view')
+    return decodeTensorData(await response.json())
   }
 
   // ============= Dataset Management =============
@@ -1524,116 +1470,7 @@ class OzeraAPIClient {
     }
   }
 
-  /**
-   * Generate text with activations using an open-source model.
-   */
-  async generateOpenSourceWithActivations(request: GenerateRequest): Promise<GenerateWithActivationsResponse> {
-    const response = await fetchWithTimeout(`${this.baseUrl}/open-source/generate/with-activations`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...getAuthHeaders(),
-      },
-      body: JSON.stringify(request),
-    }, GPU_TIMEOUT_MS)
-
-    if (!response.ok) {
-      const error = await response.json()
-      if (response.status === 402) {
-        throw new Error('INSUFFICIENT_CREDITS')
-      }
-      throw new Error(error.detail || `Generation with activations failed: ${response.statusText}`)
-    }
-
-    notifyCreditsChanged()
-    return response.json()
-  }
-
   // ============= Activation Patching =============
-
-  /**
-   * Capture source activations for patching.
-   */
-  async captureActivations(request: CaptureActivationsRequest): Promise<CaptureActivationsResponse> {
-    const response = await fetchWithTimeout(`${this.baseUrl}/patching/capture`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...getAuthHeaders(),
-      },
-      body: JSON.stringify(request),
-    }, GPU_TIMEOUT_MS)
-
-    if (!response.ok) {
-      const error = await response.json()
-      if (response.status === 402) {
-        throw new Error('INSUFFICIENT_CREDITS')
-      }
-      throw new Error(error.detail || `Failed to capture activations: ${response.statusText}`)
-    }
-
-    notifyCreditsChanged()
-    return response.json()
-  }
-
-  /**
-   * List all captured activations.
-   */
-  async listCapturedActivations(): Promise<CapturedActivationSummary[]> {
-    const response = await fetchWithTimeout(`${this.baseUrl}/patching/activations`, {
-      headers: getAuthHeaders(),
-    })
-
-    if (!response.ok) {
-      throw new Error(`Failed to list captured activations: ${response.statusText}`)
-    }
-
-    return response.json()
-  }
-
-  /**
-   * Get detailed info for a captured activation.
-   */
-  async getCapturedActivation(activationId: string): Promise<CapturedActivationDetail> {
-    const response = await fetchWithTimeout(`${this.baseUrl}/patching/activations/${activationId}`, {
-      headers: getAuthHeaders(),
-    })
-
-    if (!response.ok) {
-      throw new Error(`Failed to get captured activation: ${response.statusText}`)
-    }
-
-    const data = await response.json()
-    return decodeTensorData(data)
-  }
-
-  /**
-   * Delete a specific captured activation.
-   */
-  async deleteCapturedActivation(activationId: string): Promise<void> {
-    const response = await fetchWithTimeout(`${this.baseUrl}/patching/activations/${activationId}`, {
-      method: 'DELETE',
-      headers: getAuthHeaders(),
-    })
-
-    if (!response.ok) {
-      throw new Error(`Failed to delete captured activation: ${response.statusText}`)
-    }
-  }
-
-  /**
-   * Clear all captured activations.
-   */
-  async clearCapturedActivations(): Promise<void> {
-    const response = await fetchWithTimeout(`${this.baseUrl}/patching/activations`, {
-      method: 'DELETE',
-      headers: getAuthHeaders(),
-    })
-
-    if (!response.ok) {
-      throw new Error(`Failed to clear captured activations: ${response.statusText}`)
-    }
-  }
 
   /**
    * Run a full patching experiment (captures source, then runs patching).
@@ -1654,31 +1491,6 @@ class OzeraAPIClient {
         throw new Error('INSUFFICIENT_CREDITS')
       }
       throw new Error(error.detail || `Failed to run patching experiment: ${response.statusText}`)
-    }
-
-    notifyCreditsChanged()
-    return response.json()
-  }
-
-  /**
-   * Run patching with pre-captured activations.
-   */
-  async runPatchingWithCaptured(request: RunPatchingWithCapturedRequest): Promise<PatchingResult> {
-    const response = await fetchWithTimeout(`${this.baseUrl}/patching/run-with-captured`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...getAuthHeaders(),
-      },
-      body: JSON.stringify(request),
-    }, GPU_TIMEOUT_MS)
-
-    if (!response.ok) {
-      const error = await response.json()
-      if (response.status === 402) {
-        throw new Error('INSUFFICIENT_CREDITS')
-      }
-      throw new Error(error.detail || `Failed to run patching with captured: ${response.statusText}`)
     }
 
     notifyCreditsChanged()
@@ -3502,6 +3314,11 @@ export interface ReadRun {
   result: unknown
 }
 
+/** Whether a run's part is JSON (every part but a stored generation's attention, which is binary). */
+export function isJsonPart(part: RunPart): boolean {
+  return part.type ? part.type === 'application/json' : !part.name.startsWith('attn-')
+}
+
 /** Stored runs (backend/api/runs.py): listed, read, saved, renamed and deleted. None of it starts a GPU or charges. */
 class RunsAPIClient {
   private baseUrl: string
@@ -3572,7 +3389,8 @@ class RunsAPIClient {
   async download(id: string): Promise<ReadRun> {
     const { parts, inputs, ...run } = await this.get(id)
     const read: Record<string, unknown> = {}
-    for (const part of parts) read[part.name] = await this.part(id, part)
+    // A stored generation's attention parts are binary: its download is everything else (its core)
+    for (const part of parts) if (isJsonPart(part)) read[part.name] = await this.part(id, part)
     const resolve = (value: unknown): unknown => {
       if (Array.isArray(value)) return value.map(resolve)
       if (value && typeof value === 'object') {
@@ -3582,7 +3400,7 @@ class RunsAPIClient {
       }
       return value
     }
-    return { run, inputs: resolve(inputs), result: read.result ?? null }
+    return { run, inputs: resolve(inputs), result: read.result ?? read.core ?? null }
   }
 
   /** Delete a run: its result, the inputs no other run uses, and its row. */

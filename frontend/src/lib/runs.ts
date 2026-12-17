@@ -7,7 +7,7 @@
  * starts no GPU and charges nothing.
  */
 
-import { decodeAttributionRun, decodeLayersRun, decodeTensorData, runsClient, type ReadRun } from '../api/client'
+import { decodeAttributionRun, decodeLayersRun, decodeTensorData, isJsonPart, runsClient, type ReadRun } from '../api/client'
 import type { AttributionRun, PairSpec } from '../types/attribution'
 import type { DirectionsRun, LayersRun, PatchRun, TextSpec } from '../types/diff'
 import type { GeometryRun } from '../types/geometry'
@@ -15,19 +15,21 @@ import type { ParsedProbeDataset, ProbeRunResult, ReadSpan, TrainProbesRequest }
 import type { Stored, StoredRun } from '../types/runs'
 
 /** The app pages whose runs are stored */
-export type RunPage = 'probes' | 'geometry' | 'attribution' | 'diff'
+export type RunPage = 'generate' | 'probes' | 'geometry' | 'attribution' | 'diff'
 
-export const RUN_PAGES: Record<RunPage, { path: string; label: string }> = {
+/** Each page's path, and the address parameter its runs open by (`run`, unless it says otherwise) */
+export const RUN_PAGES: Record<RunPage, { path: string; label: string; param?: string }> = {
+  generate: { path: '/generate', label: 'Generate', param: 'id' },
   probes: { path: '/probes', label: 'Probe Lab' },
   geometry: { path: '/geometry', label: 'Geometry Lab' },
   attribution: { path: '/attribution', label: 'Attribution' },
   diff: { path: '/diff', label: 'Model Diff' },
 }
 
-/** Where a run opens: its page with `?run=`, or null for a kind no page opens yet. */
+/** Where a run opens: its page with `?run=` (a generation: `?id=`), or null for a kind no page opens yet. */
 export function runPath(run: Pick<StoredRun, 'id' | 'page'>): string | null {
   const page = run.page && run.page in RUN_PAGES ? RUN_PAGES[run.page as RunPage] : null
-  return page ? `${page.path}?run=${encodeURIComponent(run.id)}` : null
+  return page ? `${page.path}?${page.param ?? 'run'}=${encodeURIComponent(run.id)}` : null
 }
 
 /**
@@ -63,7 +65,8 @@ export async function readRun(id: string): Promise<ReadRun> {
   let body = held.get(id)
   if (!body) {
     const read: Record<string, unknown> = {}
-    for (const part of parts) read[part.name] = await runsClient.part(id, part)
+    // A generation is read piece by piece by its own page: nothing of it is fetched here
+    for (const part of run.kind === 'generation' ? [] : parts) if (isJsonPart(part)) read[part.name] = await runsClient.part(id, part)
     const resolve = (value: unknown): unknown => {
       if (Array.isArray(value)) return value.map(resolve)
       if (value && typeof value === 'object') {
@@ -99,6 +102,8 @@ export interface RunLoaders {
   diffLayers?: (run: LayersRun, texts?: TextSpec) => void
   diffDirections?: (run: DirectionsRun, texts?: TextSpec) => void
   diffPatch?: (run: PatchRun) => void
+  /** A stored generation is opened by its ID: the Generate page reads it itself */
+  generation?: (id: string) => void
 }
 
 const record = (value: unknown): Record<string, unknown> => (value && typeof value === 'object' ? (value as Record<string, unknown>) : {})
@@ -161,6 +166,11 @@ export const OPENERS: Record<string, (read: ReadRun, loaders: RunLoaders) => boo
       return true
     }
     return false
+  },
+  generation: (read, loaders) => {
+    if (!loaders.generation) return false
+    loaders.generation(read.run.id)
+    return true
   },
 }
 

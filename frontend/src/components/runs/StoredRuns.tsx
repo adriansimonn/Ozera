@@ -176,7 +176,7 @@ export function StoredRuns() {
                     <span className="sr-title">{run.title}</span>
                   )}
                   <span className="sr-meta">
-                    {[run.label, run.summary.line, runDay(runDate(run.created_at))].filter(Boolean).join(' · ')}
+                    {[run.title.startsWith(run.label) ? null : run.label, run.summary.line, runDay(runDate(run.created_at))].filter(Boolean).join(' · ')}
                     {run.model_changed && (
                       <span className="oz-tag sr-tag" title="Its custom model was retrained, replaced or deleted since">
                         Model changed

@@ -2,6 +2,8 @@
  * Type definitions for transformer models and configurations.
  */
 
+import type { StoredRun } from './runs'
+
 /**
  * Model family types for grouping models
  */
@@ -272,6 +274,18 @@ export interface ActivationSummaryWithInfo extends ActivationSummary {
   layer_info: Record<string, TensorStats>[]
   // Also says whether the logit lens and logit attribution were captured (logit_lens, logit_attribution)
   tensor_info: Record<string, Partial<TensorStats> & { k?: number; seq_len?: number; rows?: number; num_layers?: number; num_heads?: number }>
+  /** The run it is kept as in the account (status "unkept": it couldn't be stored, and is readable for a few hours) */
+  run?: StoredRun
+  /** Its attention: kept, or dropped once its time has passed (the rest of the run stays) */
+  attention?: { state: 'kept' | 'dropped' | null; parts: AttentionPart[] }
+}
+
+/** A layer's stored attention: read from `url` (a bare fetch, see lib/attention.ts), or through the backend when there is none */
+export interface AttentionPart {
+  layer: number
+  name: string
+  bytes: number
+  url: string | null
 }
 
 /**
@@ -299,18 +313,6 @@ export interface FlowActivations {
   layers: LayerActivations[]
   combined_embeddings?: TensorData
   token_embeddings?: TensorData
-}
-
-export interface GenerateWithActivationsResponse {
-  text: string
-  activation_id: string
-  prompt: string
-  prompt_tokens: number
-  generated_tokens: number
-  total_tokens: number
-  temperature: number
-  top_k?: number
-  top_p?: number
 }
 
 // ============= SAE Types (Phase 3.2) =============

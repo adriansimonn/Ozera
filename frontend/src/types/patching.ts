@@ -32,65 +32,11 @@ export interface PatchSpec {
 }
 
 /**
- * Request to capture source activations.
- */
-export interface CaptureActivationsRequest {
-  prompt: string
-  model: string
-}
-
-/**
- * Response from capturing activations.
- */
-export interface CaptureActivationsResponse {
-  activation_id: string
-  prompt: string
-  model_type: 'ozera' | 'open_source'
-  model_id: string
-  num_tokens: number
-  num_layers: number
-  decoded_tokens: string[]
-}
-
-/**
- * Summary of captured activations.
- */
-export interface CapturedActivationSummary {
-  id: string
-  prompt: string
-  model_type: 'ozera' | 'open_source'
-  model_id: string
-  num_tokens: number
-  num_layers: number
-}
-
-/**
- * Detailed captured activation info including tokens.
- */
-export interface CapturedActivationDetail extends CapturedActivationSummary {
-  tokens: number[]
-  decoded_tokens: string[]
-  available_keys: string[]
-}
-
-/**
  * Request to run a patching experiment.
  * source_prompt is optional for ablation-only experiments.
  */
 export interface RunPatchingRequest {
   source_prompt?: string | null
-  target_prompt: string
-  model: string
-  patches: PatchSpec[]
-  max_tokens?: number
-  temperature?: number
-}
-
-/**
- * Request to run patching with pre-captured activations.
- */
-export interface RunPatchingWithCapturedRequest {
-  source_activation_id: string
   target_prompt: string
   model: string
   patches: PatchSpec[]

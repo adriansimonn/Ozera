@@ -1,11 +1,17 @@
 /**
- * Lazy loading of stored activations for the visualization panel.
- * Loads a lightweight summary first, then only the data the selected visualization needs.
+ * Lazy loading of a stored generation for the visualization panel: a lightweight summary first,
+ * then only what the selected visualization needs. A generation is a run in the user's account
+ * (kept 30 days unless saved), read by its ID with no GPU and no charge.
+ *
+ * What can go wrong is reported, not swallowed: an ID that is missing or expired is `gone`
+ * (the page shows RunGone), a read that fails is `error`, and a capture whose attention is no
+ * longer kept says so in `attention`.
  */
 
 import { useState, useEffect, useCallback, useRef } from 'react'
-import { apiClient } from '../api/client'
+import { apiClient, type ApiError } from '../api/client'
 import { FLOW_NODES_PER_LAYER } from '../components/visualization/GenerationFlow'
+import { decodeAttention } from '../lib/attention'
 import type {
   ActivationData,
   ActivationSummaryWithInfo,
@@ -16,16 +22,23 @@ import type {
   TensorData,
   TopKLogits,
 } from '../types/model'
+import type { RunGoneInfo, StoredRun } from '../types/runs'
 
 export type VisualizationType = 'network' | 'attention' | 'lens' | 'attribution'
 
 type CachedTensor = TensorData | TopKLogits | LogitLens | LogitAttribution
+
+const message = (err: unknown, fallback: string) => (err instanceof Error && err.message ? err.message : fallback)
 
 export function useActivationData(selectedVisualization: VisualizationType, selectedLayer: number) {
   const [activationData, setActivationData] = useState<ActivationData | null>(null)
   const [loading, setLoading] = useState(false)
   const [layerLoading, setLayerLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  // An ID that can't be opened: expired (its record is left), or not the user's
+  const [gone, setGone] = useState<RunGoneInfo | null>(null)
+  // The run the generation is kept as
+  const [run, setRun] = useState<StoredRun | null>(null)
 
   // Cache for lazily loaded layers and tensors
   const layerCacheRef = useRef<Map<number, LayerActivations>>(new Map())
@@ -71,11 +84,8 @@ export function useActivationData(selectedVisualization: VisualizationType, sele
       tokens: summary.tokens,
       metadata: summary.metadata,
       activations: {
-        token_embeddings: (flow ? flow.token_embeddings : tensorCacheRef.current.get('token_embeddings')) as TensorData | undefined,
-        positional_embeddings: tensorCacheRef.current.get('positional_embeddings') as TensorData | undefined,
-        combined_embeddings: (flow ? flow.combined_embeddings : tensorCacheRef.current.get('combined_embeddings')) as TensorData | undefined,
-        final_layer_norm: tensorCacheRef.current.get('final_layer_norm') as TensorData | undefined,
-        logits: tensorCacheRef.current.get('logits') as TensorData | undefined,
+        token_embeddings: flow?.token_embeddings,
+        combined_embeddings: flow?.combined_embeddings,
         top_k_logits: tensorCacheRef.current.get('top_k_logits') as TopKLogits | undefined,
         logit_lens: tensorCacheRef.current.get('logit_lens') as LogitLens | undefined,
         logit_attribution: tensorCacheRef.current.get('logit_attribution') as LogitAttribution | undefined,
@@ -90,29 +100,40 @@ export function useActivationData(selectedVisualization: VisualizationType, sele
     if (!id || tensorCacheRef.current.has(tensorName)) return
 
     return dedupe(`${id}:tensor:${tensorName}`, async () => {
-      try {
-        const result = await apiClient.getTensorActivation(id, tensorName)
-        if (currentActivationIdRef.current !== id) return // stale
-        tensorCacheRef.current.set(tensorName, result.data)
-      } catch (err) {
-        console.error(`Failed to load tensor ${tensorName}:`, err)
-      }
+      const result = await apiClient.getTensorActivation(id, tensorName)
+      if (currentActivationIdRef.current !== id) return // stale
+      tensorCacheRef.current.set(tensorName, result.data)
     })
   }, [dedupe])
 
-  // Load a specific layer and merge into activation data
+  // A layer's attention: from its part's signed URL when the summary gives one (straight from
+  // the store, and from the browser's cache the next time), else through the backend
   const loadLayer = useCallback(async (layerIdx: number): Promise<void> => {
     const id = currentActivationIdRef.current
-    if (!id || layerCacheRef.current.has(layerIdx)) return
+    const summary = summaryRef.current
+    if (!id || !summary || layerCacheRef.current.has(layerIdx) || summary.attention?.state === 'dropped') return
 
     return dedupe(`${id}:layer:${layerIdx}`, async () => {
-      try {
-        const result = await apiClient.getLayerActivations(id, layerIdx)
-        if (currentActivationIdRef.current !== id) return // stale
-        layerCacheRef.current.set(layerIdx, result.activations as LayerActivations)
-      } catch (err) {
-        console.error(`Failed to load layer ${layerIdx}:`, err)
+      const stats = summary.layer_info?.[layerIdx]?.attn_weights
+      const signed = (from: ActivationSummaryWithInfo) => from.attention?.parts.find((part) => part.layer === layerIdx)?.url
+      let weights: TensorData | undefined
+      let url = signed(summary)
+      if (url) {
+        try {
+          weights = decodeAttention(await apiClient.getAttentionPart(url), stats)
+        } catch {
+          // A signed URL lasts minutes: read the summary again for a fresh one, once
+          const fresh = await apiClient.getActivationSummary(id)
+          if (currentActivationIdRef.current !== id) return
+          summaryRef.current = fresh
+          setRun(fresh.run ?? null)
+          url = signed(fresh)
+          if (url) weights = decodeAttention(await apiClient.getAttentionPart(url), stats)
+        }
       }
+      if (!weights) weights = (await apiClient.getLayerActivations(id, layerIdx)).activations.attn_weights
+      if (currentActivationIdRef.current !== id) return // stale
+      layerCacheRef.current.set(layerIdx, weights ? { attn_weights: weights } : {})
     })
   }, [dedupe])
 
@@ -122,13 +143,9 @@ export function useActivationData(selectedVisualization: VisualizationType, sele
     if (!id || flowRef.current) return
 
     return dedupe(`${id}:flow`, async () => {
-      try {
-        const result = await apiClient.getFlowActivations(id, FLOW_NODES_PER_LAYER)
-        if (currentActivationIdRef.current !== id) return // stale
-        flowRef.current = result
-      } catch (err) {
-        console.error('Failed to load flow activations:', err)
-      }
+      const result = await apiClient.getFlowActivations(id, FLOW_NODES_PER_LAYER)
+      if (currentActivationIdRef.current !== id) return // stale
+      flowRef.current = result
     })
   }, [dedupe])
 
@@ -141,6 +158,7 @@ export function useActivationData(selectedVisualization: VisualizationType, sele
 
     try {
       setLayerLoading(true)
+      setError(null)
 
       if (vizType === 'network') {
         if (!loadedVizRef.current.has('network')) {
@@ -162,9 +180,11 @@ export function useActivationData(selectedVisualization: VisualizationType, sele
       }
 
       // Rebuild activation data from caches
-      if (currentActivationIdRef.current === id) {
-        setActivationData(buildActivationData(summary, selectedVisualizationRef.current))
+      if (currentActivationIdRef.current === id && summaryRef.current) {
+        setActivationData(buildActivationData(summaryRef.current, selectedVisualizationRef.current))
       }
+    } catch (err) {
+      if (currentActivationIdRef.current === id) setError(message(err, 'Failed to load the view'))
     } finally {
       setLayerLoading(false)
     }
@@ -175,6 +195,7 @@ export function useActivationData(selectedVisualization: VisualizationType, sele
     try {
       setLoading(true)
       setError(null)
+      setGone(null)
 
       // Clear caches if loading a new activation
       if (currentActivationIdRef.current !== id) {
@@ -182,12 +203,17 @@ export function useActivationData(selectedVisualization: VisualizationType, sele
         tensorCacheRef.current.clear()
         flowRef.current = null
         loadedVizRef.current.clear()
+        summaryRef.current = null
         currentActivationIdRef.current = id
+        setActivationData(null)
+        setRun(null)
       }
 
       // Get lightweight summary first (metadata + shapes, no tensor values)
       const summary = await apiClient.getActivationSummary(id)
+      if (currentActivationIdRef.current !== id) return // stale
       summaryRef.current = summary
+      setRun(summary.run ?? null)
 
       // Build skeleton ActivationData immediately so UI can render
       setActivationData(buildActivationData(summary, selectedVisualizationRef.current))
@@ -196,10 +222,37 @@ export function useActivationData(selectedVisualization: VisualizationType, sele
       // Then load data needed for the current visualization
       await loadDataForVisualization(selectedVisualizationRef.current, selectedLayerRef.current)
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load activations')
+      if (currentActivationIdRef.current !== id) return
+      const failure = err as ApiError
+      if (failure.status === 404 || failure.status === 410) {
+        const code = failure.code === 'expired' || failure.code === 'lost' ? failure.code : 'missing'
+        setGone({
+          id,
+          code,
+          message: code === 'missing' ? 'Generation not found' : message(err, 'Couldn’t open the generation'),
+          run: (failure.run as StoredRun | undefined) ?? null,
+        })
+      } else {
+        setError(message(err, 'Failed to load the generation'))
+      }
       setLoading(false)
     }
   }, [buildActivationData, loadDataForVisualization])
+
+  /** Show nothing: the page left a generation (one that couldn't be opened, or was deleted) */
+  const clear = useCallback(() => {
+    currentActivationIdRef.current = null
+    summaryRef.current = null
+    layerCacheRef.current.clear()
+    tensorCacheRef.current.clear()
+    flowRef.current = null
+    loadedVizRef.current.clear()
+    setActivationData(null)
+    setRun(null)
+    setGone(null)
+    setError(null)
+    setLoading(false)
+  }, [])
 
   // Load data when the visualization type changes, or the layer changes
   // (layer controls only exist in the per-layer views)
@@ -214,7 +267,14 @@ export function useActivationData(selectedVisualization: VisualizationType, sele
     loading,
     layerLoading,
     error,
+    gone,
+    /** The stored run (saved or not, when it expires), and how the page updates it after a save */
+    run,
+    setRun,
+    /** "dropped": the capture's attention is no longer kept */
+    attention: summaryRef.current?.attention?.state ?? null,
     summary: summaryRef.current,
     loadActivation,
+    clear,
   }
 }

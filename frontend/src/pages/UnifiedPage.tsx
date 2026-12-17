@@ -17,6 +17,8 @@ import { EmptyState } from '../components/common/EmptyState'
 import { Spinner } from '../components/common/Spinner'
 import { VAR } from '../styles/appTheme'
 import { ProbeMonitor } from '../components/probes/ProbeMonitor'
+import { RunGone } from '../components/runs/RunGone'
+import { RunSave } from '../components/runs/RunSave'
 import { useAssistantPage } from '../hooks/useAssistantPage'
 import { visualizationBridge } from '../components/assistant/pages/generate'
 
@@ -59,7 +61,7 @@ const STREAM_PHASE_LABELS: Record<GenerationStreamState['phase'], string> = {
 }
 
 export default function DefaultUnifiedPage({ onShowPurchaseCredits }: UnifiedPageProps) {
-  const [searchParams] = useSearchParams()
+  const [searchParams, setSearchParams] = useSearchParams()
   const urlActivationId = searchParams.get('id')
 
   const [currentActivationId, setCurrentActivationId] = useState<string | null>(urlActivationId)
@@ -91,8 +93,25 @@ export default function DefaultUnifiedPage({ onShowPurchaseCredits }: UnifiedPag
     setTokenInputValue(String(index))
   }, [])
 
-  const { activationData, loading, layerLoading, error, summary, loadActivation } =
+  const { activationData, loading, layerLoading, error, gone, run, setRun, attention, summary, loadActivation, clear } =
     useActivationData(selectedVisualization, selectedLayer)
+
+  // The address names the stored generation on screen (`?id=`), so a reload, a link and the
+  // Back button all show it; the effect below reads whichever one it names
+  const showGeneration = useCallback(
+    (id: string | null, replace: boolean) => {
+      setSearchParams(
+        (prev) => {
+          const next = new URLSearchParams(prev)
+          if (id) next.set('id', id)
+          else next.delete('id')
+          return next
+        },
+        { replace },
+      )
+    },
+    [setSearchParams],
+  )
 
   // The assistant: which stored generation is open, and how it's shown
   const navigate = useNavigate()
@@ -123,7 +142,14 @@ export default function DefaultUnifiedPage({ onShowPurchaseCredits }: UnifiedPag
   const handleActivationGenerated = (newActivationId: string) => {
     setCurrentActivationId(newActivationId)
     setRightPanelMode('visualizations')
-    loadActivation(newActivationId)
+    showGeneration(newActivationId, true)
+  }
+
+  // Leave a generation that couldn't be opened (expired, or not the user's)
+  const dismissGone = () => {
+    clear()
+    setCurrentActivationId(null)
+    showGeneration(null, true)
   }
 
   // A new generation is read from where it starts predicting: its last prompt token (or, for a
@@ -168,8 +194,8 @@ export default function DefaultUnifiedPage({ onShowPurchaseCredits }: UnifiedPag
 
   const handleVisualizeOutput = (activationId: string) => {
     setCurrentActivationId(activationId)
-    loadActivation(activationId)
     setRightPanelMode('visualizations')
+    showGeneration(activationId, false)
   }
 
   const handleClearOutputs = () => {
@@ -276,20 +302,28 @@ export default function DefaultUnifiedPage({ onShowPurchaseCredits }: UnifiedPag
         </div>
       )
     }
+    if (gone) {
+      return <RunGone gone={gone} onDismiss={dismissGone} onRetry={() => loadActivation(gone.id)} />
+    }
+    if (error) {
+      return (
+        <div className="df-placeholder">
+          <div className="df-placeholder-inner" role="alert">
+            <p>{error}</p>
+            {currentActivationId && (
+              <button type="button" className="oz-link" onClick={() => loadActivation(currentActivationId)}>
+                Try again
+              </button>
+            )}
+          </div>
+        </div>
+      )
+    }
     if (!activationData) {
       return (
         <EmptyState glyph="generate" fill>
           Generate text with visualizations to see activations here
         </EmptyState>
-      )
-    }
-    if (error) {
-      return (
-        <div className="df-placeholder">
-          <div className="df-placeholder-inner">
-            <p>{error}</p>
-          </div>
-        </div>
       )
     }
 
@@ -299,7 +333,11 @@ export default function DefaultUnifiedPage({ onShowPurchaseCredits }: UnifiedPag
           <GenerationFlow activationData={activationData} />
         )}
         {selectedVisualization === 'attention' && (
-          activationData.activations.layers?.[selectedLayer]?.attn_weights ? (
+          attention === 'dropped' ? (
+            <EmptyState glyph="generate" fill>
+              Attention not kept. Generate again to see it.
+            </EmptyState>
+          ) : activationData.activations.layers?.[selectedLayer]?.attn_weights ? (
             <AttentionHeatmap
               attentionWeights={activationData.activations.layers[selectedLayer].attn_weights!}
               layerIndex={selectedLayer}
@@ -376,6 +414,7 @@ export default function DefaultUnifiedPage({ onShowPurchaseCredits }: UnifiedPag
                   </button>
                 </div>
                 <div className="df-toolbar-right">
+                  {run && activationData && !stream && <RunSave run={run} onChange={setRun} />}
                   <div className="df-toolbar-group" data-assist="generate.visualization">
                     <span className="df-toolbar-label">Visualization</span>
                     <Dropdown

@@ -21,7 +21,7 @@ export function RunGone({ gone, onDismiss, onRetry }: Props) {
   const run = gone.run
   const made = run ? runDate(run.created_at) : null
   const record = run
-    ? [run.title, run.label, run.summary?.line, made && !Number.isNaN(made.getTime()) ? `made ${runDay(made)}` : null].filter(Boolean)
+    ? [run.title, run.title.startsWith(run.label) ? null : run.label, run.summary?.line, made && !Number.isNaN(made.getTime()) ? `made ${runDay(made)}` : null].filter(Boolean)
     : []
   return (
     <div className="oz-run-gone" role="status">

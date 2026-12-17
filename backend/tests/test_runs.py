@@ -889,8 +889,16 @@ def test_every_kind_is_described():
         assert "stored" in kinds._response_model("diff", view).model_fields and kinds.label("diff", view).startswith("Model diff · ")
     with pytest.raises(ValueError):
         kinds._response_model("diff", "nope")
+    # A generation's result is its capture (core/runs/): parts, not one response document
     with pytest.raises(ValueError):
         kinds._response_model("generation", None)
+    assert kinds.KINDS["generation"].format == 2 and kinds.generation_title("nano") == "Generation · nano"
+    summary = kinds.generation_summary(kinds.generation_opening("  Once upon\na time  "), 4, 6, "length")
+    assert summary["line"] == "“Once upon a time” · 10 tokens" and summary["tokens"] == 10
+    # Its record keeps the counts, not the user's text; other kinds' summaries hold none
+    assert kinds.record_summary("generation", summary) == {"prompt_tokens": 4, "generated_tokens": 6, "tokens": 10, "finish_reason": "length", "line": "10 tokens"}
+    assert kinds.record_summary("sweep", {"line": "x"}) == {"line": "x"}
+    assert kinds.record_inputs("generation", {"prompt": "secret", "model": "nano", "max_tokens": 5}) == {"prompt": None, "model": "nano", "max_tokens": 5}
     # What a record keeps of a request: settings and names, never the user's own text
     record = kinds.record_inputs("diff", {"base": "nano", "prompt": "secret", "texts": {"sample": None, "texts": {"$blob": "abc"}, "name": "Mine", "seed": 2}})
     assert record == {"base": "nano", "prompt": None, "texts": {"sample": None, "texts": None, "name": "Mine", "seed": 2}}
@@ -916,7 +924,9 @@ def test_every_kind_with_a_stored_result_opens_on_its_page():
         try:
             kinds._response_model(kind.id, kind.views[0] if kind.views else None)
         except ValueError:
-            continue
+            # A generation is stored as its capture's parts, and opens by its ID
+            if kind.id != "generation":
+                continue
         stored.add(kind.id)
         for view in kind.views:
             assert f"read.run.view === '{view}'" in openers, f"no opener for a {kind.id} run's {view} view"
