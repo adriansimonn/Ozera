@@ -606,6 +606,7 @@ EstimateProbesRequest.model_rebuild()
 # Saved probes
 
 class SaveProbeRequest(BaseModel):
+    source_run_id: Optional[str] = Field(default=None, max_length=64, description="The stored sweep it is saved from (the sweep's run_id)")
     name: str = Field(..., min_length=1, max_length=255)
     model: str
     layer: int = Field(..., ge=0)

@@ -30,6 +30,7 @@ import secrets
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 from decimal import Decimal
 from typing import Any, Optional
 
@@ -40,6 +41,7 @@ from sqlalchemy.orm import Session
 from models.database import Run, RunBlob, RunInputRef
 from services.blobstore import BlobNotFound, get_blobstore
 from services.credit_service import BACKEND_WRITE_BYTES_PER_USD, RECENT_DAYS, RECORD_DAYS
+from services.custom_models import custom_model_versions
 from services.runs import cache, kinds, usage
 
 logger = logging.getLogger(__name__)
@@ -113,10 +115,22 @@ def _end_read(db: Session) -> None:
     db.commit()
 
 
-def info(row: Run) -> dict:
-    """A run as lists and responses show it."""
+# Unsaving returns a run to the unsaved for at least this long, so it can be saved again or downloaded
+UNSAVE_GRACE = timedelta(hours=24)
+
+
+def model_changed(models: Optional[list], versions: Optional[dict[str, str]]) -> bool:
+    """Whether a custom model a run was made on has since been retrained, replaced or deleted (versions: custom_model_versions)."""
+    if versions is None:
+        return False
+    return any(m.get("kind") == "custom" and versions.get(m.get("id")) != m.get("version") for m in models or [])
+
+
+def info(row: Run, versions: Optional[dict[str, str]] = None) -> dict:
+    """A run as lists and responses show it. With versions (the user's custom models' current ones), whether its model has changed."""
     expired = row.status in ("expiring", "expired")
     return {
+        "model_changed": model_changed(row.models, versions),
         "id": row.public_id,
         "kind": row.kind,
         "view": row.view,
@@ -457,7 +471,7 @@ def get_info(db: Session, user_id: int, public_id: str) -> dict:
     row = _row(db, user_id, public_id)
     if row is None or row.status not in LISTED + ("lost",):
         raise RunNotFound()
-    out = info(row)
+    out = info(row, custom_model_versions(db, user_id))
     if row.status in ("expiring", "expired"):
         out["inputs"] = kinds.record_inputs(row.kind, row.inputs)
         out["parts"] = []
@@ -504,10 +518,12 @@ def part_location(db: Session, user_id: int, public_id: str, name: str) -> tuple
 
 def list_runs(
     db: Session, user_id: int, page: Optional[str] = None, kind: Optional[str] = None, q: Optional[str] = None,
-    sort: str = "newest", limit: int = 50, offset: int = 0,
+    sort: str = "newest", limit: int = 50, offset: int = 0, saved: Optional[bool] = None,
 ) -> tuple[list[dict], int]:
-    """A page of the user's runs (roots; expired ones as records), and how many there are."""
+    """A page of the user's runs (roots; expired ones as records), and how many there are. saved: only saved ones, or only unsaved."""
     query = db.query(Run).filter(Run.user_id == user_id, Run.status.in_(LISTED), Run.parent_id.is_(None))
+    if saved is not None:
+        query = query.filter(Run.pinned.is_(bool(saved)))
     if page:
         of_page = [k.id for k in kinds.KINDS.values() if k.page == page]
         query = query.filter(Run.kind.in_(of_page))
@@ -522,7 +538,8 @@ def list_runs(
     else:
         order = (Run.created_at.desc(), Run.id)
     rows = query.order_by(*order).offset(offset).limit(limit).all()
-    return [info(row) for row in rows], total
+    versions = custom_model_versions(db, user_id) if any(m.get("kind") == "custom" for row in rows for m in row.models or []) else {}
+    return [info(row, versions) for row in rows], total
 
 
 def rename(db: Session, user_id: int, public_id: str, title: str) -> dict:
@@ -533,7 +550,74 @@ def rename(db: Session, user_id: int, public_id: str, title: str) -> dict:
     row.title = " ".join(title.split())[:200] or row.title
     db.commit()
     cache.drop(user_id, row.public_id)
-    return info(row)
+    return info(row, custom_model_versions(db, user_id))
+
+
+def _tree(db: Session, user_id: int, public_id: str) -> tuple[Run, list[Run]]:
+    """(a stored root run, its tree's stored rows). Raises RunNotFound, or RunGone when it expired."""
+    row = _check_readable(_row(db, user_id, public_id), None)
+    if row.parent_id is not None:
+        # A follow-up goes with its root: only roots are saved
+        raise RunNotFound()
+    return row, db.query(Run).filter(Run.user_id == user_id, Run.root_id == row.root_id, Run.status == "stored").all()
+
+
+def save(db: Session, user_id: int, public_id: str) -> dict:
+    """
+    Save a run: it and its follow-ups are kept until deleted, and count against the user's
+    limit. One transaction: the room is claimed with a conditional update, then the rows are
+    marked; a Save that doesn't fit changes nothing.
+
+    Raises:
+        RunNotFound, RunGone: no such stored root run of this user
+        usage.StorageFull: it doesn't fit the limit (or the user has the most saved runs allowed)
+    """
+    row, tree = _tree(db, user_id, public_id)
+    unsaved = [r for r in tree if not r.pinned]
+    if unsaved:
+        counted, recent = sum(usage.run_counted(r) for r in unsaved), sum(int(r.bytes or 0) for r in unsaved)
+        if not usage.claim_saved(db, user_id, counted, len(unsaved), recent):
+            refusal = usage.full(db, user_id, "This run")
+            db.rollback()
+            raise refusal
+        marked = (
+            db.query(Run)
+            .filter(Run.id.in_([r.id for r in unsaved]), Run.status == "stored", Run.pinned.is_(False))
+            .update({"pinned": True, "expires_at": None}, synchronize_session=False)
+        )
+        if marked != len(unsaved):
+            # Another request saved, expired or deleted some of them meanwhile: this one claims nothing
+            db.rollback()
+            return info(_check_readable(_row(db, user_id, public_id), None), custom_model_versions(db, user_id))
+        db.commit()
+        for r in unsaved:
+            cache.drop(user_id, r.public_id)
+    return info(_row(db, user_id, public_id), custom_model_versions(db, user_id))
+
+
+def unsave(db: Session, user_id: int, public_id: str, now: Optional[datetime] = None) -> dict:
+    """
+    Stop saving a run: it and its follow-ups stop counting against the limit and are unsaved
+    runs again, until the later of RECENT_DAYS from when each was made and UNSAVE_GRACE from
+    now (so saving and unsaving can't keep a run for longer than either rule alone).
+
+    Raises:
+        RunNotFound, RunGone: no such stored root run of this user
+    """
+    now = now or datetime.utcnow()
+    row, tree = _tree(db, user_id, public_id)
+    for r in [r for r in tree if r.pinned]:
+        until = max(r.created_at + timedelta(days=RECENT_DAYS), now + UNSAVE_GRACE)
+        unmarked = (
+            db.query(Run)
+            .filter(Run.id == r.id, Run.status == "stored", Run.pinned.is_(True))
+            .update({"pinned": False, "expires_at": until}, synchronize_session=False)
+        )
+        if unmarked:
+            usage.release_saved(db, user_id, usage.run_counted(r), 1, recent=int(r.bytes or 0))
+        cache.drop(user_id, r.public_id)
+    db.commit()
+    return info(_row(db, user_id, public_id), custom_model_versions(db, user_id))
 
 
 def touch_opened(db: Session, user_id: int, public_id: str) -> None:
@@ -549,19 +633,26 @@ def _mark(db: Session, run_id: str, status: str, where_status: tuple[str, ...], 
     so two callers can't both), stop counting its bytes, drop its input references, and clear
     its inline result. False: someone else got there first.
     """
-    row = db.query(Run.user_id, Run.bytes, Run.status, Run.pinned, Run.public_id).filter(Run.id == run_id).first()
+    row = db.query(Run).filter(Run.id == run_id).populate_existing().first()
     if row is None:
         db.rollback()
         return False
-    conditions = [Run.id == run_id, Run.status.in_(where_status), Run.status == row.status]
+    # What it counts for, from the row as it is before the mark clears its inline result
+    was_stored, was_saved, counted, size, user_id, public_id = (
+        row.status == "stored", bool(row.pinned), usage.run_counted(row), int(row.bytes or 0), row.user_id, row.public_id,
+    )
+    conditions = [Run.id == run_id, Run.status.in_(where_status), Run.status == row.status, Run.pinned.is_(was_saved)]
     if extra is not None:
         conditions.append(extra)
     marked = db.query(Run).filter(*conditions).update({"status": status, "result": None}, synchronize_session=False)
     if not marked:
         db.rollback()
         return False
-    if row.status == "stored" and not row.pinned:
-        usage.release_recent(db, row.user_id, int(row.bytes or 0))
+    row = SimpleNamespace(user_id=user_id, public_id=public_id)
+    if was_stored and was_saved:
+        usage.release_saved(db, user_id, counted, 1)
+    elif was_stored:
+        usage.release_recent(db, user_id, size)
     db.query(RunInputRef).filter(RunInputRef.run_id == run_id).delete(synchronize_session=False)
     db.commit()
     cache.drop(row.user_id, row.public_id)
@@ -640,9 +731,12 @@ async def delete(db: Session, user_id: int, public_ids: Optional[list[str]] = No
             return 0
         query = query.filter(Run.public_id.in_(ids))
     roots = sorted({root for (root,) in query})
+    # Newest first: a follow-up's row goes before the run it points to
     tree = [
         run_id
-        for (run_id,) in db.query(Run.id).filter(Run.user_id == user_id, Run.root_id.in_(roots), Run.status.in_(REMOVABLE))
+        for (run_id,) in db.query(Run.id)
+        .filter(Run.user_id == user_id, Run.root_id.in_(roots), Run.status.in_(REMOVABLE))
+        .order_by(Run.created_at.desc(), Run.parent_id.is_(None))
     ] if roots else []
     _end_read(db)
 
@@ -685,7 +779,13 @@ async def expire(db: Session, now: Optional[datetime] = None, batch: int = 200) 
 
 async def finish_marked(db: Session, batch: int = 200) -> int:
     """Finish the expiries and deletions a crash or a store failure left marked. Returns how many."""
-    marked = [run_id for (run_id,) in db.query(Run.id).filter(Run.status.in_(("expiring", "deleting"))).limit(batch)]
+    marked = [
+        run_id
+        for (run_id,) in db.query(Run.id)
+        .filter(Run.status.in_(("expiring", "deleting")))
+        .order_by(Run.created_at.desc(), Run.parent_id.is_(None))
+        .limit(batch)
+    ]
     _end_read(db)
     finished = 0
     for run_id in marked:
@@ -700,12 +800,15 @@ async def finish_marked(db: Session, batch: int = 200) -> int:
 def purge(db: Session, now: Optional[datetime] = None) -> int:
     """Delete the records of runs that expired RECORD_DAYS ago, and failed generations' rows after FAILED_DAYS. Returns how many."""
     now = now or datetime.utcnow()
-    records = db.query(Run).filter(Run.status.in_(("expired", "lost")), Run.expires_at < now - timedelta(days=RECORD_DAYS)).delete(
-        synchronize_session=False
-    )
+    old = (Run.status.in_(("expired", "lost")), Run.expires_at < now - timedelta(days=RECORD_DAYS))
+    # A follow-up's record goes before its root's, which it points to; a root some follow-up
+    # still points to waits for it
+    children = db.query(Run).filter(*old, Run.parent_id.isnot(None)).delete(synchronize_session=False)
+    pointed_to = db.query(Run.parent_id).filter(Run.parent_id.isnot(None))
+    records = db.query(Run).filter(*old, Run.id.notin_(pointed_to)).delete(synchronize_session=False)
     failed = db.query(Run).filter(Run.status == "failed", Run.created_at < now - timedelta(days=FAILED_DAYS)).delete(synchronize_session=False)
     db.commit()
-    return int(records or 0) + int(failed or 0)
+    return int(children or 0) + int(records or 0) + int(failed or 0)
 
 
 # Streaming generations: the up-front charge of one in flight, so that a stream whose process

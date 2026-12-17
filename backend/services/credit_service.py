@@ -199,8 +199,9 @@ NET_MARGIN_FLOOR = (1 - 1 / PRICE_MARKUP) - (
 # $ per GB-month by where bytes live (vendor pages read 2026-12-01): an object store (R2), a
 # Modal volume at list price, and Postgres (provisioned disk with headroom, which never shrinks)
 STORAGE_COST = {"object": 0.015, "volume": 0.0838, "postgres": 0.1875}
-# Volume files cost nothing while the account is inside Modal's free 1 TiB (133 GiB used on
-# 2026-12-14). Set this False before the TiB runs out: volume bytes then count 5.6 times.
+# Volume files (a custom model, an uploaded SAE, a dataset) count at file size: they cost nothing
+# while the account is inside Modal's free 1 TiB (133 GiB used on 2026-12-14). Set this False
+# before the TiB runs out: volume bytes then count 5.6 times.
 MODAL_VOLUME_FREE_TIER = True
 # What a stored byte counts as against a user's limit, so one limit bounds one cost whatever the mix
 STORAGE_WEIGHT = {"object": 1, "postgres": 12.5, "volume": 1 if MODAL_VOLUME_FREE_TIER else 5.6}
@@ -217,6 +218,9 @@ RECORD_DAYS = 90
 # Saved things count against a limit: this much per purchased dollar, within these two bounds
 SAVED_BYTES_PER_USD, SAVED_BYTES_MAX, FREE_ACCOUNT_BYTES = 50 * MB, 50 * GB, 100 * MB
 SAVED_MONTHS_FUNDED = 36
+# Saved runs per user at most, and what a user's chats may count for (8 MB of chat at Postgres's weight)
+MAX_SAVED_RUNS = 20_000
+CHAT_COUNTED_MAX = 100 * MB
 # What the backend itself may write to the store per dollar a run was charged (over it, the run isn't kept)
 BACKEND_WRITE_BYTES_PER_USD = 250 * MB
 # What the backend sends one account of its stored parts in a day; larger reads go by presigned URL.
@@ -225,8 +229,10 @@ BACKEND_READ_BYTES_PER_DAY = 200 * MB
 # A stored run's row in Postgres while it is kept (a 2 KiB inline result, 4 KiB of inputs, a
 # 2 KiB summary and its columns), its record afterwards, and the smallest charge that stores one
 RUN_ROW_BYTES, RUN_RECORD_BYTES, MIN_STORED_RUN_CHARGE = 12 * KB, 3 * KB, 0.05
-# A fee for uploads that cross the backend. Not charged anywhere yet (STORAGE_PLAN.md, decision 8).
+# The fee on an upload that crosses the backend (it pays egress to send the file on): per GB,
+# rounded up to the cent, at least UPLOAD_MIN_FEE. Charged on a custom model's file.
 UPLOAD_PRICE_PER_GB = 0.07
+UPLOAD_MIN_FEE = 0.01
 
 # (class, $ per purchased or charged dollar at its bound, its share of the margin floor)
 STORAGE_CLASSES = [
@@ -260,6 +266,11 @@ for _class, _cost, _share in STORAGE_CLASSES:
         )
 if UPLOAD_PRICE_PER_GB < BACKEND_EGRESS_PER_GB * PRICE_MARKUP:
     raise RuntimeError("The upload price is below the backend's egress cost plus markup")
+
+
+def upload_fee(size_bytes: int) -> float:
+    """The fee for an upload of this size that crosses the backend: UPLOAD_PRICE_PER_GB, up to the cent, at least UPLOAD_MIN_FEE."""
+    return max(UPLOAD_MIN_FEE, math.ceil(round(size_bytes / GB * UPLOAD_PRICE_PER_GB * 100, 6)) / 100)
 
 
 def get_credit_balance(db: Session, user_id: int) -> Optional[CreditBalance]:
@@ -1620,6 +1631,15 @@ MIN_SAE_CHARGE = lone_request_charge(
     cpu_cores=2,
     memory_gib=16,
 )
+
+
+# An SAE upload: the service request that stores it, plus the upload fee on the largest file
+# as it is sent (500 MB of weights, a third larger as base64)
+SAE_UPLOAD_MAX_BYTES = 500 * 1024 * 1024
+SAE_UPLOAD_CHARGE = 0.10
+
+if SAE_UPLOAD_CHARGE < MIN_SAE_CHARGE + SAE_UPLOAD_MAX_BYTES * 4 / 3 / GB * UPLOAD_PRICE_PER_GB:
+    raise RuntimeError("An SAE upload is charged less than its service request plus the upload fee on the largest file")
 
 
 def calculate_sae_cost(

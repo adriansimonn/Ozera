@@ -48,7 +48,7 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any, Optional
 
-from sqlalchemy import or_, text
+from sqlalchemy import func, or_, text
 from sqlalchemy.orm import Session
 
 from core.assistant import models as am
@@ -79,10 +79,13 @@ from db import SessionLocal
 from models.database import AssistantChat, AssistantFreeUsage, AssistantMessage, TransactionType
 from services import assistant_billing as billing
 from services.credit_service import PRICE_MARKUP, InsufficientBalanceError, credit_refund, get_credit_balance
+from services.runs import usage as storage_usage
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_TITLE = "New chat"
+# What a message's row takes besides its JSON
+MESSAGE_ROW_OVERHEAD = 100
 TITLE_CHARS = 60
 MAX_MESSAGE_CHARS = 8000
 
@@ -210,9 +213,33 @@ def budget_reached(chat: AssistantChat) -> bool:
     return left is not None and left < billing.min_call_charge(chat.model)
 
 
+def stored_bytes(*values: Any) -> int:
+    """What a message takes to store: its JSON, and its row."""
+    return MESSAGE_ROW_OVERHEAD + sum(_content_bytes(value) for value in values if value is not None)
+
+
+def _count_message(db: Session, user_id: int, size: int) -> None:
+    """Count a message against its user's storage, in the message's own transaction. A chat is never refused a message."""
+    try:
+        with db.begin_nested():
+            storage_usage.add_postgres(db, user_id, "chat", size)
+    except Exception:
+        logger.exception("Couldn't count a message of user %s (the daily recount will)", user_id)
+
+
 def create_chat(
     db: Session, user_id: int, model_id: Optional[str] = None, mode: Optional[str] = None, budget: Optional[float] = None,
 ) -> AssistantChat:
+    """
+    Start a chat.
+
+    Raises:
+        storage_usage.StorageFull: the account is over its storage limit, or its chats take all chats may
+    """
+    refusal = storage_usage.chats_refused(db, user_id)
+    if refusal is not None:
+        db.rollback()
+        raise refusal
     now = datetime.utcnow()
     chat = AssistantChat(
         user_id=user_id, title=DEFAULT_TITLE, model=model_id or initial_model(db, user_id), status="idle",
@@ -255,7 +282,9 @@ def update_chat(
 
 
 def delete_chat(db: Session, chat: AssistantChat) -> None:
-    """Delete a chat and its messages."""
+    """Delete a chat and its messages, which then stop counting against the user's storage."""
+    size = db.query(func.coalesce(func.sum(AssistantMessage.bytes), 0)).filter(AssistantMessage.chat_id == chat.id).scalar()
+    storage_usage.add_postgres(db, chat.user_id, "chat", -int(size or 0))
     db.query(AssistantMessage).filter(AssistantMessage.chat_id == chat.id).delete(synchronize_session=False)
     db.delete(chat)
     db.commit()
@@ -602,11 +631,13 @@ class ChatTurn(Turn):
             usage = {**usage, **self.last_call}
         db = SessionLocal()
         try:
+            size = stored_bytes(content, usage, meta)
             db.add(AssistantMessage(
                 chat_id=self.chat_id, seq=self._seq, turn=self.turn, role=role, content=content, usage=usage,
                 cost_usd=(usage or {}).get("charge_usd") if self.free and usage else cost, free=self.free, meta=meta,
-                created_at=datetime.utcnow(),
+                bytes=size, created_at=datetime.utcnow(),
             ))
+            _count_message(db, self.user_id, size)
             if usage is not None:
                 chat = db.get(AssistantChat, self.chat_id)
                 if chat is not None:
@@ -782,10 +813,12 @@ def start_turn(db: Session, chat: AssistantChat, user_id: int, text_: str, snaps
     )
     content += [note, block, {"type": "text", "text": text_}]
     seq = (rows[-1].seq + 1) if rows else 0
+    size = stored_bytes(content, stored_snapshot, meta)
     db.add(AssistantMessage(
         chat_id=chat.id, seq=seq, turn=turn_no, role="user", content=content, snapshot=stored_snapshot, free=free,
-        meta=meta, created_at=datetime.utcnow(),
+        meta=meta, bytes=size, created_at=datetime.utcnow(),
     ))
+    _count_message(db, user_id, size)
     if chat.title == DEFAULT_TITLE and not rows:
         chat.title = " ".join(text_.split())[:TITLE_CHARS] or DEFAULT_TITLE
     db.commit()

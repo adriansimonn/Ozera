@@ -35,10 +35,11 @@ router = APIRouter(prefix="/runs", tags=["Runs"])
 PAGES = sorted({kind.page for kind in kinds.KINDS.values()})
 
 
-class RenameRequest(BaseModel):
+class UpdateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    title: str = Field(..., min_length=1, max_length=200)
+    title: Optional[str] = Field(default=None, min_length=1, max_length=200)
+    saved: Optional[bool] = Field(default=None, description="Save the run (it then counts against the storage limit and never expires), or stop saving it")
 
 
 class DeleteRequest(BaseModel):
@@ -66,6 +67,7 @@ async def list_runs(
     page: Optional[str] = Query(default=None, description=f"Only one page's runs: {', '.join(PAGES)}"),
     kind: Optional[str] = Query(default=None),
     q: Optional[str] = Query(default=None, max_length=100, description="Runs whose name or model contains this"),
+    saved: Optional[bool] = Query(default=None, description="Only saved runs, or only unsaved ones"),
     sort: Literal["newest", "largest"] = "newest",
     limit: int = Query(default=50, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
@@ -73,7 +75,7 @@ async def list_runs(
     db: Session = Depends(get_db),
 ):
     """The user's runs, newest (or largest) first, a page at a time: {runs, total, usage}. Expired runs are listed as records."""
-    runs, total = store.list_runs(db, current_user.id, page=page, kind=kind, q=q, sort=sort, limit=limit, offset=offset)
+    runs, total = store.list_runs(db, current_user.id, page=page, kind=kind, q=q, sort=sort, limit=limit, offset=offset, saved=saved)
     return {"runs": runs, "total": total, "usage": usage.summary(db, current_user.id)}
 
 
@@ -82,7 +84,7 @@ async def get_usage(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """How many runs the user has stored, and their size."""
+    """What the user stores: used of the limit, the runs, and the lines for chats, saved probes, the custom model, dataset and uploaded SAE."""
     return usage.summary(db, current_user.id)
 
 
@@ -158,17 +160,32 @@ async def get_part(
 
 
 @router.patch("/{run_id}")
-async def rename_run(
+async def update_run(
     run_id: str,
-    body: RenameRequest,
+    body: UpdateRequest,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Rename a run."""
+    """
+    Rename a run, save it, or stop saving it. A saved run is kept until deleted and counts
+    against the storage limit: 409 with code STORAGE_FULL, used_bytes and limit_bytes when it
+    doesn't fit (nothing is ever deleted to make room). Only a root run is saved; its
+    follow-ups go with it. A run that is no longer saved is kept for the rest of its 30 days,
+    and at least a day.
+    """
     try:
-        return store.rename(db, current_user.id, run_id, body.title)
+        run = None
+        if body.title is not None:
+            run = store.rename(db, current_user.id, run_id, body.title)
+        if body.saved is not None:
+            run = (store.save if body.saved else store.unsave)(db, current_user.id, run_id)
+        if run is None:
+            raise HTTPException(status_code=400, detail="Give a title, or saved")
+        return run
     except store.RunNotFound:
         raise HTTPException(status_code=404, detail="Run not found")
+    except store.RunGone as e:
+        return _gone(e)
 
 
 @router.delete("/{run_id}")

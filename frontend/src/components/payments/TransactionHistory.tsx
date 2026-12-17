@@ -40,6 +40,8 @@ const SOURCES: Record<Transaction['transaction_type'], string> = {
   training_charge: 'Custom Models',
   training_refund: 'Custom Models',
   assistant: 'Assistant',
+  storage_charge: 'Storage',
+  storage_refund: 'Storage',
 }
 
 function source(t: Transaction): string {

@@ -989,7 +989,7 @@ def _spend_kind(kind: str) -> str:
         "training": "Custom model training", "inference": "Generation", "patching": "Attribution, patching and Model Diff",
         "analysis": "Analysis", "sae": "SAE analysis and loading", "probe": "Probe Lab", "geometry": "Geometry Lab and atlases",
         "autointerp": "Autointerp", "circuit": "Circuit Tracing", "assistant": "This assistant's messages",
-        "admin": "Adjustments", "credit": "Credit purchases",
+        "admin": "Adjustments", "credit": "Credit purchases", "storage": "Upload fees",
     }.get(kind.split("_")[0], kind)
 
 

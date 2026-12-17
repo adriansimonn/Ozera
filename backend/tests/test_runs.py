@@ -25,6 +25,9 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from tests.test_diff import CUSTOM, _local_worker  # noqa: E402
 
+# The first test user's custom model (a trained nano) holds their model slot: its parameters as float32
+MODEL = 49_668_864
+
 
 @pytest.fixture()
 def app(monkeypatch, blobs):
@@ -79,6 +82,11 @@ def app(monkeypatch, blobs):
     ))
     db.commit()
     ids = [u.id for u in users]
+    # Counted, as when the job completed
+    from services.runs import usage as run_usage
+
+    run_usage.sync_model(db, ids[0])
+    db.commit()
 
     worker = _local_worker(ids[0], "job-1")
     for module in (api.probes, api.geometry, api.attribution, api.diff):
@@ -235,7 +243,7 @@ def test_a_run_read_back_is_what_its_route_returned(app, name):
     assert row.user_id == app.users[0] and row.root_id == row.id and row.parent_id is None and row.store == "memory" and row.format == 1
     assert len(json.dumps(row.inputs)) <= 4096 and len(json.dumps(row.summary)) <= 2048
     usage = app.db.get(StorageUsage, app.users[0])
-    assert usage.recent_bytes == row.bytes and usage.counted_bytes == 0 and usage.limit_bytes == 100_000_000
+    assert usage.recent_bytes == row.bytes and usage.counted_bytes == MODEL and usage.limit_bytes == 100_000_000
 
     listed = app.client.get("/runs", params={"page": run["page"]}).json()
     assert listed["total"] == 1 and listed["runs"][0]["id"] == response["run_id"] and listed["usage"]["runs"] == 1
@@ -289,8 +297,10 @@ def test_another_users_run_is_not_found(app):
     assert app.client.delete(f"/runs/{run_id}").status_code == 404
     assert app.client.post("/runs/delete", json={"ids": [run_id]}).json()["deleted"] == 0
     assert app.client.post("/runs/delete", json={"unsaved": True}).json()["deleted"] == 0
-    assert app.client.get("/runs").json() == {"runs": [], "total": 0, "usage": {
-        "runs": 0, "bytes": 0, "recent_bytes": 0, "saved_bytes": 0, "limit_bytes": 100_000_000}}
+    listed = app.client.get("/runs").json()
+    assert (listed["runs"], listed["total"]) == ([], 0)
+    assert {k: v for k, v in listed["usage"].items() if k != "lines"} == {
+        "runs": 0, "bytes": 0, "recent_bytes": 0, "saved_bytes": 0, "saved_runs": 0, "used_bytes": 0, "limit_bytes": 100_000_000}
     # And the assistant's tools, as the other user
     from services.assistant_tools import ToolContext, execute
 
@@ -301,7 +311,8 @@ def test_another_users_run_is_not_found(app):
     assert app.client.get(f"/runs/{run_id}").status_code == 200, "untouched for its owner"
     renamed = app.client.patch(f"/runs/{run_id}", json={"title": "  Indirect   object, first try "})
     assert renamed.status_code == 200 and renamed.json()["title"] == "Indirect object, first try"
-    assert app.client.patch(f"/runs/{run_id}", json={"saved": True}).status_code == 422, "saving comes with the limit"
+    assert app.client.patch(f"/runs/{run_id}", json={}).status_code == 400
+    assert app.client.patch(f"/runs/{run_id}", json={"pinned": True}).status_code == 422
 
 
 def test_an_expired_run_is_gone_with_its_record_and_its_objects(app):
@@ -935,3 +946,341 @@ def test_shared_weights_are_for_administrators(monkeypatch):
     # Only a user's own uploaded SAE folder is ever removed from the shared volume
     assert _own_upload(1, "upload__u1-mine") and not _own_upload(1, "upload__u12-theirs") and not _own_upload(1, "gemma-scope-2b")
     assert not _own_upload(1, "upload__u1-../../models")
+
+
+# Save and the limit
+
+def _usage(app, user_id=None):
+    from models.database import StorageUsage
+
+    app.db.expire_all()
+    return app.db.get(StorageUsage, user_id or app.users[0])
+
+
+def _set_limit(app, limit: int, user_id=None) -> None:
+    from models.database import StorageUsage
+    from services.runs import usage
+
+    usage.ensure(app.db, user_id or app.users[0])
+    app.db.query(StorageUsage).filter(StorageUsage.user_id == (user_id or app.users[0])).update({"limit_bytes": limit})
+    app.db.commit()
+
+
+def _counted(app, run_id: str) -> int:
+    from services.runs import usage
+
+    return usage.run_counted(_row(app, run_id))
+
+
+def test_a_saved_run_counts_against_the_limit_and_never_expires(app):
+    from services import maintenance
+
+    _, response = _run(app, "attribution")
+    run_id = response["run_id"]
+    size = _row(app, run_id).bytes
+    saved = app.client.patch(f"/runs/{run_id}", json={"saved": True})
+    assert saved.status_code == 200 and saved.json()["saved"] is True and saved.json()["expires_at"] is None
+    usage = _usage(app)
+    counted = _counted(app, run_id)
+    # Its object counts once, and what its row holds (its request and summary) 12.5 times
+    assert counted > size and (usage.counted_bytes, usage.saved_items, usage.recent_bytes) == (MODEL + counted, 1, 0)
+    assert app.client.patch(f"/runs/{run_id}", json={"saved": True}).status_code == 200 and _usage(app).counted_bytes == MODEL + counted, "saved once"
+
+    listed = app.client.get("/runs", params={"saved": True}).json()
+    assert listed["total"] == 1 and listed["usage"]["used_bytes"] == MODEL + counted and listed["usage"]["saved_bytes"] == counted
+    assert listed["usage"]["saved_runs"] == 1 and app.client.get("/runs", params={"saved": False}).json()["total"] == 0
+    me = app.client.get("/auth/me").json()
+    assert (me["storage_used_bytes"], me["storage_limit_bytes"]) == (MODEL + counted, 100_000_000)
+
+    assert asyncio.run(maintenance.expire_runs(datetime.utcnow() + timedelta(days=400))) == (0, 0), "a saved run never expires"
+    assert _row(app, run_id).status == "stored" and app.client.get(f"/runs/{run_id}/parts/result").status_code == 200
+    assert app.client.post("/runs/delete", json={"unsaved": True}).json()["deleted"] == 0, "deleting the unsaved leaves it"
+
+    # Deleted: it stops counting
+    assert app.client.delete(f"/runs/{run_id}").status_code == 200
+    usage = _usage(app)
+    assert (usage.counted_bytes, usage.saved_items, usage.recent_bytes) == (MODEL, 0, 0) and not app.blobs.objects
+
+
+def test_a_save_that_does_not_fit_is_refused_and_says_why(app):
+    _, first = _run(app, "attribution")
+    _, second = _run(app, "attribution")
+    a, b = _counted(app, first["run_id"]), _counted(app, second["run_id"])
+    _set_limit(app, MODEL + a + b - 1)
+    assert app.client.patch(f"/runs/{first['run_id']}", json={"saved": True}).status_code == 200
+    refused = app.client.patch(f"/runs/{second['run_id']}", json={"saved": True})
+    assert refused.status_code == 409
+    body = refused.json()
+    assert (body["code"], body["used_bytes"], body["limit_bytes"]) == ("STORAGE_FULL", MODEL + a, MODEL + a + b - 1)
+    assert "Delete saved runs" in body["detail"] and "add credits" in body["detail"], "the two ways out"
+    row = _row(app, second["run_id"])
+    assert not row.pinned and row.expires_at is not None, "it stays an unsaved run, kept its 30 days"
+    usage = _usage(app)
+    assert (usage.counted_bytes, usage.saved_items, usage.recent_bytes) == (MODEL + a, 1, row.bytes)
+    # Nothing is deleted to make room; a purchase makes it
+    from services import credit_service
+
+    credit_service.add_credits(app.db, app.users[0], 5.0, stripe_payment_intent_id="pi_room")
+    assert _usage(app).limit_bytes == 250_000_000
+    assert app.client.patch(f"/runs/{second['run_id']}", json={"saved": True}).status_code == 200
+    assert _usage(app).counted_bytes == MODEL + a + b
+    # An account over its limit keeps everything, and can't save more
+    _set_limit(app, 10)
+    _, third = _run(app, "attribution")
+    assert third["stored"]["kept"], "a run is never refused for storage"
+    assert app.client.patch(f"/runs/{third['run_id']}", json={"saved": True}).status_code == 409
+    assert _row(app, first["run_id"]).pinned and app.client.get(f"/runs/{first['run_id']}/parts/result").status_code == 200
+
+
+def test_two_saves_racing_at_the_limit_leave_usage_right(app):
+    import threading
+
+    from services.runs import store, usage
+
+    _, first = _run(app, "attribution")
+    _, second = _run(app, "attribution")
+    a, b = _counted(app, first["run_id"]), _counted(app, second["run_id"])
+    _set_limit(app, MODEL + max(a, b))
+    outcomes = {}
+
+    def save(run_id: str, barrier=None) -> None:
+        db = app.Session()
+        try:
+            if barrier is not None:
+                barrier.wait()
+            store.save(db, app.users[0], run_id)
+            outcomes[run_id] = "saved"
+        except usage.StorageFull:
+            outcomes[run_id] = "full"
+        finally:
+            db.close()
+
+    if os.getenv("RUNS_TEST_DATABASE_URL"):
+        # Truly at once, each in a connection of its own: the conditional update lets one through
+        barrier = threading.Barrier(2)
+        threads = [threading.Thread(target=save, args=(run["run_id"], barrier)) for run in (first, second)]
+        [t.start() for t in threads]
+        [t.join() for t in threads]
+    else:
+        save(first["run_id"])
+        save(second["run_id"])
+    assert sorted(outcomes.values()) == ["full", "saved"], outcomes
+    winner = next(run_id for run_id, outcome in outcomes.items() if outcome == "saved")
+    usage_row = _usage(app)
+    assert (usage_row.counted_bytes, usage_row.saved_items) == (MODEL + _counted(app, winner), 1)
+    assert [_row(app, r["run_id"]).pinned for r in (first, second)] == [r["run_id"] == winner for r in (first, second)]
+    # The counters are what a recount of the rows gives (it also puts back the limit this test lowered)
+    assert set(usage.recount(app.db, app.users[0])) == {"limit_bytes"}
+
+
+def test_unsaving_does_not_extend_the_thirty_days(app):
+    from services.runs import store
+
+    _, response = _run(app, "attribution")
+    run_id = response["run_id"]
+    row = _row(app, run_id)
+    created, size = row.created_at, row.bytes
+    app.client.patch(f"/runs/{run_id}", json={"saved": True})
+    # Unsaved the same day: back to its own 30 days
+    unsaved = app.client.patch(f"/runs/{run_id}", json={"saved": False})
+    assert unsaved.status_code == 200 and unsaved.json()["saved"] is False
+    assert _row(app, run_id).expires_at == created + timedelta(days=30)
+    usage = _usage(app)
+    assert (usage.counted_bytes, usage.saved_items, usage.recent_bytes) == (MODEL, 0, size)
+    # Saved for a year, then unsaved: a day to save it again or download it, no more
+    store.save(app.db, app.users[0], run_id)
+    later = created + timedelta(days=365)
+    store.unsave(app.db, app.users[0], run_id, now=later)
+    assert _row(app, run_id).expires_at == later + timedelta(hours=24)
+    assert app.client.patch(f"/runs/{run_id}", json={"saved": False}).status_code == 200 and _usage(app).recent_bytes == size, "unsaved once"
+
+
+def test_a_tree_is_saved_and_deleted_as_one(app):
+    import uuid
+
+    from models.database import Run
+    from services.runs import store, usage
+
+    _, response = _run(app, "attribution")
+    root = _row(app, response["run_id"])
+    # A follow-up of it, as a later phase will record them: its own row and object under the same root
+    child_id = str(uuid.uuid4())
+    key = f"u/{app.users[0]}/r/{child_id}/result.json.gz"
+    asyncio.run(app.blobs.put(key, gzip.compress(b'{"cells": []}'), "application/json", "gzip"))
+    app.db.add(Run(
+        id=child_id, user_id=app.users[0], public_id="attribution_verify-0000aaaa", kind="attribution", status="stored", parent_id=root.id,
+        root_id=root.id, title="Verify", inputs={"cells": "top"}, summary={"line": "4 cells"}, parts={"result": {"key": key, "bytes": 33}},
+        store="memory", bytes=33, created_at=datetime.utcnow(), expires_at=datetime.utcnow() + timedelta(days=30),
+    ))
+    usage.add_recent(app.db, app.users[0], 33)
+    app.db.commit()
+    assert app.client.get("/runs").json()["total"] == 1, "lists show roots"
+    assert app.client.patch("/runs/attribution_verify-0000aaaa", json={"saved": True}).status_code == 404, "only a root is saved"
+
+    assert app.client.patch(f"/runs/{response['run_id']}", json={"saved": True}).status_code == 200
+    child = _row(app, "attribution_verify-0000aaaa")
+    assert child.pinned and child.expires_at is None
+    row = _usage(app)
+    assert (row.counted_bytes, row.saved_items, row.recent_bytes) == (MODEL + _counted(app, response["run_id"]) + usage.run_counted(child), 2, 0)
+    assert usage.recount(app.db, app.users[0]) == {}
+
+    assert app.client.delete(f"/runs/{response['run_id']}").status_code == 200
+    assert app.db.query(Run).count() == 0 and not app.blobs.objects
+    row = _usage(app)
+    assert (row.counted_bytes, row.saved_items, row.recent_bytes) == (MODEL, 0, 0)
+    assert store.list_runs(app.db, app.users[0]) == ([], 0)
+
+
+def test_bytes_in_postgres_count_twelve_and_a_half_times(app):
+    from models.database import Probe
+    from services import assistant
+    from services.runs import store, usage
+
+    assert usage.weighted_postgres(1000) == 12_500 and usage.weighted_postgres(3) == 37 and usage.weighted_volume(1000) == 1000
+    # A saved run whose result is in its row: all of it at Postgres's weight
+    app.monkeypatch.setattr(store, "INLINE_MAX_BYTES", 10_000_000)
+    _, response = _run(app, "diff-patch")
+    row = _row(app, response["run_id"])
+    in_row = len(row.result) + usage.RUN_ROW_OVERHEAD + sum(len(json.dumps(v, separators=(",", ":"), ensure_ascii=False).encode()) for v in (row.inputs, row.summary))
+    assert row.bytes == len(row.result) and usage.run_counted(row) == usage.weighted_postgres(in_row)
+    assert app.client.patch(f"/runs/{response['run_id']}", json={"saved": True}).status_code == 200
+    saved_run = _usage(app).counted_bytes - MODEL
+    assert saved_run == usage.weighted_postgres(in_row)
+
+    # A saved probe: its weights and JSON, 12.5 times; saved from a stored sweep, it names it
+    _, sweep = _run(app, "sweep")
+    from services import assistant_runs
+    from services.assistant_tools import ToolContext
+
+    outcome = asyncio.run(assistant_runs.run("save_probe", ToolContext(app.users[0]), {
+        "run_id": sweep["run_id"], "layer": 3, "pooling": "mean", "method": "logreg", "name": "Counted"}))
+    assert not outcome.error, outcome.content
+    probe = app.db.query(Probe).one()
+    assert probe.bytes > 192 * 4 and probe.source_run_id == sweep["run_id"]
+    row = _usage(app)
+    assert row.probe_bytes == probe.bytes and row.counted_bytes == MODEL + saved_run + usage.weighted_postgres(probe.bytes)
+
+    # A chat's messages, as they are stored
+    chat = assistant.create_chat(app.db, app.users[0], "claude-sonnet-5-5")
+    assistant.claim_turn(app.db, chat)
+    assistant.start_turn(app.db, chat, app.users[0], "What does this sweep show?", {"route": "/probes"})
+    messages = app.db.query(type(chat).messages.property.mapper.class_).all()
+    row = _usage(app)
+    assert row.chat_bytes == sum(m.bytes for m in messages) > 0
+    assert row.counted_bytes == MODEL + saved_run + usage.weighted_postgres(row.probe_bytes + row.chat_bytes), "weighted on the total, in whole bytes"
+    lines = {line["id"]: line for line in app.client.get("/runs/usage").json()["lines"]}
+    assert lines["chats"] == {"id": "chats", "label": "Chats", "bytes": row.chat_bytes, "counted_bytes": usage.weighted_postgres(row.chat_bytes)}
+    assert lines["probes"]["bytes"] == probe.bytes and lines["model"] == {"id": "model", "label": "Custom model", "bytes": MODEL, "counted_bytes": MODEL}
+    # What the Storage tab shows is what a recount gives
+    assert usage.recount(app.db, app.users[0]) == {}
+    total = app.client.get("/runs/usage").json()
+    assert total["used_bytes"] == _usage(app).counted_bytes == total["saved_bytes"] + sum(line["counted_bytes"] for line in total["lines"])
+
+    # Deleting the probe and the chat takes them off
+    assert app.client.delete(f"/probes/{probe.id}").status_code == 200
+    assistant.delete_chat(app.db, app.db.get(type(chat), chat.id))
+    row = _usage(app)
+    assert (row.probe_bytes, row.chat_bytes) == (0, 0) and row.counted_bytes == saved_run + MODEL
+
+
+def test_probes_and_chats_are_refused_at_the_limit_never_a_message(app):
+    from fastapi import HTTPException
+
+    from models.database import AssistantMessage, Probe
+    from services import assistant, assistant_runs
+    from services.assistant_tools import ToolContext
+    from services.runs import usage
+
+    _, sweep = _run(app, "sweep")
+    chat = assistant.create_chat(app.db, app.users[0], "claude-sonnet-5-5")
+    _set_limit(app, 1000)
+    ctx = ToolContext(app.users[0])
+    args = {"run_id": sweep["run_id"], "layer": 3, "pooling": "mean", "method": "logreg", "name": "Too much"}
+    refused = asyncio.run(assistant_runs.run("save_probe", ctx, args))
+    assert refused.error and "doesn't fit your storage" in json.dumps(refused.content) and app.db.query(Probe).count() == 0
+    assert _usage(app).probe_bytes == 0, "a refused claim changes nothing"
+
+    # A chat that exists keeps going: its messages are counted, not refused
+    assistant.claim_turn(app.db, chat)
+    assistant.start_turn(app.db, chat, app.users[0], "Still here?", {"route": "/probes"})
+    row = _usage(app)
+    assert row.chat_bytes > 0 and row.counted_bytes > row.limit_bytes, "over the limit now"
+    assert app.db.query(AssistantMessage).count() == 1
+    # A new chat is refused, with the code and the numbers
+    with pytest.raises(usage.StorageFull) as e:
+        assistant.create_chat(app.db, app.users[0], "claude-sonnet-5-5")
+    assert e.value.status_code == 409 and e.value.limit_bytes == 1000
+    response = app.client.post("/assistant/chats", json={})
+    assert response.status_code == 409 and response.json()["code"] == "STORAGE_FULL" and "A new chat" in response.json()["detail"]
+    # With room again, chats that count for the most chats may also refuse a new one
+    _set_limit(app, 10**12)
+    assert app.client.post("/assistant/chats", json={}).status_code == 200
+    from models.database import StorageUsage
+
+    app.db.query(StorageUsage).filter(StorageUsage.user_id == app.users[0]).update({"chat_bytes": 8_000_000})
+    app.db.commit()
+    refusal = usage.chats_refused(app.db, app.users[0])
+    assert isinstance(refusal, HTTPException) and "Delete a chat" in refusal.detail
+
+
+def test_a_model_sae_or_dataset_that_does_not_fit_is_refused_before_any_charge(app):
+    from models.database import JobStatus, TrainingJob
+    from services import credit_service as c
+    from services.runs import usage
+
+    user_id = app.users[1]
+    nano, mini = usage.TRAINED_MODEL_BYTES["nano"], usage.TRAINED_MODEL_BYTES["mini"]
+    # A free account: 100 MB. Nano fits, mini doesn't; a full 50 MB dataset next to nano fits
+    assert usage.slot_fits(app.db, user_id, "model", nano) and not usage.slot_fits(app.db, user_id, "model", mini)
+    usage.set_slot(app.db, user_id, "model", nano)
+    usage.set_slot(app.db, user_id, "dataset", 50 * 1024 * 1024)
+    app.db.commit()
+    row = _usage(app, user_id)
+    assert (row.model_bytes, row.dataset_bytes, row.counted_bytes) == (nano, 50 * 1024 * 1024, nano + 50 * 1024 * 1024)
+    assert not usage.slot_fits(app.db, user_id, "sae", 1_000_000), "full: a megabyte more is refused"
+    # A file replaces what its slot held: a smaller one always fits, even over the limit
+    _set_limit(app, 10, user_id)
+    assert usage.slot_fits(app.db, user_id, "model", nano) and usage.slot_fits(app.db, user_id, "dataset", 1000)
+    assert not usage.slot_fits(app.db, user_id, "model", nano + 1)
+    usage.set_slot(app.db, user_id, "dataset", 0)
+    app.db.commit()
+    assert _usage(app, user_id).counted_bytes == nano
+
+    # The model slot follows the rows: a trained model's parameters as float32, an upload's file size
+    owner = app.users[0]
+    assert _usage(app, owner).model_bytes == nano == MODEL
+    app.db.query(TrainingJob).filter(TrainingJob.user_id == owner).update({"status": JobStatus.FAILED})
+    usage.sync_model(app.db, owner)
+    app.db.commit()
+    assert (_usage(app, owner).model_bytes, _usage(app, owner).counted_bytes) == (0, 0)
+
+    # What an upload costs: 7 cents a GB, up to the cent, a cent at least; an SAE upload 10 cents
+    assert [c.upload_fee(n) for n in (1, 100_000_000, 500 * 1024 * 1024)] == [0.01, 0.01, 0.04]
+    assert c.SAE_UPLOAD_CHARGE == 0.10 >= c.MIN_SAE_CHARGE + c.upload_fee(c.SAE_UPLOAD_MAX_BYTES * 4 // 3)
+    assert {t.value for t in __import__("models.database", fromlist=["TransactionType"]).TransactionType} >= {"storage_charge", "storage_refund"}
+
+
+def test_a_run_whose_custom_model_changed_says_so_and_refuses_follow_ups(app):
+    from models.database import JobStatus, TrainingJob
+    from services import assistant_runs
+    from services.assistant_tools import ToolContext, execute
+
+    _, response = _run(app, "diff-layers")
+    run_id = response["run_id"]
+    assert app.client.get("/runs").json()["runs"][0]["model_changed"] is False
+    # The user trains the model again: the same name, new weights
+    app.db.add(TrainingJob(
+        job_id="job-2", user_id=app.users[0], dataset_id="d", model_config="nano", model_name=CUSTOM, epochs=1, batch_size=8,
+        learning_rate=1e-3, seq_len=64, status=JobStatus.COMPLETED, estimated_cost_usd=1, estimated_minutes=1, reserved_credits_usd=0,
+        completed_at=datetime.utcnow() + timedelta(seconds=5),
+    ))
+    app.db.commit()
+    assert app.client.get("/runs").json()["runs"][0]["model_changed"] is True
+    detail = app.client.get(f"/runs/{run_id}")
+    assert detail.status_code == 200 and detail.json()["model_changed"] is True, "reopening is unaffected"
+    assert app.client.get(f"/runs/{run_id}/parts/result").status_code == 200
+    read = asyncio.run(execute("get_run", ToolContext(app.users[0]), {"run_id": run_id}))
+    assert not read.error, "and so is reading it"
+    with pytest.raises(__import__("fastapi").HTTPException) as e:
+        asyncio.run(assistant_runs.stored_run(app.db, app.db.get(__import__("models.database", fromlist=["User"]).User, app.users[0]), run_id, "diff", "model diff", "run it again"))
+    assert e.value.status_code == 409 and "has since been retrained" in e.value.detail

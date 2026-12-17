@@ -10,7 +10,7 @@ load_dotenv()
 
 from fastapi import FastAPI, HTTPException, Depends, Path, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 from typing import Optional
@@ -34,6 +34,7 @@ from services.custom_models import list_custom_model_names, resolve_model
 from services.model_specs import model_specs
 from services.blobstore import check_configured as check_blobstore
 from services.maintenance import run_maintenance
+from services.runs.usage import StorageFull
 from core.activation_limits import ActivationLimitError, check_fits_context
 from core.open_source import OPEN_SOURCE_MODELS
 from services.credit_service import (
@@ -108,6 +109,17 @@ app = FastAPI(
 # Rate limiting
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, rate_limit_exceeded_handler)
+
+
+async def storage_full_handler(request: Request, exc: StorageFull):
+    """A save that doesn't fit the storage limit: `detail` stays a string, with `code`, what is used and the limit beside it."""
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"detail": exc.detail, "code": "STORAGE_FULL", "used_bytes": exc.used_bytes, "limit_bytes": exc.limit_bytes},
+    )
+
+
+app.add_exception_handler(StorageFull, storage_full_handler)
 
 # CORS middleware for frontend
 _cors_origins = [

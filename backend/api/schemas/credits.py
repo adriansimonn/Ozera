@@ -27,6 +27,8 @@ class TransactionTypeEnum(str, Enum):
     CIRCUIT_CHARGE = "circuit_charge"
     CIRCUIT_REFUND = "circuit_refund"
     ASSISTANT = "assistant"
+    STORAGE_CHARGE = "storage_charge"
+    STORAGE_REFUND = "storage_refund"
 
 
 class CreditBalanceResponse(BaseModel):

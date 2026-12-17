@@ -72,6 +72,22 @@ def resolve_model(db: Session, user_id: int, model_name: str) -> ModelRef:
     raise HTTPException(status_code=404, detail=f"Model not found: {model_name}")
 
 
+def custom_model_versions(db: Session, user_id: int) -> dict[str, str]:
+    """Each of the user's custom models' current version, by name (as resolve_model gives it)."""
+    versions: dict[str, str] = {}
+    for uploaded in db.query(UploadedModel).filter(UploadedModel.user_id == user_id):
+        versions[uploaded.name] = f"upload-{uploaded.created_at:%Y%m%d%H%M%S%f}"
+    trained = (
+        db.query(TrainingJob.model_name, TrainingJob.job_id)
+        .filter(TrainingJob.user_id == user_id, TrainingJob.status == JobStatus.COMPLETED)
+        .order_by(TrainingJob.completed_at)
+    )
+    for name, job_id in trained:
+        # A trained model comes before an upload of the same name, and the latest job wins
+        versions[name] = job_id
+    return versions
+
+
 def list_custom_model_names(db: Session, user_id: int) -> list[str]:
     """Names of the user's custom models (completed training jobs and uploads)."""
     trained = (

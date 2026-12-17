@@ -2,6 +2,7 @@
 Dataset management API endpoints.
 """
 
+import logging
 import os
 import json
 import re
@@ -11,15 +12,20 @@ from pathlib import Path
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException, UploadFile, File, Depends, Request
+from sqlalchemy.orm import Session
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from core.tokenizer.bpe_tokenizer import get_tokenizer
 from middleware.auth_middleware import get_current_user
 from middleware.rate_limit import limiter
-from models.database import User
+from db import get_db
+from models.database import StorageUsage, User
+from services.runs import usage as storage_usage
 
 from api.schemas.training import DatasetMetadata, DatasetDetail
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/datasets", tags=["datasets"])
 
@@ -36,14 +42,31 @@ class CurrentDatasetResponse(BaseModel):
 @router.get("/current", response_model=CurrentDatasetResponse)
 async def get_current_dataset(
     current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ):
     """Get the user's currently uploaded dataset, if any."""
     from services.modal_volumes import list_user_datasets
 
     datasets = list_user_datasets(current_user.id)
+    _sync_dataset_slot(db, current_user.id, int(datasets[-1].get("size_bytes") or 0) if datasets else 0)
     if not datasets:
         return CurrentDatasetResponse(dataset=None)
     return CurrentDatasetResponse(dataset=DatasetMetadata(**datasets[-1]))
+
+
+def _sync_dataset_slot(db: Session, user_id: int, size_bytes: int) -> None:
+    """
+    The dataset slot as the volume says it is. A dataset has no row in the database, so one
+    uploaded before storage was counted is first counted here, when its owner lists it.
+    """
+    try:
+        counted = db.query(StorageUsage.dataset_bytes).filter(StorageUsage.user_id == user_id).scalar()
+        if int(counted or 0) != size_bytes:
+            storage_usage.set_slot(db, user_id, "dataset", size_bytes)
+        db.commit()
+    except Exception:
+        db.rollback()
+        logger.exception("Couldn't count the dataset of user %s", user_id)
 
 
 @router.post("/upload", response_model=DatasetMetadata)
@@ -52,6 +75,7 @@ async def upload_dataset(
     request: Request,
     file: UploadFile = File(...),
     current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ):
     """
     Upload a text dataset file directly to Modal volume storage.
@@ -86,6 +110,13 @@ async def upload_dataset(
             status_code=400,
             detail=f"File too small. Minimum size is {MIN_FILE_SIZE // 1024}KB"
         )
+
+    # The file takes the user's dataset slot: one that wouldn't fit their storage is refused
+    if not storage_usage.slot_fits(db, current_user.id, "dataset", size_bytes):
+        refusal = storage_usage.full(db, current_user.id, "This dataset")
+        db.rollback()
+        raise refusal
+    db.commit()
 
     # Decode as UTF-8
     try:
@@ -132,11 +163,14 @@ async def upload_dataset(
         metadata_json=metadata_json,
     )
     if not success:
+        # The old dataset was deleted first: the slot is empty now
+        _sync_dataset_slot(db, current_user.id, 0)
         raise HTTPException(
             status_code=500,
             detail="Failed to upload dataset to storage"
         )
 
+    _sync_dataset_slot(db, current_user.id, size_bytes)
     return DatasetMetadata(**metadata)
 
 

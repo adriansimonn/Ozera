@@ -15,9 +15,11 @@ from typing import Optional, List
 from db import get_db
 from middleware.auth_middleware import get_current_user
 from middleware.rate_limit import limiter
+from services.runs import usage as storage_usage
 from models.database import TransactionType, User, UserExternalSAE
 from services.credit_service import (
     MIN_SAE_CHARGE,
+    SAE_UPLOAD_CHARGE,
     charge_flat,
     charge_sae,
     check_sufficient_balance,
@@ -768,6 +770,8 @@ async def delete_external_sae(
 
     uploaded = user_sae.source == "user_upload"
     db.delete(user_sae)
+    if uploaded:
+        storage_usage.set_slot(db, user.id, "sae", 0)
     db.commit()
     if uploaded:
         await _remove_uploaded_sae(user.id, sae_id)
@@ -860,10 +864,17 @@ async def upload_sae(
     """Upload a user SAE (safetensors).
 
     Limited to 1 uploaded SAE per user. If the user already has an upload,
-    the old one is replaced, and its folder removed from the volume.
-    Charges MIN_SAE_CHARGE.
+    the old one is replaced, and its folder removed from the volume. The file takes the
+    user's SAE slot: one that wouldn't fit their storage is refused before any charge.
+    Charges SAE_UPLOAD_CHARGE: the service request that stores it, and the upload fee.
     """
-    _require_sae_request_balance(db, user)
+    size_bytes = len(body.weights_base64 or "") * 3 // 4
+    if not storage_usage.slot_fits(db, user.id, "sae", size_bytes):
+        refusal = storage_usage.full(db, user.id, "This SAE")
+        db.rollback()
+        raise refusal
+    if not check_sufficient_balance(db, user.id, SAE_UPLOAD_CHARGE):
+        raise HTTPException(status_code=status.HTTP_402_PAYMENT_REQUIRED, detail="INSUFFICIENT_CREDITS")
 
     # The service stores uploads by name in a volume shared by all users; prefix the user's
     # ID so two users' uploads with the same name don't overwrite each other
@@ -908,8 +919,9 @@ async def upload_sae(
         d_hidden=result.get("d_hidden"),
     )
     db.add(user_sae)
+    storage_usage.set_slot(db, user.id, "sae", size_bytes)
 
-    _charge_sae_request(db, user, f"SAE upload ({sae_id})")
+    charge_flat(db, user.id, SAE_UPLOAD_CHARGE, TransactionType.SAE_CHARGE, f"SAE upload ({sae_id})")
     # The replaced upload's folder, unless the new one has its name (and so took its folder)
     for old_id in replaced:
         if old_id != sae_id:

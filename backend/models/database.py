@@ -149,6 +149,9 @@ class TransactionType(PyEnum):
     CIRCUIT_REFUND = "circuit_refund"
     # The assistant's Claude calls: each call's hold (negative) and what it didn't use (positive)
     ASSISTANT = "assistant"
+    # The fee on an upload that crosses the backend (a custom model's file), and its refund
+    STORAGE_CHARGE = "storage_charge"
+    STORAGE_REFUND = "storage_refund"
 
 
 class Transaction(Base):
@@ -370,6 +373,10 @@ class Probe(Base):
     metrics = Column(JSON, nullable=False, default=dict)
     # What it was trained on: dataset name/ID, label names, split sizes, seed
     dataset = Column(JSON, nullable=False, default=dict)
+    # What it takes to store (its weights and its JSON), counted against the user's storage limit
+    bytes = Column(BigInteger, nullable=False, default=0, server_default="0")
+    # The stored sweep it was saved from (the run's public ID), when it was
+    source_run_id = Column(String(64), nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False, index=True)
 
     # Relationships
@@ -741,6 +748,8 @@ class AssistantMessage(Base):
     cost_usd = Column(Numeric(precision=10, scale=4), nullable=True)
     free = Column(Boolean, nullable=False, default=False)
     meta = Column(JSON, nullable=True)
+    # What it takes to store (its JSON), counted against the user's storage limit
+    bytes = Column(BigInteger, nullable=False, default=0, server_default="0")
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
 
     chat = relationship("AssistantChat", back_populates="messages")

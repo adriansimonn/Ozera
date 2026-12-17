@@ -28,6 +28,10 @@ from services.modal_volumes import (
 )
 from services.modal_worker import FINISH_SECONDS, TRAINING_TIMEOUT_SECONDS
 
+import logging
+
+logger = logging.getLogger(__name__)
+
 # GPU throughput for cost estimation (tokens/second)
 # Note: These are conservative estimates based on real-world training runs.
 # Actual throughput varies with batch size, sequence length, and other factors.
@@ -450,6 +454,15 @@ async def finish_job(
     replaced_models = delete_replaced_models(
         db, job.user_id, existing_at=job.created_at, new_job_id=job.job_id
     )
+    # The new model now holds the user's model slot (committed with the settlement). In a
+    # savepoint: a job that is paid for is settled whatever happens to the count.
+    try:
+        from services.runs import usage as storage_usage
+
+        with db.begin_nested():
+            storage_usage.sync_model(db, job.user_id)
+    except Exception:
+        logger.exception("Couldn't count the trained model of job %s (the daily recount will)", job.job_id)
 
     # Settle the job (charge actual cost, refund difference)
     await settle_completed_job(db, job.job_id, actual_minutes)

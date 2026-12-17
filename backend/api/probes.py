@@ -11,6 +11,7 @@ without a GPU and is free. Monitoring a generation with a saved
 probe goes with the generation endpoints in api/main.py (see monitor_probe).
 """
 
+import json
 import logging
 from typing import Optional
 
@@ -98,6 +99,7 @@ from services.custom_models import ModelRef, list_custom_model_names, resolve_mo
 from services.model_specs import BASE_MODEL_CONFIGS, ModelSpecs, model_specs
 from services.runs import kinds as run_kinds
 from services.runs import store as run_store
+from services.runs import usage as run_usage
 
 logger = logging.getLogger(__name__)
 
@@ -105,6 +107,8 @@ router = APIRouter(prefix="/probes", tags=["Probes"])
 
 # Saved probes per user at most
 MAX_SAVED_PROBES = 200
+# What a saved probe's row takes besides its weights and its JSON
+PROBE_ROW_OVERHEAD = 200
 # Characters of each example's text in the PCA plots' hover labels
 PCA_TEXT_CHARS = 300
 # Latents per residual stream dimension of Ozera's SAEs (core.sae.config's nano and mini configs)
@@ -1418,7 +1422,18 @@ async def save_probe(
             status_code=400,
             detail=f"The probe has {len(body.weights)} weights, but {body.model}'s activations have {specs.hidden_dim}",
         )
+    weights = np.asarray(body.weights, dtype="<f4").tobytes()
+    size = len(weights) + PROBE_ROW_OVERHEAD + sum(
+        len(json.dumps(value, separators=(",", ":"))) for value in (body.normalization, body.metrics, body.dataset)
+    )
+    # Room for it is claimed first, with one conditional update: that also takes the user's
+    # usage row until the commit, so two saves at once can't both pass the count below
+    if not run_usage.add_postgres(db, current_user.id, "probe", size, claim=True):
+        refusal = run_usage.full(db, current_user.id, "This probe")
+        db.rollback()
+        raise refusal
     if db.query(Probe).filter(Probe.user_id == current_user.id).count() >= MAX_SAVED_PROBES:
+        db.rollback()
         raise HTTPException(status_code=400, detail=f"You can save at most {MAX_SAVED_PROBES} probes; delete some first")
 
     probe = Probe(
@@ -1432,11 +1447,13 @@ async def save_probe(
         chat_template=body.chat_template,
         read_span=body.read_span,
         hidden_dim=specs.hidden_dim,
-        weights=np.asarray(body.weights, dtype="<f4").tobytes(),
+        weights=weights,
         bias=body.bias,
         normalization=body.normalization,
         metrics=body.metrics,
         dataset=body.dataset,
+        bytes=size,
+        source_run_id=body.source_run_id,
     )
     db.add(probe)
     db.commit()
@@ -1469,6 +1486,7 @@ async def delete_probe(
     probe = db.query(Probe).filter(Probe.id == probe_id, Probe.user_id == current_user.id).first()
     if probe is None:
         raise HTTPException(status_code=404, detail=f"Probe not found: {probe_id}")
+    run_usage.add_postgres(db, current_user.id, "probe", -int(probe.bytes or 0))
     db.delete(probe)
     db.commit()
     return {"status": "deleted", "probe_id": probe_id}

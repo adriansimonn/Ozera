@@ -9,6 +9,8 @@ from db import get_db
 from middleware.auth_middleware import get_current_user
 from models.database import CreditBalance, User
 
+from services.runs import usage as storage_usage
+
 router = APIRouter(prefix="/auth", tags=["authentication"])
 
 
@@ -46,4 +48,5 @@ def get_current_user_info(
         balance_usd=credit_balance.balance_usd,
         reserved_usd=credit_balance.reserved_usd,
         available_balance=credit_balance.available_balance,
+        **dict(zip(("storage_used_bytes", "storage_limit_bytes"), storage_usage.used_and_limit(db, current_user.id))),
     )

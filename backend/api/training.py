@@ -48,7 +48,9 @@ from services.job_orchestrator import (
     training_time_error,
     GPU_THROUGHPUT,
 )
-from services.credit_service import GPU_PRICING, check_sufficient_balance
+from models.database import TransactionType
+from services.credit_service import GPU_PRICING, InsufficientBalanceError, charge_flat, check_sufficient_balance, credit_refund, upload_fee
+from services.runs import usage as storage_usage
 from services.custom_models import delete_replaced_models, remove_replaced_model_files
 from services.model_specs import uploaded_model_fields
 
@@ -178,6 +180,15 @@ async def start_training_job(
             status_code=409,
             detail="You already have a custom model. Enable overwrite to replace it."
         )
+
+    # The trained model takes the user's model slot: one that wouldn't fit their storage is
+    # refused here, before anything is reserved (a model can't be kept only for a while)
+    trained_bytes = storage_usage.TRAINED_MODEL_BYTES.get(request.base_model, storage_usage.TRAINED_MODEL_BYTES["mini"])
+    if not storage_usage.slot_fits(db, current_user.id, "model", trained_bytes):
+        refusal = storage_usage.full(db, current_user.id, "The trained model")
+        db.rollback()
+        raise refusal
+    db.commit()
 
     # Estimate cost
     estimated_minutes, estimated_cost = estimate_training_cost(
@@ -646,6 +657,7 @@ async def delete_custom_model(
     # Delete the job records
     for job in jobs:
         db.delete(job)
+    storage_usage.sync_model(db, current_user.id)
     db.commit()
 
     return {"status": "deleted", "model_id": model_id}
@@ -783,6 +795,26 @@ async def upload_model(
     except InvalidCheckpointError as e:
         raise HTTPException(status_code=400, detail=f"Invalid model file: {e}")
 
+    # The file takes the user's model slot: one that wouldn't fit their storage is refused
+    # before the fee (a model can't be kept only for a while)
+    if not storage_usage.slot_fits(db, current_user.id, "model", file_size):
+        refusal = storage_usage.full(db, current_user.id, "This model")
+        db.rollback()
+        raise refusal
+    # The upload fee: the backend pays to send the file on to storage. Charged first, and
+    # refunded if the file isn't stored.
+    fee = upload_fee(file_size)
+    if not check_sufficient_balance(db, current_user.id, fee):
+        raise HTTPException(status_code=402, detail="INSUFFICIENT_CREDITS")
+    try:
+        charge_flat(db, current_user.id, fee, TransactionType.STORAGE_CHARGE, f"Model upload ({model_name}): {file_size / 1e6:.1f} MB")
+    except InsufficientBalanceError:
+        raise HTTPException(status_code=402, detail="INSUFFICIENT_CREDITS")
+
+    def refund_fee() -> None:
+        credit_refund(db, current_user.id, fee, TransactionType.STORAGE_REFUND, f"Model upload ({model_name}) failed: fee refunded", minimum=0.0001)
+        db.commit()
+
     # Save to temporary file and upload to Modal volume
     # Use model_name as model_id since that's the folder name on the volume
     model_id = model_name
@@ -792,8 +824,13 @@ async def upload_model(
         tmp_path = Path(tmp_file.name)
 
     try:
-        success = await upload_model_to_volume(tmp_path, current_user.id, model_name)
+        try:
+            success = await upload_model_to_volume(tmp_path, current_user.id, model_name)
+        except Exception:
+            refund_fee()
+            raise
         if not success:
+            refund_fee()
             raise HTTPException(
                 status_code=500,
                 detail="Failed to upload model to storage"
@@ -816,6 +853,7 @@ async def upload_model(
         **specs,
     )
     db.add(uploaded_model)
+    storage_usage.sync_model(db, current_user.id)
     db.commit()
     db.refresh(uploaded_model)
 
@@ -889,6 +927,7 @@ async def delete_uploaded_model(
 
     # Delete from database
     db.delete(model)
+    storage_usage.sync_model(db, current_user.id)
     db.commit()
 
     return {"status": "deleted", "model_id": model_id}

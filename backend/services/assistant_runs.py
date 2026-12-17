@@ -1316,10 +1316,15 @@ async def stored_run(db: Session, user: User, run_id: str, kind: str, what: str,
     user's account, no GPU and no charge). Raises HTTPException 404 with what to do instead when
     there is none, or it has expired.
     """
+    from services.custom_models import custom_model_versions
     from services.runs import store
 
     try:
-        return await store.load(db, user.id, (run_id or "").strip(), kind=kind)
+        kept = await store.load(db, user.id, (run_id or "").strip(), kind=kind)
+        if store.model_changed(kept.info.get("models"), custom_model_versions(db, user.id)):
+            raise HTTPException(status_code=409, detail=f"That {what} was made on a custom model that has since been retrained, replaced or "
+                                                        f"deleted, so nothing more can be run from it: {again}")
+        return kept
     except store.RunGone as e:
         gone = "has expired (runs are kept 30 days unless saved)" if e.code == "expired" else "can't be read any more"
         raise HTTPException(status_code=404, detail=f"That {what} {gone}: {again}")
@@ -1377,6 +1382,7 @@ async def _save_request(db: Session, user: User, args: dict):
     except (KeyError, TypeError, ValueError, IndexError):
         label_means = None
     return SaveProbeRequest(
+        source_run_id=run.get("run_id"),
         name=name, model=run["model"], layer=position - 1, pooling=pooling, method=method,
         weights=weights.tolist(), bias=float(result["biases"][position] or 0.0),
         chat_template=run["chat_template"], read_span=run["read_span"],
