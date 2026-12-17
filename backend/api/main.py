@@ -850,6 +850,9 @@ async def _open_capture(db: Session, user_id: int, activation_id: str):
     """
     try:
         return await captures.open(db, user_id, activation_id), None
+    except captures.TextOnly:
+        # A text-only generation: the page reads its text as a run's result (GET /runs/{id})
+        return None, JSONResponse(status_code=404, content={"detail": "This generation has no visualizations", "code": "text"})
     except run_store.RunNotFound:
         return None, JSONResponse(status_code=404, content={"detail": f"Activations not found: {activation_id}"})
     except run_store.RunGone as e:

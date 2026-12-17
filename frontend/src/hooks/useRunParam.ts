@@ -52,7 +52,8 @@ export function useRunParam(page: RunPage, shown: ShownRun | null, loaders: RunL
   // Back on the page in the same session: the run that was open
   useEffect(() => {
     const last = useRunsStore.getState().open[page]
-    if (!urlId && last) setRunParam(last)
+    // Not over a link that names something else to show (an SAE and a text, from another page)
+    if (!urlId && last && [...params.keys()].length === 0) setRunParam(last)
     // Once, when the page mounts
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])

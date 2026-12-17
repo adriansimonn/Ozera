@@ -2,6 +2,10 @@ import { useState, useCallback, useEffect } from 'react'
 import { SaeDeepLinkNote } from '../components/sae/SaeDeepLinkNote'
 import { useSaeDeepLink } from '../hooks/useSaeDeepLink'
 import { useAssistantPage } from '../hooks/useAssistantPage'
+import { useRunParam } from '../hooks/useRunParam'
+import { shownRun } from '../lib/runs'
+import { RunGone } from '../components/runs/RunGone'
+import { RunList } from '../components/runs/RunList'
 import { saeBridge } from '../components/assistant/pages/sae'
 import { saeRef, useCorpusStats } from '../hooks/useCorpusStats'
 import { useFeatureLabels } from '../hooks/useFeatureLabels'
@@ -486,6 +490,22 @@ export default function DefaultSAEPage({ onShowPurchaseCredits }: SAEPageProps) 
     })
   }, [])
 
+  // The analysis on screen and the address (?run=) follow each other; a stored one opens with its SAE and text back in the form
+  const stored = useRunParam('sae', shownRun(analyzeResponse), {
+    saeAnalyze: (result, request) => {
+      const activationType = request.activation_type === 'mlp_output' ? 'mlp_output' : 'residual'
+      const selection: SAESelection =
+        typeof request.sae_id === 'string'
+          ? { model: 'nano', layer: 0, activationType: 'residual', externalId: request.sae_id }
+          : { model: request.model === 'mini' ? 'mini' : 'nano', layer: Number(request.layer ?? 0), activationType }
+      setSaeSelection(selection)
+      setInputText(typeof request.text === 'string' ? request.text : '')
+      setError(null)
+      setMode('analyze')
+      applyAnalysis(result, selection)
+    },
+  })
+
   // The assistant: what's on screen, and set_inputs
   useAssistantPage('sae', saeBridge({
     mode,
@@ -666,6 +686,14 @@ export default function DefaultSAEPage({ onShowPurchaseCredits }: SAEPageProps) 
             <div className="ds-feature-id">#{selectedFeature}</div>
           </div>
         )}
+
+        {/* The account's analyses (each opens here) and comparisons (kept and downloaded) */}
+        {mode !== 'load' && mode !== 'autointerp' && (
+          <div className="oz-section">
+            <h2 className="oz-title">Runs</h2>
+            <RunList page="sae" param={stored} />
+          </div>
+        )}
       </div>
     </div>
   )
@@ -673,6 +701,8 @@ export default function DefaultSAEPage({ onShowPurchaseCredits }: SAEPageProps) 
   const renderRightPanel = (compareResultsContent?: React.ReactNode) => (
     <div className="ds-right oz-main">
       <div className="oz-scroll">
+        {/* A run the address names that can't be opened (expired, deleted) */}
+        {stored.gone && mode !== 'compare' && <RunGone gone={stored.gone} onDismiss={stored.dismiss} onRetry={stored.retry} />}
         {/* Analyze Activations Mode */}
         {mode === 'analyze' && !analyzing && analyzeResponse && activations && (
           <div className="ds-results" data-assist="sae.feature">

@@ -278,6 +278,8 @@ export interface ActivationSummaryWithInfo extends ActivationSummary {
   run?: StoredRun
   /** Its attention: kept, or dropped once its time has passed (the rest of the run stays) */
   attention?: { state: 'kept' | 'dropped' | null; parts: AttentionPart[] }
+  /** A monitoring probe's score of every position, when one read the generation (null where it read none) */
+  probe?: { layer: number | null; prompt_tokens: number | null; tokens: (string | null)[]; scores: (number | null)[] } | null
 }
 
 /** A layer's stored attention: read from `url` (a bare fetch, see lib/attention.ts), or through the backend when there is none */

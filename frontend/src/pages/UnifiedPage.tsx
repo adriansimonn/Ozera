@@ -2,7 +2,12 @@ import { useState, useEffect, useRef, useCallback } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import TextGenerator from '../components/model/TextGenerator'
 import type { GenerationStreamState, PlainGenerationResult } from '../components/model/TextGenerator'
-import type { FinishReason } from '../api/client'
+import { apiClient, type FinishReason } from '../api/client'
+import { monitorProbeInfo } from '../components/probes/probeUtils'
+import { RunList } from '../components/runs/RunList'
+import type { RunParam } from '../hooks/useRunParam'
+import { readRun, runDate, type StoredText } from '../lib/runs'
+import type { MonitorProbeInfo, MonitorTrace } from '../types/probes'
 import ModelInfoBox, { ModelDetails } from '../components/model/ModelInfoBox'
 import { AttentionHeatmap } from '../components/visualization/AttentionHeatmap'
 import { GenerationFlow } from '../components/visualization/GenerationFlow'
@@ -28,6 +33,20 @@ interface GeneratedOutput extends PlainGenerationResult {
   id: number
   timestamp: Date
   activationId?: string
+}
+
+/** A stored probe trace as the monitor draws it. */
+function storedTrace(
+  probe: { prompt_tokens: number | null; tokens: (string | null)[]; scores: (number | null)[] } | null | undefined,
+  promptTokens: number,
+): MonitorTrace | null {
+  if (!probe || !probe.scores.some((score) => score != null)) return null
+  return { tokens: probe.tokens.map((token) => token ?? ''), scores: probe.scores, promptTokens: probe.prompt_tokens ?? promptTokens }
+}
+
+/** What the monitor says of a probe that is no longer among the saved ones. */
+function unnamedProbe(id: number | null | undefined, layer: number | null | undefined): MonitorProbeInfo {
+  return { id: id ?? 0, name: 'Probe', layer: layer ?? 0, labelNames: ['Negative', 'Positive'], scale: null }
 }
 
 // An output's prompt or model card, shown in a popup
@@ -93,8 +112,11 @@ export default function DefaultUnifiedPage({ onShowPurchaseCredits }: UnifiedPag
     setTokenInputValue(String(index))
   }, [])
 
-  const { activationData, loading, layerLoading, error, gone, run, setRun, attention, summary, loadActivation, clear } =
+  const { activationData, loading, layerLoading, error, gone, textOnly, run, setRun, attention, summary, loadActivation, clear } =
     useActivationData(selectedVisualization, selectedLayer)
+  // The outputs as the address effect reads them (a text-only generation on the list is already on screen)
+  const outputsRef = useRef<GeneratedOutput[]>([])
+  outputsRef.current = generatedOutputs
 
   // The address names the stored generation on screen (`?id=`), so a reload, a link and the
   // Back button all show it; the effect below reads whichever one it names
@@ -133,11 +155,101 @@ export default function DefaultUnifiedPage({ onShowPurchaseCredits }: UnifiedPag
   }))
 
   useEffect(() => {
-    if (urlActivationId) {
-      setCurrentActivationId(urlActivationId)
-      loadActivation(urlActivationId)
+    if (!urlActivationId) return
+    if (outputsRef.current.some((output) => output.runId === urlActivationId)) {
+      // A text-only generation that is on the Outputs list
+      setRightPanelMode('outputs')
+      return
     }
+    setCurrentActivationId(urlActivationId)
+    loadActivation(urlActivationId)
   }, [urlActivationId, loadActivation])
+
+  // The probe a stored trace was read by, named when it is still among the saved ones
+  const namedProbe = useCallback(async (id: number | null | undefined, layer: number | null | undefined): Promise<MonitorProbeInfo> => {
+    if (typeof id !== 'number') return unnamedProbe(id, layer)
+    try {
+      const saved = (await apiClient.listProbes()).find((probe) => probe.id === id)
+      return saved ? monitorProbeInfo(saved) : unnamedProbe(id, layer)
+    } catch {
+      return unnamedProbe(id, layer)
+    }
+  }, [])
+
+  // The address names a text-only generation: its text, settings and probe trace, on the Outputs list
+  const [textError, setTextError] = useState<string | null>(null)
+  useEffect(() => {
+    if (!textOnly) return
+    let cancelled = false
+    setCurrentActivationId(null)
+    setRightPanelMode('outputs')
+    setTextError(null)
+    readRun(textOnly)
+      .then(async (read) => {
+        const doc = read.result as StoredText
+        const trace = storedTrace(doc.probe, doc.prompt_tokens)
+        const probe = trace ? await namedProbe(doc.probe_id, doc.probe?.layer) : null
+        if (cancelled) return
+        const output: GeneratedOutput = {
+          id: outputIdCounter.current++,
+          timestamp: runDate(read.run.created_at),
+          runId: read.run.id,
+          text: doc.text,
+          prompt: doc.prompt,
+          model: doc.model ?? read.run.model ?? '',
+          modelName: doc.model ?? read.run.model ?? '',
+          maxTokens: doc.max_tokens ?? doc.generated_tokens,
+          temperature: doc.temperature ?? 0,
+          topK: doc.top_k ?? 0,
+          untilEos: !!doc.stop_at_eos,
+          generatedTokens: doc.generated_tokens,
+          finishReason: (doc.finish_reason as FinishReason | null) ?? null,
+          monitor: trace,
+          monitorProbe: probe,
+        }
+        setGeneratedOutputs((prev) => (prev.some((o) => o.runId === read.run.id) ? prev : [output, ...prev]))
+      })
+      .catch((err) => !cancelled && setTextError(err instanceof Error ? err.message : 'Couldn’t open the generation'))
+    return () => {
+      cancelled = true
+    }
+  }, [textOnly, namedProbe])
+
+  // A stored generation's probe trace (a probe monitored it), drawn with its views
+  const [captureProbe, setCaptureProbe] = useState<MonitorProbeInfo | null>(null)
+  const captureTrace = storedTrace(summary?.probe, summary?.metadata?.prompt_tokens ?? 0)
+  const traced = captureTrace ? summary?.id : null
+  useEffect(() => {
+    setCaptureProbe(null)
+    if (!traced || !summary) return
+    let cancelled = false
+    namedProbe(summary.metadata?.probe_id, summary.probe?.layer).then((probe) => !cancelled && setCaptureProbe(probe))
+    return () => {
+      cancelled = true
+    }
+    // Once per generation
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [traced, namedProbe])
+
+  // The account's generations ("Earlier"): each opens here by its address, a text-only one in Outputs
+  const openId = gone || textError ? null : urlActivationId
+  const earlier: RunParam = {
+    openId,
+    notKept: null,
+    opening: loading,
+    gone: null,
+    open: (id) => showGeneration(id, false),
+    dismiss: () => {},
+    retry: () => {},
+    forget: (id) => {
+      setGeneratedOutputs((prev) => prev.filter((output) => output.runId !== id && output.activationId !== id))
+      if (urlActivationId === id) {
+        clear()
+        setCurrentActivationId(null)
+        showGeneration(null, true)
+      }
+    },
+  }
 
   const handleActivationGenerated = (newActivationId: string) => {
     setCurrentActivationId(newActivationId)
@@ -182,6 +294,13 @@ export default function DefaultUnifiedPage({ onShowPurchaseCredits }: UnifiedPag
     // Replace the live output with the finished one in the same render
     streamActiveRef.current = false
     setStream(null)
+    // A text-only generation is a stored run too: the address names it (its list entry is already on screen)
+    if (result.runId && !result.activationId) {
+      outputsRef.current = [output, ...outputsRef.current]
+      clear()
+      setCurrentActivationId(null)
+      showGeneration(result.runId, true)
+    }
   }
 
   // Keep the newest streamed text in view, unless the user has scrolled up to read
@@ -396,6 +515,10 @@ export default function DefaultUnifiedPage({ onShowPurchaseCredits }: UnifiedPag
             <div className="df-model-info-wrap">
               <ModelInfoBox selectedModel={infoBoxModel} onModelChange={setInfoBoxModel} />
             </div>
+            <section className="oz-section df-earlier">
+              <h2 className="oz-title">Earlier</h2>
+              <RunList page="generate" param={earlier} />
+            </section>
           </div>
         </div>
 
@@ -546,6 +669,11 @@ export default function DefaultUnifiedPage({ onShowPurchaseCredits }: UnifiedPag
               </div>
 
               {/* Visualization canvas */}
+              {captureTrace && captureProbe && activationData && !stream && !gone && (
+                <div className="df-stored-monitor">
+                  <ProbeMonitor trace={captureTrace} probe={captureProbe} />
+                </div>
+              )}
               <div className="df-canvas">
                 {renderVisualization()}
               </div>
@@ -642,6 +770,11 @@ export default function DefaultUnifiedPage({ onShowPurchaseCredits }: UnifiedPag
 
               {/* Outputs list */}
               <div className="df-canvas df-outputs-scroll">
+                {textError && (
+                  <div className="oz-note oz-note--error" role="alert" style={{ margin: '1rem' }}>
+                    <span>{textError}</span>
+                  </div>
+                )}
                 {generatedOutputs.length === 0 && !stream ? (
                   <EmptyState glyph="generate" fill>
                     Generate text to see outputs here
@@ -1004,6 +1137,19 @@ export default function DefaultUnifiedPage({ onShowPurchaseCredits }: UnifiedPag
 
         .df-stream-monitor {
           width: 100%;
+        }
+
+        /* A stored generation's probe trace, above its views */
+        .df-stored-monitor {
+          padding: 0.75rem 1.25rem;
+          border-bottom: 1px solid var(--oz-rule);
+          max-height: 30%;
+          overflow-y: auto;
+        }
+
+        .df-earlier {
+          padding: 1.25rem 1.5rem 1.5rem;
+          border-top: 1px solid var(--oz-rule);
         }
 
         .df-output-live {

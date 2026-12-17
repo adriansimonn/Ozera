@@ -290,7 +290,7 @@ export const OPENERS: Record<string, (read: ReadRun, loaders: RunLoaders, focus:
   },
   sae_analyze: (read, loaders) => {
     if (!loaders.saeAnalyze) return false
-    loaders.saeAnalyze(read.result as SAEAnalyzeResponse, record(read.inputs))
+    loaders.saeAnalyze({ ...(read.result as SAEAnalyzeResponse), run_id: read.run.id }, record(read.inputs))
     return true
   },
   sae_compare: (read, loaders) => {

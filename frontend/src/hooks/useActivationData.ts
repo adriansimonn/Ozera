@@ -37,6 +37,7 @@ export function useActivationData(selectedVisualization: VisualizationType, sele
   const [error, setError] = useState<string | null>(null)
   // An ID that can't be opened: expired (its record is left), or not the user's
   const [gone, setGone] = useState<RunGoneInfo | null>(null)
+  const [textOnly, setTextOnly] = useState<string | null>(null)
   // The run the generation is kept as
   const [run, setRun] = useState<StoredRun | null>(null)
 
@@ -196,6 +197,7 @@ export function useActivationData(selectedVisualization: VisualizationType, sele
       setLoading(true)
       setError(null)
       setGone(null)
+      setTextOnly(null)
 
       // Clear caches if loading a new activation
       if (currentActivationIdRef.current !== id) {
@@ -224,7 +226,10 @@ export function useActivationData(selectedVisualization: VisualizationType, sele
     } catch (err) {
       if (currentActivationIdRef.current !== id) return
       const failure = err as ApiError
-      if (failure.status === 404 || failure.status === 410) {
+      if (failure.status === 404 && failure.code === 'text') {
+        // A text-only generation: nothing to visualize; the page shows its text
+        setTextOnly(id)
+      } else if (failure.status === 404 || failure.status === 410) {
         const code = failure.code === 'expired' || failure.code === 'lost' ? failure.code : 'missing'
         setGone({
           id,
@@ -250,6 +255,7 @@ export function useActivationData(selectedVisualization: VisualizationType, sele
     setActivationData(null)
     setRun(null)
     setGone(null)
+    setTextOnly(null)
     setError(null)
     setLoading(false)
   }, [])
@@ -268,6 +274,8 @@ export function useActivationData(selectedVisualization: VisualizationType, sele
     layerLoading,
     error,
     gone,
+    /** The ID that was asked for is a text-only generation's: it has no views here */
+    textOnly,
     /** The stored run (saved or not, when it expires), and how the page updates it after a save */
     run,
     setRun,

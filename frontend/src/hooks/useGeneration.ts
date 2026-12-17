@@ -30,6 +30,8 @@ export interface StreamingResult {
   generatedTokens: number | null
   finishReason: FinishReason | null
   activationId: string | null
+  /** A text-only generation's stored run (null when it couldn't be kept) */
+  runId: string | null
   monitor: MonitorTrace | null
 }
 
@@ -173,6 +175,8 @@ export function useStreamingGeneration() {
       generatedTokens: result.generated_tokens ?? null,
       finishReason: result.finish_reason ?? null,
       activationId: result.activation_id ?? null,
+      // A text-only generation's stored run (null when it couldn't be kept)
+      runId: result.run_id && result.stored?.kept ? result.run_id : null,
       monitor,
     }
   }, [])

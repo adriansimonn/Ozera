@@ -782,8 +782,10 @@ def test_a_text_only_generation_is_kept_as_one_small_document(text_gen):
     assert _balance(app) == Decimal("10") - Decimal(str(round(actual, 4)))
     listed = app.client.get("/runs", params={"page": "generate"}).json()
     assert listed["total"] == 1 and listed["runs"][0]["id"] == run_id
-    # It has no capture: the visualizations' routes don't know it
-    assert app.client.get(f"/activations/{run_id}/summary").status_code == 404
+    # It has no capture: the visualizations' routes say so, and the page reads its text instead
+    no_views = app.client.get(f"/activations/{run_id}/summary")
+    assert no_views.status_code == 404 and no_views.json()["code"] == "text"
+    assert app.client.get(f"/activations/{run_id}/flow").status_code == 404
 
     # Saved, then expired once unsaved: its record keeps the counts, not the prompt
     assert app.client.patch(f"/runs/{run_id}", json={"saved": True}).json()["saved"] is True

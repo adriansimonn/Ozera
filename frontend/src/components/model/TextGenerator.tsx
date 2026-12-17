@@ -32,6 +32,8 @@ export interface PlainGenerationResult {
   generatedTokens: number | null
   finishReason: FinishReason | null
   activationId?: string
+  // The stored run of a text-only generation: its address on the page
+  runId?: string | null
   // A probe's scores of every token, if one monitored the generation
   monitor?: MonitorTrace | null
   monitorProbe?: MonitorProbeInfo | null
@@ -257,6 +259,7 @@ export const TextGenerator: React.FC<TextGeneratorProps> = ({
           generatedTokens: result.generatedTokens,
           finishReason: result.finishReason,
           activationId: result.activationId ?? undefined,
+          runId: result.runId,
           monitor: result.monitor,
           monitorProbe: monitorInfo,
         })

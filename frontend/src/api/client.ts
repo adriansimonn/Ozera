@@ -459,8 +459,10 @@ export interface GenerationDone {
   charged_usd?: number
   // Streams with activations: the stored generation's ID (none if stopped before any tokens were generated)
   activation_id?: string | null
-  // Streams with activations: whether the capture was kept in the account
+  // Whether the generation was kept in the account (its capture, or a text-only one's text)
   stored?: Stored | null
+  // Text-only streams: the stored generation's ID
+  run_id?: string | null
 }
 
 interface StreamEvent extends GenerationDone {
@@ -2650,6 +2652,9 @@ export interface ExternalSAEAnalyzeRequest {
 }
 
 export interface SAEAnalyzeResponse {
+  /** Its ID in the account's stored runs, and whether it was kept */
+  run_id?: string | null
+  stored?: Stored | null
   tokens: string[]
   token_ids: number[]
   num_tokens: number

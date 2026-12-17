@@ -79,6 +79,9 @@ export interface ToolChipInfo {
   auto?: RunQuote
   /** A run that wasn't run because it didn't fit in the chat's budget */
   blocked?: 'budget'
+  /** A run that was kept in the account: its ID and the page it opens on (so the chip opens it after a reload, and on a later day) */
+  run_id?: string
+  run_page?: string
 }
 
 export type TurnStatus =

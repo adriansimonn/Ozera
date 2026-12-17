@@ -44,6 +44,10 @@ MAX_SIGNED_LAYERS = 64
 PUT_URL_SECONDS = 3600
 
 
+class TextOnly(store.RunNotFound):
+    """The ID is a text-only generation's: it has no capture (its document is read as a run's result)."""
+
+
 # Writing
 
 @dataclass
@@ -361,15 +365,16 @@ async def open(db: Session, user_id: int, activation_id: str) -> Capture:
     """
     activation_id = (activation_id or "").strip()
     held = cache.get(user_id, activation_id)
-    # A text-only generation has no capture
-    if held is not None and (held.kind != "generation" or held.view == kinds.TEXT):
+    if held is not None and held.kind == "generation" and held.view == kinds.TEXT:
+        raise TextOnly()
+    if held is not None and held.kind != "generation":
         raise store.RunNotFound()
     if held is not None and not held.kept:
         return Capture(activation_id, held.info, held.doc["core"], held.inputs or {}, held=held.doc["parts"])
 
     row = store._check_readable(store._row(db, user_id, activation_id), "generation")
     if row.view == kinds.TEXT:
-        raise store.RunNotFound()
+        raise TextOnly()
     info, inputs, store_name = store.info(row), row.inputs or {}, row.store
     parts = store._part_entries(row.parts)
     store._end_read(db)
