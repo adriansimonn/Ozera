@@ -6,6 +6,8 @@
  * layer whose output it reads (position layer + 1).
  */
 
+import type { Stored } from './runs'
+
 export type Pooling = 'last' | 'mean' | 'max'
 export type ProbeMethod = 'logreg' | 'diff_means'
 export type ReadSpan = 'text' | 'prompt'
@@ -155,6 +157,8 @@ export interface ProbeRunResult {
   pca_ood_examples: ProbeExample[]
   /** The sweep's ID while the server keeps it (the assistant saves its probes by it) */
   run_id?: string | null
+  /** Whether the run was kept in the account (the run is returned either way) */
+  stored?: Stored | null
 }
 
 export interface InlineProbe {

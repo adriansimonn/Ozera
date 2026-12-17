@@ -2,6 +2,8 @@
  * Types of the Attribution page (backend/api/schemas/attribution.py).
  */
 
+import type { Stored } from './runs'
+
 export type MetricName = 'logit_diff' | 'kl'
 export type CellKind = 'resid' | 'attn' | 'mlp' | 'head'
 export type ComponentKind = 'head' | 'attn' | 'mlp'
@@ -102,6 +104,8 @@ export interface AlignmentClass {
  */
 export interface AttributionRun {
   run_id: string
+  /** Whether the run was kept in the account (the run is returned either way) */
+  stored?: Stored | null
   model: string
   task: string | null
   task_name: string

@@ -3,16 +3,18 @@ SAE API endpoints.
 
 Proxy endpoints to Modal SAE inference service with authentication and credit deduction.
 """
+import logging
 import math
 import os
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, status, Query
+from fastapi import APIRouter, Depends, HTTPException, Request, status, Query
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 from typing import Optional, List
 
 from db import get_db
 from middleware.auth_middleware import get_current_user
+from middleware.rate_limit import limiter
 from models.database import TransactionType, User, UserExternalSAE
 from services.credit_service import (
     MIN_SAE_CHARGE,
@@ -72,6 +74,8 @@ def _sae_client(timeout: float, follow_redirects: bool = False) -> httpx.AsyncCl
     headers = {"X-API-Secret": SAE_API_SECRET} if SAE_API_SECRET else {}
     return httpx.AsyncClient(timeout=timeout, follow_redirects=follow_redirects, headers=headers)
 
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/sae", tags=["sae"])
 
@@ -755,17 +759,43 @@ async def delete_external_sae(
 ):
     """Remove an external SAE from the current user's list.
 
-    Only removes the user's reference — shared weights on the Modal volume
-    are left in place for other users and cleaned up periodically.
+    Removes the user's reference. Shared weights (HuggingFace, Gemma Scope) stay on the
+    volume for other users; the user's own upload is theirs alone, so its folder is removed.
     """
     user_sae = db.query(UserExternalSAE).filter_by(user_id=user.id, sae_id=sae_id).first()
     if not user_sae:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="SAE not found in your list")
 
+    uploaded = user_sae.source == "user_upload"
     db.delete(user_sae)
     db.commit()
+    if uploaded:
+        await _remove_uploaded_sae(user.id, sae_id)
 
     return {"status": "deleted", "sae_id": sae_id}
+
+
+def _own_upload(user_id: int, sae_id: str) -> bool:
+    """Whether an SAE ID is one of this user's uploads (upload_sae prefixes the name with the user's ID)."""
+    return sae_id.startswith(f"upload__u{user_id}-") and "/" not in sae_id and ".." not in sae_id
+
+
+async def _remove_uploaded_sae(user_id: int, sae_id: str) -> None:
+    """
+    Remove an uploaded SAE's folder (its weights, and any atlas built on it) from the SAE
+    volume, once no row refers to it. Only ever a folder of this user's own uploads. A failure
+    is logged: the row is gone either way, and the folder is then an orphan to collect.
+    """
+    if not _own_upload(user_id, sae_id):
+        logger.error("Not removing %r from the SAE volume: it isn't an upload of user %s", sae_id, user_id)
+        return
+    try:
+        import modal
+
+        volume = modal.Volume.from_name("ozera-saes")
+        await volume.remove_file.aio(f"/external/{sae_id}", recursive=True)
+    except Exception:
+        logger.exception("Couldn't remove the uploaded SAE %s from the SAE volume", sae_id)
 
 
 @router.get("/external/feature")
@@ -820,23 +850,25 @@ async def get_external_feature_info(
 
 
 @router.post("/upload")
+@limiter.limit("5/hour")
 async def upload_sae(
-    request: SAEUploadRequest,
+    request: Request,
+    body: SAEUploadRequest,
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
     """Upload a user SAE (safetensors).
 
     Limited to 1 uploaded SAE per user. If the user already has an upload,
-    the old one is replaced (reference removed; weights cleaned up periodically).
+    the old one is replaced, and its folder removed from the volume.
     Charges MIN_SAE_CHARGE.
     """
     _require_sae_request_balance(db, user)
 
     # The service stores uploads by name in a volume shared by all users; prefix the user's
     # ID so two users' uploads with the same name don't overwrite each other
-    payload = request.model_dump(exclude_none=True)
-    payload["name"] = f"u{user.id}-{request.name}"
+    payload = body.model_dump(exclude_none=True)
+    payload["name"] = f"u{user.id}-{body.name}"
 
     # Forward to Modal to store the weights
     async with _sae_client(timeout=300.0) as client:
@@ -857,17 +889,18 @@ async def upload_sae(
 
     if "error" in result:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=result["error"])
-    result["display_name"] = request.name
+    result["display_name"] = body.name
 
     # Replace the user's previous upload reference with the new one (committed with the charge)
     sae_id = result.get("sae_id", "")
+    replaced = [s for (s,) in db.query(UserExternalSAE.sae_id).filter_by(user_id=user.id, source="user_upload")]
     db.query(UserExternalSAE).filter_by(user_id=user.id, source="user_upload").delete()
     user_sae = UserExternalSAE(
         user_id=user.id,
         sae_id=sae_id,
         source="user_upload",
         source_id=None,
-        display_name=request.name,
+        display_name=body.name,
         base_model=result.get("base_model"),
         hookpoint=result.get("hookpoint"),
         activation_type=result.get("activation_type"),
@@ -877,6 +910,10 @@ async def upload_sae(
     db.add(user_sae)
 
     _charge_sae_request(db, user, f"SAE upload ({sae_id})")
+    # The replaced upload's folder, unless the new one has its name (and so took its folder)
+    for old_id in replaced:
+        if old_id != sae_id:
+            await _remove_uploaded_sae(user.id, old_id)
     return result
 
 

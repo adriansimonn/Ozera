@@ -81,6 +81,8 @@ def _note(amount: Decimal) -> None:
 
 # Modal list prices per second (https://modal.com/pricing, checked 2026-09-29).
 # Nothing on Ozera may charge below Modal's cost; GPU containers are also billed for CPU and memory.
+# Every price is computed from this table. It is not refreshed with Modal's prices, so that no
+# price moves when they change: what Modal charges now is MODAL_COST below.
 MODAL_GPU_PRICE_PER_SEC = {
     "t4": 0.000164,
     "l4": 0.000222,
@@ -89,6 +91,17 @@ MODAL_GPU_PRICE_PER_SEC = {
 }
 MODAL_CPU_CORE_PRICE_PER_SEC = 0.0000131
 MODAL_MEMORY_GIB_PRICE_PER_SEC = 0.00000222
+
+# What Modal charges now (the same page, read on MODAL_COST_CHECKED). Only the below-cost checks
+# read it, so a price that fell behind Modal's fails the import instead of passing against the
+# table it was computed from. tests/test_runs.py fails once this is over 120 days old: read the
+# page again and update both lines.
+MODAL_COST_CHECKED = "2026-12-16"
+MODAL_COST = {
+    "gpu": {"t4": 0.000150, "l4": 0.000206, "a10g": 0.000275, "a100": 0.000608},
+    "cpu_core": 0.0000131,
+    "memory_gib": 0.00000222,
+}
 
 # Markup over Modal's cost
 PRICE_MARKUP = 1.3
@@ -109,8 +122,13 @@ def container_cost_per_second(gpu_type: str, cpu_cores: float, memory_gib: float
 
 
 def training_hourly_cost(gpu_type: str) -> float:
-    """Modal's cost per hour for a training container on the given GPU."""
+    """Modal's cost per hour for a training container on the given GPU, at the prices the rates were set from."""
     return container_cost_per_second(gpu_type, TRAINING_CPU_CORES, TRAINING_MEMORY_GIB) * 3600
+
+
+def current_container_cost_per_second(gpu_type: str, cpu_cores: float, memory_gib: float) -> float:
+    """What Modal charges per second now for a container (MODAL_COST), for the below-cost checks."""
+    return MODAL_COST["gpu"][gpu_type] + cpu_cores * MODAL_COST["cpu_core"] + memory_gib * MODAL_COST["memory_gib"]
 
 
 def lone_request_charge(
@@ -152,12 +170,96 @@ GPU_PRICING = {
 }
 
 for _gpu_type, _info in GPU_PRICING.items():
-    if _info["rate_per_hour"] < training_hourly_cost(_gpu_type) * PRICE_MARKUP:
+    _hourly_cost = current_container_cost_per_second(_gpu_type, TRAINING_CPU_CORES, TRAINING_MEMORY_GIB) * 3600
+    if _info["rate_per_hour"] < _hourly_cost * PRICE_MARKUP:
         raise RuntimeError(f"{_gpu_type} training rate ${_info['rate_per_hour']}/h is below Modal's cost plus markup")
 
 # Minimum and maximum credit purchase amounts
 MIN_CREDIT_PURCHASE = 5.0
 MAX_CREDIT_PURCHASE = 500.0
+
+
+# Storage (STORAGE_PLAN.md). Storing has no fee, so what is stored is paid from the margin on
+# the credits that were bought or spent: every class of stored bytes has a bound per dollar, and
+# the checks below fail the import when a store, a price or a limit would let a class cost more
+# than its share of the margin floor.
+KB, MB, GB = 10**3, 10**6, 10**9
+
+# Stripe's fee on a purchase: a share and a fixed part, plus a share on international cards.
+# It isn't in any price; it comes out of the margin, most of all on the smallest purchase.
+STRIPE_FEE_SHARE = 0.029
+STRIPE_FEE_FIXED_USD = 0.30
+STRIPE_INTERNATIONAL_SHARE = 0.015
+
+# The least of a purchased dollar left after Modal's cost and Stripe's fee: 0.1268
+NET_MARGIN_FLOOR = (1 - 1 / PRICE_MARKUP) - (
+    STRIPE_FEE_SHARE + STRIPE_INTERNATIONAL_SHARE + STRIPE_FEE_FIXED_USD / MIN_CREDIT_PURCHASE
+)
+
+# $ per GB-month by where bytes live (vendor pages read 2026-12-01): an object store (R2), a
+# Modal volume at list price, and Postgres (provisioned disk with headroom, which never shrinks)
+STORAGE_COST = {"object": 0.015, "volume": 0.0838, "postgres": 0.1875}
+# Volume files cost nothing while the account is inside Modal's free 1 TiB (133 GiB used on
+# 2026-12-14). Set this False before the TiB runs out: volume bytes then count 5.6 times.
+MODAL_VOLUME_FREE_TIER = True
+# What a stored byte counts as against a user's limit, so one limit bounds one cost whatever the mix
+STORAGE_WEIGHT = {"object": 1, "postgres": 12.5, "volume": 1 if MODAL_VOLUME_FREE_TIER else 5.6}
+# Where run payloads live
+RUN_STORE = "object"
+
+# $ per GB the backend sends (Railway), and that the GPU workers send (Modal: 0.04 past 1 TiB a month)
+BACKEND_EGRESS_PER_GB, MODAL_EGRESS_PER_GB = 0.05, 0.0
+
+# Every run is kept RECENT_DAYS outside the limit, up to this many bytes per dollar it was charged
+RECENT_DAYS, RECENT_BYTES_PER_USD = 30, 800 * MB
+# An expired run stays listed as a record this long
+RECORD_DAYS = 90
+# Saved things count against a limit: this much per purchased dollar, within these two bounds
+SAVED_BYTES_PER_USD, SAVED_BYTES_MAX, FREE_ACCOUNT_BYTES = 50 * MB, 50 * GB, 100 * MB
+SAVED_MONTHS_FUNDED = 36
+# What the backend itself may write to the store per dollar a run was charged (over it, the run isn't kept)
+BACKEND_WRITE_BYTES_PER_USD = 250 * MB
+# What the backend sends one account of its stored parts in a day; larger reads go by presigned URL.
+# A bound per account, not per dollar: an account that reads this much every day costs $0.30 a month.
+BACKEND_READ_BYTES_PER_DAY = 200 * MB
+# A stored run's row in Postgres while it is kept (a 2 KiB inline result, 4 KiB of inputs, a
+# 2 KiB summary and its columns), its record afterwards, and the smallest charge that stores one
+RUN_ROW_BYTES, RUN_RECORD_BYTES, MIN_STORED_RUN_CHARGE = 12 * KB, 3 * KB, 0.05
+# A fee for uploads that cross the backend. Not charged anywhere yet (STORAGE_PLAN.md, decision 8).
+UPLOAD_PRICE_PER_GB = 0.07
+
+# (class, $ per purchased or charged dollar at its bound, its share of the margin floor)
+STORAGE_CLASSES = [
+    ("recent runs", STORAGE_COST[RUN_STORE] * RECENT_BYTES_PER_USD / GB * RECENT_DAYS / 30, 0.10),
+    ("backend writes", BACKEND_EGRESS_PER_GB * BACKEND_WRITE_BYTES_PER_USD / GB, 0.10),
+    (
+        "recent runs' rows",
+        STORAGE_COST["postgres"] * (RUN_ROW_BYTES * RECENT_DAYS + RUN_RECORD_BYTES * RECORD_DAYS) / 30 / GB / MIN_STORED_RUN_CHARGE,
+        0.001,
+    ),
+    *(
+        (
+            f"saved, {_store}",
+            (0.0 if _store == "volume" and MODAL_VOLUME_FREE_TIER else STORAGE_COST[_store])
+            * SAVED_BYTES_PER_USD / STORAGE_WEIGHT[_store] / GB * SAVED_MONTHS_FUNDED,
+            0.25,
+        )
+        for _store in STORAGE_COST
+    ),
+]
+
+if NET_MARGIN_FLOOR <= 0:
+    raise RuntimeError("The smallest purchase leaves no margin after Modal's cost and Stripe's fee")
+if RUN_STORE not in STORAGE_COST:
+    raise RuntimeError(f"Unknown run store {RUN_STORE}")
+for _class, _cost, _share in STORAGE_CLASSES:
+    if _cost > _share * NET_MARGIN_FLOOR + 1e-12:
+        raise RuntimeError(
+            f"Storage class {_class!r} can cost ${_cost:.5f} per dollar, over its {_share:.1%} of the margin floor "
+            f"(${_share * NET_MARGIN_FLOOR:.5f})"
+        )
+if UPLOAD_PRICE_PER_GB < BACKEND_EGRESS_PER_GB * PRICE_MARKUP:
+    raise RuntimeError("The upload price is below the backend's egress cost plus markup")
 
 
 def get_credit_balance(db: Session, user_id: int) -> Optional[CreditBalance]:
@@ -236,6 +338,22 @@ def _payment_already_credited(db: Session, stripe_payment_intent_id: str) -> boo
     )
 
 
+def _raise_storage_limit(db: Session, user_id: int) -> None:
+    """
+    A purchase raises the user's storage limit, in the purchase's own transaction. In a
+    savepoint: if it fails the purchase is still credited, and the daily recount sets the limit.
+    """
+    import logging
+
+    from services.runs import usage
+
+    try:
+        with db.begin_nested():
+            usage.on_purchase(db, user_id)
+    except Exception:
+        logging.getLogger(__name__).exception("Couldn't raise the storage limit of user %s after a purchase", user_id)
+
+
 def add_credits(
     db: Session,
     user_id: int,
@@ -285,6 +403,8 @@ def add_credits(
             description=description or f"Credit purchase: ${amount_usd:.2f}",
         )
         db.add(transaction)
+        db.flush()
+        _raise_storage_limit(db, user_id)
         db.commit()
     except IntegrityError:
         # The unique index on stripe_payment_intent_id rejected a second credit of the payment
@@ -678,7 +798,7 @@ def charge_inference(
     )
 
 
-def settle_inference_charge(
+def settle_inference_uncommitted(
     db: Session,
     user_id: int,
     charged_usd: float,
@@ -686,7 +806,9 @@ def settle_inference_charge(
     description: str,
 ) -> float:
     """
-    Settle an inference request that was charged up front to what it actually cost.
+    Settle an inference request that was charged up front to what it actually cost, without
+    committing: the caller commits it with what the settlement closes (a stream's pending row),
+    so neither happens without the other.
 
     Streaming is charged for max_tokens before it starts. If the request cost less (it
     stopped early, or failed and is owed actual_usd=0, as failed requests aren't charged
@@ -707,7 +829,6 @@ def settle_inference_charge(
     # Lock the row to prevent concurrent read-modify-write races
     credit_balance = get_credit_balance_for_update(db, user_id)
     if credit_balance is None:
-        db.rollback()
         return 0.0
 
     if delta > 0:
@@ -717,7 +838,6 @@ def settle_inference_charge(
         amount = -min(-delta, max(credit_balance.available_balance, Decimal(0)))
         transaction_type = TransactionType.INFERENCE_CHARGE
         if amount == 0:
-            db.rollback()
             return 0.0
 
     credit_balance.balance_usd += amount
@@ -728,9 +848,23 @@ def settle_inference_charge(
         transaction_type=transaction_type,
         description=description,
     ))
-    db.commit()
-
     return float(amount)
+
+
+def settle_inference_charge(
+    db: Session,
+    user_id: int,
+    charged_usd: float,
+    actual_usd: float,
+    description: str,
+) -> float:
+    """settle_inference_uncommitted, committed at once (the balance row's lock is released either way)."""
+    amount = settle_inference_uncommitted(db, user_id, charged_usd, actual_usd, description)
+    if amount:
+        db.commit()
+    else:
+        db.rollback()
+    return amount
 
 
 def charge_flat(

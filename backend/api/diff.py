@@ -56,9 +56,10 @@ from services.credit_service import (
     charge_flat,
     check_sufficient_balance,
 )
-from services import lab_runs
 from services.custom_models import ModelRef, list_custom_model_names, resolve_model
 from services.model_specs import BASE_MODEL_CONFIGS, ModelSpecs, model_specs
+from services.runs import kinds as run_kinds
+from services.runs import store as run_store
 
 logger = logging.getLogger(__name__)
 
@@ -380,6 +381,12 @@ def _described(pair: Pair) -> str:
     return f"{pair.base} vs {pair.other}"
 
 
+async def _keep(db: Session, user_id: int, view: str, body, out: dict, pair: Pair, cost: float) -> None:
+    """Keep a run in the user's account, with its request (the user's texts included) and both models' versions."""
+    models = [run_kinds.model_entry("base", ModelRef(pair.base)), run_kinds.model_entry("other", pair.other_ref)]
+    await run_store.record(db, user_id, "diff", body, out, models=models, cost=cost, view=view)
+
+
 @router.post("/layers", response_model=LayersResponse)
 @limiter.limit("10/minute")
 async def run_layers(
@@ -430,8 +437,7 @@ async def run_layers_for(db: Session, current_user: User, body: LayersRequest) -
         "seed": body.texts.seed,
         "cost": cost,
     }
-    # Kept for a while so the assistant can read it again for free (services/lab_runs.py), without the per-token map
-    out["run_id"] = lab_runs.keep(current_user.id, "diff", {**out, "token_distance": None, "view": "layers"})
+    await _keep(db, current_user.id, "layers", body, out, pair, cost)
     return out
 
 
@@ -491,7 +497,7 @@ async def run_directions_for(db: Session, current_user: User, body: DirectionsRe
         "control_seed": control_seed,
         "cost": cost,
     }
-    out["run_id"] = lab_runs.keep(current_user.id, "diff", {**out, "view": "directions"})
+    await _keep(db, current_user.id, "directions", body, out, pair, cost)
     return out
 
 
@@ -545,5 +551,5 @@ async def run_patch_for(db: Session, current_user: User, body: PatchRequest) -> 
         "prompt": prompt,
         "cost": cost,
     }
-    out["run_id"] = lab_runs.keep(current_user.id, "diff", {**out, "view": "patch"})
+    await _keep(db, current_user.id, "patch", body, out, pair, cost)
     return out

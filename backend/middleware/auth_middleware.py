@@ -5,6 +5,8 @@ Verifies Supabase JWTs and resolves to local User records via the
 supabase_user_id bridge column.
 """
 import logging
+import os
+from datetime import datetime, timedelta
 from typing import Optional
 
 from fastapi import Depends, HTTPException, Request, status
@@ -18,6 +20,33 @@ from services.supabase_auth import verify_supabase_token
 logger = logging.getLogger(__name__)
 
 security = HTTPBearer()
+
+# A signed-in user's last_seen_at is written at most this often
+SEEN_EVERY = timedelta(days=1)
+
+
+def admin_user_ids() -> set[int]:
+    """The users ADMIN_USER_IDS names (comma-separated user IDs; unset: nobody)."""
+    return {int(part) for part in os.getenv("ADMIN_USER_IDS", "").replace(" ", "").split(",") if part.isdigit()}
+
+
+def require_admin(user: User) -> None:
+    """403 unless the user is an administrator (ADMIN_USER_IDS): for actions on what every user shares."""
+    if user.id not in admin_user_ids():
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not allowed")
+
+
+def _seen(db: Session, user: User) -> None:
+    """Note that the user was here, to the day (never fails the request)."""
+    now = datetime.utcnow()
+    if user.last_seen_at is not None and now - user.last_seen_at < SEEN_EVERY:
+        return
+    try:
+        db.query(User).filter(User.id == user.id).update({"last_seen_at": now}, synchronize_session=False)
+        db.commit()
+    except Exception:
+        db.rollback()
+        logger.exception("Couldn't note when user %s was last seen", user.id)
 
 
 def _get_or_create_user(db: Session, supabase_user_id: str, email: str, full_name: Optional[str] = None) -> User:
@@ -108,6 +137,7 @@ def get_current_user(
         )
 
     request.state.user_id = user.id
+    _seen(db, user)
     return user
 
 

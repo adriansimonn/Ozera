@@ -12,6 +12,10 @@ call's hold).
 A free turn (FREE_MESSAGES_PER_DAY on Haiku 5.5, paid by Ozera) holds and charges nothing; its
 calls' costs are still recorded on their messages. Under a chat's budget, services/assistant.py
 caps a call's charge at what's left, never below the call's cost.
+
+A hold is also written on its chat (open_hold_usd), in the hold's own commit, and taken off in
+the commit that settles it. If the process dies in between, the chat's open hold is exactly what
+the dead turn is owed back (services/assistant.py: release_dead_turn).
 """
 
 import logging
@@ -25,7 +29,7 @@ from sqlalchemy.orm import Session
 
 from core.assistant.models import MAX_TOKENS, MIN_CALL_TOKENS, MODELS, TYPICAL_FIRST_PROMPT_TOKENS, TYPICAL_TURN_TOKENS
 from core.autointerp.client import Usage
-from models.database import Transaction, TransactionType
+from models.database import AssistantChat, Transaction, TransactionType
 from services.credit_service import (
     CLAUDE_PRICES,
     PRICE_MARKUP,
@@ -101,15 +105,27 @@ def first_hold(model_id: str) -> float:
 
 @dataclass
 class Hold:
-    """A call's hold: what was charged up front (0 for a free turn)."""
+    """A call's hold: what was charged up front (0 for a free turn), and the chat it is open on."""
 
     amount: float
     free: bool = False
+    chat_id: Optional[int] = None
 
 
-def hold(db: Session, user_id: int, amount: float, description: str) -> Hold:
+def _open(db: Session, chat_id: Optional[int], amount: float) -> None:
+    """Add to (or with a negative amount take off) a chat's open hold; commits with the caller's transaction."""
+    if chat_id is None or not amount:
+        return
+    step = Decimal(str(amount)).quantize(LEDGER_STEP)
+    chat = db.get(AssistantChat, chat_id)
+    if chat is not None:
+        chat.open_hold_usd = max(Decimal(0), (chat.open_hold_usd or Decimal(0)) + step)
+
+
+def hold(db: Session, user_id: int, amount: float, description: str, chat_id: Optional[int] = None) -> Hold:
     """
-    Charge a call's hold from the available balance, committed at once (no await in between).
+    Charge a call's hold from the available balance and note it open on its chat, committed
+    together at once (no await in between).
 
     Raises:
         InsufficientBalanceError: the available balance doesn't cover it (nothing is charged)
@@ -117,11 +133,24 @@ def hold(db: Session, user_id: int, amount: float, description: str) -> Hold:
     amount = _up(amount)
     try:
         charge_uncommitted(db, user_id, amount, TransactionType.ASSISTANT, description)
+        _open(db, chat_id, amount)
         db.commit()
     except Exception:
         db.rollback()
         raise
-    return Hold(amount)
+    return Hold(amount, chat_id=chat_id)
+
+
+def close(db: Session, held: Hold) -> None:
+    """A hold that is kept whole is no longer open on its chat (nothing is refunded)."""
+    if held.free or held.chat_id is None:
+        return
+    try:
+        _open(db, held.chat_id, -held.amount)
+        db.commit()
+    except Exception:
+        db.rollback()
+        logger.exception("Couldn't close an assistant call's hold on chat %s", held.chat_id)
 
 
 def settle(db: Session, user_id: int, held: Hold, charge: float, description: str) -> float:
@@ -134,10 +163,14 @@ def settle(db: Session, user_id: int, held: Hold, charge: float, description: st
         return 0.0
     delta = (Decimal(str(held.amount)) - Decimal(str(_up(charge)))).quantize(LEDGER_STEP)
     try:
+        # Settled: the hold is no longer open on its chat (in the same commit as its refund)
+        _open(db, held.chat_id, -held.amount)
         if delta > 0:
             refunded = credit_refund(db, user_id, float(delta), TransactionType.ASSISTANT, description, minimum=float(LEDGER_STEP))
             db.commit()
             return held.amount - (float(delta) if refunded is not None else 0.0)
+        if delta == 0:
+            db.commit()
         if delta < 0:
             logger.warning("An assistant call cost $%.4f, over its hold of $%.4f", charge, held.amount)
             balance = get_credit_balance_for_update(db, user_id)

@@ -1,5 +1,5 @@
 """
-The assistant's lab tools: sweeps and geometry runs kept for a while (services/lab_runs.py), a
+The assistant's lab tools: sweeps and geometry runs read by their run_id (services/runs/), a
 sweep's probe saved as the Probe Lab's Save button saves it, two kept runs compared, the user's
 own rows and concepts, steering a kept run's concept, and estimate pricing a run from its own
 input. Run from backend/: python -m pytest tests/test_assistant_lab_tools.py
@@ -19,17 +19,32 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from core.assistant.loop import RunQuote, ToolOutcome  # noqa: E402
 from core.assistant.pages import check_labels, check_rows  # noqa: E402
-from services import lab_runs  # noqa: E402
 from services.assistant_tools import ToolContext  # noqa: E402
+from services.runs import cache as run_cache  # noqa: E402
+from services.runs import store as run_store  # noqa: E402
 
 USER = SimpleNamespace(id=7)
 
 
-@pytest.fixture(autouse=True)
-def fresh_runs():
-    lab_runs.clear()
-    yield
-    lab_runs.clear()
+def _keep(user_id: int, kind: str, run: dict, **inputs) -> str:
+    """A run held in memory under a run_id, as the store holds one it couldn't keep (the tools read it the same way)."""
+    return run_store.keep_in_memory(user_id, kind, run, inputs)
+
+
+@pytest.fixture()
+def runs_db():
+    """An empty database for the store to look runs up in."""
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+
+    from models.database import Base
+
+    engine = create_engine("sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False})
+    Base.metadata.create_all(engine)
+    db = sessionmaker(bind=engine, autoflush=False)()
+    yield db
+    db.close()
 
 
 def _wire(array: np.ndarray) -> dict:
@@ -39,21 +54,21 @@ def _wire(array: np.ndarray) -> dict:
 
 # Kept runs
 
-def test_runs_are_kept_per_user_and_kind(monkeypatch):
-    first = lab_runs.keep(1, "sweep", {"n": 1}, test_fraction=0.3)
+def test_runs_in_memory_are_per_user_and_kind(monkeypatch, runs_db):
+    first = _keep(1, "sweep", {"n": 1}, test_fraction=0.3)
     assert first.startswith("sweep-")
-    assert lab_runs.get(1, "sweep", first) == ({"n": 1}, {"test_fraction": 0.3})
-    assert lab_runs.get(2, "sweep", first) is None, "another user's run"
-    assert lab_runs.get(1, "geometry", first) is None, "another kind"
-    ids = [lab_runs.keep(1, "sweep", {"n": i}) for i in range(lab_runs.KEEP_PER_USER)]
-    assert lab_runs.get(1, "sweep", first) is None, "the oldest goes past the per-user limit"
-    assert all(lab_runs.get(1, "sweep", i) for i in ids)
-    # A run is forgotten after its time
+    held = asyncio.run(run_store.load(runs_db, 1, first, kind="sweep"))
+    assert (held.doc, held.inputs, held.kept) == ({"n": 1}, {"test_fraction": 0.3}, False)
+    for user_id, kind in ((2, "sweep"), (1, "geometry")):
+        with pytest.raises(run_store.RunNotFound):
+            asyncio.run(run_store.load(runs_db, user_id, first, kind=kind))
+    # A run that is only in memory is forgotten after its time
     import time
 
-    now = time.time()
-    monkeypatch.setattr(time, "time", lambda: now + lab_runs.TTL_SECONDS + 1)
-    assert lab_runs.get(1, "sweep", ids[-1]) is None
+    now = time.monotonic()
+    monkeypatch.setattr(time, "monotonic", lambda: now + run_cache.UNKEPT_SECONDS + 1)
+    with pytest.raises(run_store.RunNotFound):
+        asyncio.run(run_store.load(runs_db, 1, first))
 
 
 # Rows and labels
@@ -105,12 +120,15 @@ def _sweep(positions: int = 3, d: int = 4) -> tuple[dict, np.ndarray, np.ndarray
     return run, logreg, means
 
 
-def test_a_sweeps_probe_is_saved_as_the_page_saves_it():
+def test_a_sweeps_probe_is_saved_as_the_page_saves_it(runs_db):
     from services.assistant_runs import _save_request
 
+    def _save_request_of(user, args):
+        return asyncio.run(_save_request(runs_db, user, args))
+
     run, logreg, means = _sweep()
-    run_id = lab_runs.keep(USER.id, "sweep", run, test_fraction=0.3)
-    body = _save_request(USER, {"run_id": run_id, "layer": 2, "pooling": "mean", "method": "logreg", "name": ""})
+    run_id = _keep(USER.id, "sweep", run, test_fraction=0.3)
+    body = _save_request_of(USER, {"run_id": run_id, "layer": 2, "pooling": "mean", "method": "logreg", "name": ""})
     assert body.layer == 1, "the decoder layer is the sweep position minus 1"
     assert np.allclose(body.weights, logreg[2], atol=1e-6)
     expected_gap = float(logreg[2] @ means[2] / np.linalg.norm(logreg[2]))
@@ -119,10 +137,10 @@ def test_a_sweeps_probe_is_saved_as_the_page_saves_it():
     assert body.metrics["test_auroc"] == pytest.approx(0.7) and body.metrics["embedding_test_auroc"] == pytest.approx(0.5)
     assert body.dataset["seed"] == 3 and body.dataset["test_fraction"] == 0.3
     with pytest.raises(HTTPException) as e:
-        _save_request(USER, {"run_id": run_id, "layer": 0, "pooling": "mean", "method": "logreg", "name": ""})
+        _save_request_of(USER, {"run_id": run_id, "layer": 0, "pooling": "mean", "method": "logreg", "name": ""})
     assert e.value.status_code == 400, "the embeddings can't be saved"
     with pytest.raises(HTTPException) as e:
-        _save_request(SimpleNamespace(id=8), {"run_id": run_id, "layer": 1, "pooling": "mean", "method": "logreg", "name": ""})
+        _save_request_of(SimpleNamespace(id=8), {"run_id": run_id, "layer": 1, "pooling": "mean", "method": "logreg", "name": ""})
     assert e.value.status_code == 404, "another user's sweep"
 
 
@@ -142,26 +160,29 @@ def _geometry_run(values: list[str], structure: str = "cyclic", seed: int = 0) -
 VALUES = ["spring", "summer", "autumn", "winter", "monsoon"]
 
 
-def test_two_kept_runs_are_compared():
+def test_two_kept_runs_are_compared(runs_db):
     from services.assistant_tools import compare_geometry
 
-    a = lab_runs.keep(USER.id, "geometry", _geometry_run(VALUES))
+    a = _keep(USER.id, "geometry", _geometry_run(VALUES))
     ctx = ToolContext(USER.id)
-    out = asyncio.run(compare_geometry(None, USER, ctx, {"run_id": a, "layer": 2, "other_run_id": a, "dims": 0}))
+    out = asyncio.run(compare_geometry(runs_db, USER, ctx, {"run_id": a, "layer": 2, "other_run_id": a, "dims": 0}))
     assert not out.error
     assert out.content["best_aligned"]["position"] == 2 and out.content["best_aligned"]["r2"] == pytest.approx(1.0, abs=1e-3)
     assert len(out.content["by_position"]["r2"]) == 3 and len(out.content["by_position"]["shuffled_max_cka"]) == 3
     assert out.result["page"] == "geometry" and out.result["data"]["other_run_id"] == a
-    other = lab_runs.keep(USER.id, "geometry", _geometry_run(["a", "b", "c", "d", "e"], seed=1))
-    assert asyncio.run(compare_geometry(None, USER, ctx, {"run_id": a, "layer": 1, "other_run_id": other, "dims": 0})).error
-    missing = asyncio.run(compare_geometry(None, USER, ctx, {"run_id": "geometry-0", "layer": 1, "other_run_id": a, "dims": 0}))
-    assert missing.error and "No kept run" in missing.content["error"]
+    other = _keep(USER.id, "geometry", _geometry_run(["a", "b", "c", "d", "e"], seed=1))
+    assert asyncio.run(compare_geometry(runs_db, USER, ctx, {"run_id": a, "layer": 1, "other_run_id": other, "dims": 0})).error
+    missing = asyncio.run(compare_geometry(runs_db, USER, ctx, {"run_id": "geometry-0", "layer": 1, "other_run_id": a, "dims": 0}))
+    assert missing.error and "No stored Geometry Lab run" in missing.content["error"]
 
 
-def test_a_kept_runs_concept_is_steered():
-    from services.assistant_runs import _geometry_steer_request
+def test_a_kept_runs_concept_is_steered(runs_db):
+    from services import assistant_runs
 
-    run_id = lab_runs.keep(USER.id, "geometry", _geometry_run(VALUES))
+    def _geometry_steer_request(user, args):
+        return asyncio.run(assistant_runs._geometry_steer_request(runs_db, user, args))
+
+    run_id = _keep(USER.id, "geometry", _geometry_run(VALUES))
     args = {"run_id": run_id, "layer": 1, "dims": 3, "source": "Summer", "target": "winter", "steps": 8, "eval_template": ""}
     _, _, body = _geometry_steer_request(USER, args)
     assert (body.source, body.target, body.position, body.steps) == (1, 3, 1, 8)
@@ -169,7 +190,7 @@ def test_a_kept_runs_concept_is_steered():
     assert body.concept.custom is not None and body.concept.custom.values == VALUES
     with pytest.raises(HTTPException):
         _geometry_steer_request(USER, {**args, "source": "never"})
-    categorical = lab_runs.keep(USER.id, "geometry", _geometry_run(VALUES, "categorical"))
+    categorical = _keep(USER.id, "geometry", _geometry_run(VALUES, "categorical"))
     with pytest.raises(HTTPException) as e:
         _geometry_steer_request(USER, {**args, "run_id": categorical})
     assert "categorical" in e.value.detail
@@ -349,7 +370,7 @@ def test_probe_runs_end_to_end(lab_db):
     # The class means apart along the probe's direction (a positive class gap, so it can steer)
     methods = run["poolings"]["mean"]["methods"]
     methods["diff_means"]["weights"] = methods["logreg"]["weights"]
-    run_id = lab_runs.keep(user_id, "sweep", run, test_fraction=0.2)
+    run_id = _keep(user_id, "sweep", run, test_fraction=0.2)
 
     quoted, saved = _quote_and_run("save_probe", user_id, {"run_id": run_id, "layer": 3, "pooling": "mean", "method": "logreg", "name": "Mine"})
     assert quoted.estimate == 0.0 and saved.charged == 0.0
@@ -439,7 +460,7 @@ def test_geometry_runs_end_to_end(lab_db, monkeypatch):
 
     monkeypatch.setattr(api.geometry, "_get_inference_worker", lambda model_id: _FakeGeometryWorker)
     user_id = lab_db
-    run_id = lab_runs.keep(user_id, "geometry", {**_geometry_run(VALUES), "num_layers": 6})
+    run_id = _keep(user_id, "geometry", {**_geometry_run(VALUES), "num_layers": 6})
 
     args = {"run_id": run_id, "layer": 3, "dims": 3, "source": "summer", "target": "winter", "steps": 4, "eval_template": ""}
     quoted, steered = _quote_and_run("steer_geometry", user_id, args)

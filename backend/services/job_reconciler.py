@@ -5,9 +5,9 @@ A job normally finishes with its worker's final webhook. That update never arriv
 Modal kills the container at its timeout, the container crashes, or the request is lost,
 and the job would then stay RUNNING for good: its credits reserved, the user never charged,
 and Modal's bill unpaid. The reconciler asks Modal about each unfinished job every few
-minutes and settles the ones whose call has ended.
+minutes and settles the ones whose call has ended. It runs with the atlas, autointerp and
+circuit reconcilers from services/maintenance.py.
 """
-import asyncio
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -17,17 +17,11 @@ from sqlalchemy import text
 
 from db import SessionLocal
 from models.database import JobStatus, TrainingJob
-from services.atlas_jobs import reconcile_atlas_jobs
-from services.autointerp_jobs import reconcile_autointerp_jobs
-from services.circuit_jobs import reconcile_circuit_jobs
 from services.custom_models import remove_replaced_model_files
 from services.job_orchestrator import _fail_job_submission, finish_job
 from services.modal_worker import TRAINING_TIMEOUT_SECONDS
 
 logger = logging.getLogger(__name__)
-
-RECONCILE_INTERVAL_SECONDS = 600
-STARTUP_DELAY_SECONDS = 60
 
 # A QUEUED job with no Modal call this long after it was created was never spawned: its
 # submission died before recording one
@@ -165,26 +159,3 @@ async def reconcile_training_jobs() -> None:
                 await _settle(job_id, outcome)
         except Exception:
             logger.exception("Failed to reconcile training job %s", job_id)
-
-
-async def run_training_job_reconciler() -> None:
-    """Reconcile training, atlas and autointerp jobs shortly after startup, then periodically, until cancelled."""
-    await asyncio.sleep(STARTUP_DELAY_SECONDS)
-    while True:
-        try:
-            await reconcile_training_jobs()
-        except Exception:
-            logger.exception("Training job reconciliation failed")
-        try:
-            await reconcile_atlas_jobs()
-        except Exception:
-            logger.exception("Atlas job reconciliation failed")
-        try:
-            await reconcile_autointerp_jobs()
-        except Exception:
-            logger.exception("Autointerp job reconciliation failed")
-        try:
-            await reconcile_circuit_jobs()
-        except Exception:
-            logger.exception("Circuit job reconciliation failed")
-        await asyncio.sleep(RECONCILE_INTERVAL_SECONDS)

@@ -47,7 +47,7 @@ async def get_current_dataset(
 
 
 @router.post("/upload", response_model=DatasetMetadata)
-@limiter.limit("5/minute")
+@limiter.limit("10/hour")
 async def upload_dataset(
     request: Request,
     file: UploadFile = File(...),

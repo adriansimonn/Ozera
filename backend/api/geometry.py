@@ -87,7 +87,9 @@ from db import get_db
 from middleware.auth_middleware import get_current_user
 from middleware.rate_limit import limiter
 from models.database import AtlasJob, TransactionType, User, UserExternalSAE
-from services import atlas_jobs, atlas_store, lab_runs
+from services import atlas_jobs, atlas_store
+from services.runs import kinds as run_kinds
+from services.runs import store as run_store
 from services.credit_service import (
     InsufficientBalanceError,
     calculate_atlas_cost,
@@ -315,8 +317,8 @@ async def run_geometry_for(db: Session, current_user: User, body: GeometryRunReq
         "total_tokens": result["total_tokens"],
         "cost": cost,
     }
-    # Kept for a while so the assistant can compare, steer or read an SAE by it (services/lab_runs.py)
-    out["run_id"] = lab_runs.keep(current_user.id, "geometry", out)
+    # Kept in the user's account, with its request (a custom concept included) and the model's version
+    await run_store.record(db, current_user.id, "geometry", body, out, models=[run_kinds.model_entry("model", model)], cost=cost)
     return out
 
 

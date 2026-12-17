@@ -94,9 +94,10 @@ from services.credit_service import (
     check_sufficient_balance,
     min_gpu_request_charge,
 )
-from services import lab_runs
 from services.custom_models import ModelRef, list_custom_model_names, resolve_model
 from services.model_specs import BASE_MODEL_CONFIGS, ModelSpecs, model_specs
+from services.runs import kinds as run_kinds
+from services.runs import store as run_store
 
 logger = logging.getLogger(__name__)
 
@@ -467,8 +468,8 @@ async def train_probes_for(db: Session, current_user: User, body: TrainProbesReq
             for i in result["pca_ood_indices"]
         ],
     }
-    # Kept for a while so the assistant can save one of its probes (services/lab_runs.py)
-    out["run_id"] = lab_runs.keep(current_user.id, "sweep", out, test_fraction=body.test_fraction)
+    # Kept in the user's account, with its request (uploaded rows included) and the model's version
+    await run_store.record(db, current_user.id, "sweep", body, out, models=[run_kinds.model_entry("model", model)], cost=cost)
     return out
 
 

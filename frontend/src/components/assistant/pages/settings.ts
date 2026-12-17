@@ -14,7 +14,7 @@ export const SETTINGS_CONTROLS: ControlSpec[] = [
 
 const THEMES = ['dark', 'light', 'system']
 
-export type SettingsTab = 'account' | 'credits' | 'transactions' | 'ui'
+export type SettingsTab = 'account' | 'credits' | 'transactions' | 'storage' | 'ui'
 
 export interface SettingsBridgeArgs {
   tab: SettingsTab

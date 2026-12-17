@@ -98,9 +98,12 @@ CONNECTION_RETRIES = 1
 CONNECTION_RETRY_SECONDS = 1
 # Seconds a call may take before it's given up on
 CALL_TIMEOUT_SECONDS = 300
-# A chat marked running for longer than this has a turn that died with its process (each call
-# and run refreshes the mark; runs can take minutes)
-TURN_STALE_SECONDS = 1800
+# A running turn writes its chat's heartbeat this often; a chat marked running whose heartbeat
+# is older than TURN_DEAD_SECONDS (or was never written) has a turn that died with its process
+TURN_HEARTBEAT_SECONDS = 20
+TURN_DEAD_SECONDS = 120
+# How often a running turn looks for a Stop that reached another replica
+TURN_STOP_POLL_SECONDS = 5
 
 # Per-turn estimates for the model picker and the note on what a message costs. Measured
 # 2026-11-27 on the assistant benchmark's chats (Sonnet 5.5): the static prefix

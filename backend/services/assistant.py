@@ -29,6 +29,13 @@ runs (run_cost_usd). A run that doesn't fit in what's left isn't run. A call's m
 sized so its likely input and full output fit (ChatTurn.plan_call), and its charge is capped at
 what's left, but never below what the call cost Ozera (so the cap can only give up markup). A
 budget lowered mid-turn stops the turn at once when it no longer covers the call in flight.
+
+A turn that dies with its process (a deploy, a crash): while it runs, a turn writes its chat's
+heartbeat_at every TURN_HEARTBEAT_SECONDS, and the hold of its call in flight is on the chat
+(open_hold_usd). A chat marked running whose heartbeat is TURN_DEAD_SECONDS old has no turn any
+more: release_dead_turn refunds the open hold and frees the chat, on the user's next message
+and from the sweeper (services/maintenance.py). Stop is written on the chat (stop_requested_at)
+as well as signalled in this process, so it reaches a turn running on another replica.
 """
 
 import asyncio
@@ -69,9 +76,9 @@ from core.assistant.pages import control_names, page_for_route
 from core.assistant.prompt import budget_note, mode_block, snapshot_block
 from core.autointerp.client import Usage
 from db import SessionLocal
-from models.database import AssistantChat, AssistantFreeUsage, AssistantMessage
+from models.database import AssistantChat, AssistantFreeUsage, AssistantMessage, TransactionType
 from services import assistant_billing as billing
-from services.credit_service import PRICE_MARKUP, InsufficientBalanceError, get_credit_balance
+from services.credit_service import PRICE_MARKUP, InsufficientBalanceError, credit_refund, get_credit_balance
 
 logger = logging.getLogger(__name__)
 
@@ -516,22 +523,14 @@ class ChatTurn(Turn):
     def _describe(self) -> str:
         return f"Assistant · {self.model.name}"
 
-    def _touch(self) -> None:
-        """Keep the chat's running mark fresh (a turn marked running for TURN_STALE_SECONDS is taken to have died)."""
-        db = SessionLocal()
-        try:
-            db.query(AssistantChat).filter(AssistantChat.id == self.chat_id).update({"updated_at": datetime.utcnow()}, synchronize_session=False)
-            db.commit()
-        finally:
-            db.close()
-
     def hold(self, input_tokens: int):
-        self._touch()
         if self.free:
             return billing.Hold(0.0, free=True)
         db = SessionLocal()
         try:
-            return billing.hold(db, self.user_id, billing.call_bound(self.model.id, input_tokens), f"{self._describe()} (hold)")
+            return billing.hold(
+                db, self.user_id, billing.call_bound(self.model.id, input_tokens), f"{self._describe()} (hold)", chat_id=self.chat_id,
+            )
         except InsufficientBalanceError:
             raise InsufficientCredits()
         finally:
@@ -580,6 +579,11 @@ class ChatTurn(Turn):
                     return self._charged(billing.settle(db, self.user_id, held, capped, f"{self._describe()} (budget)"))
                 finally:
                     db.close()
+        db = SessionLocal()
+        try:
+            billing.close(db, held)
+        finally:
+            db.close()
         return self._charged(held.amount)
 
     def release(self, held) -> float:
@@ -615,11 +619,8 @@ class ChatTurn(Turn):
         self.streamed = ""
 
     async def run_tool(self, name: str, args: dict) -> ToolOutcome:
-        from core.assistant.tools import RUN, tool
         from services.assistant_tools import ToolContext, execute
 
-        if (spec := tool(name)) is not None and spec.kind == RUN:
-            self._touch()
         return await execute(name, ToolContext(user_id=self.user_id, page=self.page, snapshot=self.snapshot, filled=self.filled), args)
 
     async def quote(self, name: str, args: dict) -> "RunQuote | ToolOutcome":
@@ -652,13 +653,84 @@ def _unanswered(rows: list[AssistantMessage]) -> list[str]:
     return [b["id"] for b in live_tool_uses(rows[-1].content)]
 
 
+def _dead(now: Optional[datetime] = None):
+    """The condition of a chat whose running turn died with its process: its heartbeat stopped, or was never written."""
+    stale = (now or datetime.utcnow()) - timedelta(seconds=am.TURN_DEAD_SECONDS)
+    return or_(AssistantChat.heartbeat_at.is_(None), AssistantChat.heartbeat_at < stale)
+
+
+def release_dead_turn(db: Session, chat_id: int, now: Optional[datetime] = None) -> bool:
+    """
+    Free a chat whose running turn died with its process, and refund the hold that turn had
+    open: one conditional update, in one transaction with the refund, so a second caller (the
+    sweeper, or the user's next message) matches nothing. False when the chat has a live turn
+    or none.
+    """
+    try:
+        chat = db.query(AssistantChat).filter(AssistantChat.id == chat_id, AssistantChat.status == "running", _dead(now)).first()
+        if chat is None:
+            db.rollback()
+            return False
+        user_id, owed = chat.user_id, chat.open_hold_usd or Decimal(0)
+        released = (
+            db.query(AssistantChat)
+            .filter(AssistantChat.id == chat_id, AssistantChat.status == "running", _dead(now), AssistantChat.open_hold_usd == owed)
+            .update(
+                {"status": "idle", "open_hold_usd": 0, "heartbeat_at": None, "stop_requested_at": None, "updated_at": datetime.utcnow()},
+                synchronize_session=False,
+            )
+        )
+        if not released:
+            db.rollback()
+            return False
+        if owed > 0:
+            credit_refund(
+                db, user_id, float(owed), TransactionType.ASSISTANT, "Assistant (interrupted: hold refunded)", minimum=float(billing.LEDGER_STEP),
+            )
+        # How the turn ended, for the panel: the last turn still marked running
+        row = (
+            db.query(AssistantMessage)
+            .filter(AssistantMessage.chat_id == chat_id, AssistantMessage.role == "user")
+            .order_by(AssistantMessage.seq.desc())
+            .first()
+        )
+        while row is not None and "text" not in (row.meta or {}):
+            row = (
+                db.query(AssistantMessage)
+                .filter(AssistantMessage.chat_id == chat_id, AssistantMessage.role == "user", AssistantMessage.seq < row.seq)
+                .order_by(AssistantMessage.seq.desc())
+                .first()
+            )
+        if row is not None and (row.meta or {}).get("status") == "running":
+            row.meta = {**row.meta, "status": "error", "detail": {"message": "Interrupted by a restart. Nothing was charged for the reply in progress."}}
+        db.commit()
+    except Exception:
+        db.rollback()
+        logger.exception("Couldn't release the dead turn of chat %s", chat_id)
+        return False
+    logger.warning("Released the dead turn of chat %s (refunded $%.4f)", chat_id, float(owed))
+    return True
+
+
+def release_dead_turns(db: Session, now: Optional[datetime] = None) -> int:
+    """Free every chat whose running turn died with its process. Returns how many."""
+    dead = [chat_id for (chat_id,) in db.query(AssistantChat.id).filter(AssistantChat.status == "running", _dead(now))]
+    db.commit()
+    return sum(1 for chat_id in dead if release_dead_turn(db, chat_id, now))
+
+
 def claim_turn(db: Session, chat: AssistantChat) -> None:
-    """Mark a chat running (one turn at a time; a turn running longer than TURN_STALE_SECONDS is taken to have died). Raises ChatBusy."""
-    stale = datetime.utcnow() - timedelta(seconds=am.TURN_STALE_SECONDS)
+    """Mark a chat running (one turn at a time), after freeing it of a turn that died with its process. Raises ChatBusy."""
+    if chat.status == "running":
+        release_dead_turn(db, chat.id)
+    now = datetime.utcnow()
     claimed = (
         db.query(AssistantChat)
-        .filter(AssistantChat.id == chat.id, or_(AssistantChat.status != "running", AssistantChat.updated_at < stale))
-        .update({"status": "running", "updated_at": datetime.utcnow()}, synchronize_session=False)
+        .filter(AssistantChat.id == chat.id, AssistantChat.status != "running")
+        .update(
+            {"status": "running", "updated_at": now, "heartbeat_at": now, "stop_requested_at": None, "open_hold_usd": 0},
+            synchronize_session=False,
+        )
     )
     db.commit()
     if not claimed:
@@ -666,11 +738,12 @@ def claim_turn(db: Session, chat: AssistantChat) -> None:
 
 
 def release_turn(chat_id: int, status: str = "idle") -> None:
-    """Mark a chat's turn over: idle, or awaiting_approval (its pending runs are stored)."""
+    """Mark a chat's turn over: idle, or awaiting_approval (its pending runs are stored). A turn that ends here has no hold open."""
     db = SessionLocal()
     try:
         db.query(AssistantChat).filter(AssistantChat.id == chat_id).update(
-            {"status": status, "updated_at": datetime.utcnow()}, synchronize_session=False,
+            {"status": status, "updated_at": datetime.utcnow(), "heartbeat_at": None, "stop_requested_at": None, "open_hold_usd": 0},
+            synchronize_session=False,
         )
         db.commit()
     finally:
@@ -808,7 +881,11 @@ def claim_approval(db: Session, chat: AssistantChat) -> None:
     claimed = (
         db.query(AssistantChat)
         .filter(AssistantChat.id == chat.id, AssistantChat.status == "awaiting_approval")
-        .update({"status": "running", "pending": None, "updated_at": datetime.utcnow()}, synchronize_session=False)
+        .update(
+            {"status": "running", "pending": None, "updated_at": datetime.utcnow(), "heartbeat_at": datetime.utcnow(),
+             "stop_requested_at": None, "open_hold_usd": 0},
+            synchronize_session=False,
+        )
     )
     db.commit()
     if not claimed:
@@ -858,7 +935,7 @@ CACHE_SECONDS = 270
 
 
 def request_stop(chat_id: int, status: str = "stopped") -> bool:
-    """Stop a chat's running turn: the user's Stop, or (status budget) its budget."""
+    """Stop a chat's turn running in this process: the user's Stop, or (status budget) its budget. False when none runs here."""
     event = _running.get(chat_id)
     if event is None:
         return False
@@ -867,6 +944,48 @@ def request_stop(chat_id: int, status: str = "stopped") -> bool:
         turn.stop_status = status
     event.set()
     return True
+
+
+def stop_turn(db: Session, chat: AssistantChat) -> bool:
+    """
+    The user's Stop. Written on the chat, so the turn sees it wherever it runs (its heartbeat
+    reads it), and signalled at once when it runs here. A turn that died with its process is
+    released instead. True when a live turn was told to stop.
+    """
+    if chat.status != "running":
+        return False
+    if release_dead_turn(db, chat.id):
+        return False
+    db.query(AssistantChat).filter(AssistantChat.id == chat.id, AssistantChat.status == "running").update(
+        {"stop_requested_at": datetime.utcnow()}, synchronize_session=False,
+    )
+    db.commit()
+    request_stop(chat.id)
+    return True
+
+
+async def _heartbeat(chat_id: int, stop: asyncio.Event) -> None:
+    """While a turn runs: write its chat's heartbeat, and pass on a Stop that was written on the chat."""
+    ticks = 0
+    every = max(1, round(am.TURN_HEARTBEAT_SECONDS / am.TURN_STOP_POLL_SECONDS))
+    while True:
+        db = SessionLocal()
+        try:
+            if ticks % every == 0:
+                db.query(AssistantChat).filter(AssistantChat.id == chat_id, AssistantChat.status == "running").update(
+                    {"heartbeat_at": datetime.utcnow()}, synchronize_session=False,
+                )
+            requested = db.query(AssistantChat.stop_requested_at).filter(AssistantChat.id == chat_id).scalar()
+            db.commit()
+            if requested is not None and not stop.is_set():
+                stop.set()
+        except Exception:
+            db.rollback()
+            logger.exception("Couldn't write the heartbeat of chat %s", chat_id)
+        finally:
+            db.close()
+        ticks += 1
+        await asyncio.sleep(am.TURN_STOP_POLL_SECONDS)
 
 
 def budget_changed(chat_id: int, left: Optional[float]) -> None:
@@ -895,6 +1014,7 @@ async def run(turn: ChatTurn, events: asyncio.Queue, client=None, approval: Opti
     stop = asyncio.Event()
     _running[turn.chat_id] = stop
     _turns[turn.chat_id] = turn
+    heartbeat = in_background(_heartbeat(turn.chat_id, stop))
 
     def emit(event: dict) -> None:
         if event.get("type") == "text":
@@ -915,6 +1035,7 @@ async def run(turn: ChatTurn, events: asyncio.Queue, client=None, approval: Opti
     except Exception:
         logger.exception("Assistant turn failed in chat %s", turn.chat_id)
     finally:
+        heartbeat.cancel()
         _running.pop(turn.chat_id, None)
         _turns.pop(turn.chat_id, None)
         try:

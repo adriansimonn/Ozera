@@ -1310,14 +1310,28 @@ async def run_run_patching(db: Session, user: User, ctx: ToolContext, args: dict
 
 # Probe Lab: saving a sweep's probe, and what saved probes do
 
-def _kept_sweep(user: User, run_id: str) -> tuple[dict, dict]:
-    from services import lab_runs
+async def stored_run(db: Session, user: User, run_id: str, kind: str, what: str, again: str):
+    """
+    One of the user's stored runs of a kind, by its run_id (services/runs/store.py: read from the
+    user's account, no GPU and no charge). Raises HTTPException 404 with what to do instead when
+    there is none, or it has expired.
+    """
+    from services.runs import store
 
-    kept = lab_runs.get(user.id, "sweep", run_id)
-    if kept is None:
-        raise HTTPException(status_code=404, detail="No kept sweep with that run_id: sweeps are kept on the server for a few hours "
-                                                    "(train_probe trains one again, or the Probe Lab's Save button saves from the page)")
-    return kept
+    try:
+        return await store.load(db, user.id, (run_id or "").strip(), kind=kind)
+    except store.RunGone as e:
+        gone = "has expired (runs are kept 30 days unless saved)" if e.code == "expired" else "can't be read any more"
+        raise HTTPException(status_code=404, detail=f"That {what} {gone}: {again}")
+    except store.RunNotFound:
+        raise HTTPException(status_code=404, detail=f"No stored {what} with that run_id among the user's runs: {again}")
+
+
+async def _kept_sweep(db: Session, user: User, run_id: str) -> tuple[dict, dict]:
+    """(a stored sweep, {"test_fraction"} of its request)."""
+    kept = await stored_run(db, user, run_id, "sweep", "sweep",
+                            "train_probe trains one again, or the Probe Lab's Save button saves from the page")
+    return kept.doc, {"test_fraction": (kept.inputs or {}).get("test_fraction", 0.2)}
 
 
 def _plain(value):
@@ -1325,14 +1339,14 @@ def _plain(value):
     return value.model_dump(mode="json") if hasattr(value, "model_dump") else value
 
 
-def _save_request(user: User, args: dict):
-    """The save request for a kept sweep's probe, built as the Probe Lab's Save button builds it (probeUtils.saveRequest)."""
+async def _save_request(db: Session, user: User, args: dict):
+    """The save request for a stored sweep's probe, built as the Probe Lab's Save button builds it (probeUtils.saveRequest)."""
     import numpy as np
 
     from api.schemas.probes import SaveProbeRequest
     from core.tensor_codec import to_float32
 
-    run, extra = _kept_sweep(user, (args.get("run_id") or "").strip())
+    run, extra = await _kept_sweep(db, user, (args.get("run_id") or "").strip())
     position = _int(args, "layer", 1, run["num_layers"], "layer")
     pooling, method = args.get("pooling"), args.get("method")
     if pooling not in POOLINGS or method not in METHODS:
@@ -1384,7 +1398,7 @@ def _save_request(user: User, args: dict):
 
 
 async def quote_save_probe(db: Session, user: User, ctx: ToolContext, args: dict) -> RunQuote:
-    body = _save_request(user, args)
+    body = await _save_request(db, user, args)
     auroc, control = body.metrics.get("test_auroc"), body.metrics.get("control_test_auroc")
     return RunQuote(
         "Save a probe",
@@ -1398,9 +1412,9 @@ async def quote_save_probe(db: Session, user: User, ctx: ToolContext, args: dict
 async def run_save_probe(db: Session, user: User, ctx: ToolContext, args: dict) -> ToolOutcome:
     from api.probes import save_probe
 
-    body = _save_request(user, args)
+    body = await _save_request(db, user, args)
     saved = (await save_probe(body=body, current_user=user, db=db)).model_dump(mode="json")
-    kept, _ = _kept_sweep(user, (args.get("run_id") or "").strip())
+    kept, _ = await _kept_sweep(db, user, (args.get("run_id") or "").strip())
     positives, negatives = _test_labels({"dataset": _plain(kept["dataset"]), "majority": _plain(kept.get("majority")),
                                           "test_examples": [_plain(e) for e in kept.get("test_examples") or []]})
     out = {
@@ -1892,14 +1906,8 @@ async def run_generalize_probes(db: Session, user: User, ctx: ToolContext, args:
 
 # Geometry Lab: what a kept run's concept does
 
-def _kept_run(user: User, run_id: str) -> dict:
-    from services import lab_runs
-
-    kept = lab_runs.get(user.id, "geometry", (run_id or "").strip())
-    if kept is None:
-        raise HTTPException(status_code=404, detail="No kept run with that run_id: runs are kept on the server for a few hours "
-                                                    "(run_geometry runs one again)")
-    return kept[0]
+async def _kept_run(db: Session, user: User, run_id: str) -> dict:
+    return (await stored_run(db, user, run_id, "geometry", "Geometry Lab run", "run_geometry runs one again")).doc
 
 
 def _run_concept(run: dict):
@@ -1924,11 +1932,11 @@ def _value_index(values: list[str], value, what: str) -> int:
     _bad(f"{what} is one of the concept's values: {', '.join(values[:20])}" + (" …" if len(values) > 20 else ""))
 
 
-def _geometry_steer_request(user: User, args: dict):
+async def _geometry_steer_request(db: Session, user: User, args: dict):
     from api.schemas.geometry import SteerRequest
 
     run_id = (args.get("run_id") or "").strip()
-    run = _kept_run(user, run_id)
+    run = await _kept_run(db, user, run_id)
     c = run["concept"]
     if c["structure"] == "categorical":
         _bad("Steering follows the values' order; categorical concepts have none")
@@ -1953,7 +1961,7 @@ def _layer_text(position: int) -> str:
 async def quote_steer_geometry(db: Session, user: User, ctx: ToolContext, args: dict) -> RunQuote:
     from api.geometry import estimate_steer
 
-    run_id, run, body = _geometry_steer_request(user, args)
+    run_id, run, body = await _geometry_steer_request(db, user, args)
     estimate = await estimate_steer(body=body, current_user=user, db=db)
     if not estimate["within_limit"]:
         _bad("This run would take longer than the model's time limit; take fewer steps")
@@ -1972,7 +1980,7 @@ async def run_steer_geometry(db: Session, user: User, ctx: ToolContext, args: di
     from api.geometry import steer_for
     from api.schemas.geometry import SteerResponse
 
-    run_id, run, body = _geometry_steer_request(user, args)
+    run_id, run, body = await _geometry_steer_request(db, user, args)
     result = SteerResponse.model_validate(await steer_for(db, user, body)).model_dump(mode="json")
     values = result["values"]
 
@@ -2029,11 +2037,11 @@ async def run_steer_geometry(db: Session, user: User, ctx: ToolContext, args: di
     })
 
 
-def _geometry_sae_request(db: Session, user: User, args: dict):
+async def _geometry_sae_request(db: Session, user: User, args: dict):
     from api.schemas.geometry import GeometrySaeRequest
 
     run_id = (args.get("run_id") or "").strip()
-    run = _kept_run(user, run_id)
+    run = await _kept_run(db, user, run_id)
     key, ref, name, _ = _sae_target(db, user, args)
     return run_id, run, key, name, GeometrySaeRequest(
         model=run["model"], concept=_run_concept(run), read=run["read"], chat_template=run["chat_template"],
@@ -2044,7 +2052,7 @@ def _geometry_sae_request(db: Session, user: User, args: dict):
 async def quote_geometry_sae(db: Session, user: User, ctx: ToolContext, args: dict) -> RunQuote:
     from api.geometry import estimate_sae
 
-    run_id, run, key, name, body = _geometry_sae_request(db, user, args)
+    run_id, run, key, name, body = await _geometry_sae_request(db, user, args)
     estimate = await estimate_sae(body=body, current_user=user, db=db)
     if not estimate["within_limit"]:
         _bad("This run would take longer than the model's time limit")
@@ -2059,7 +2067,7 @@ async def run_geometry_sae(db: Session, user: User, ctx: ToolContext, args: dict
     from api.geometry import sae_geometry_for
     from api.schemas.geometry import GeometrySaeResponse
 
-    run_id, run, key, name, body = _geometry_sae_request(db, user, args)
+    run_id, run, key, name, body = await _geometry_sae_request(db, user, args)
     result = GeometrySaeResponse.model_validate(await sae_geometry_for(db, user, body)).model_dump(mode="json")
     sae = result["sae"]
     width = (sae.get("info") or {}).get("width")
@@ -2251,17 +2259,12 @@ async def run_run_attribution(db: Session, user: User, ctx: ToolContext, args: d
     })
 
 
-def _kept_attribution(user: User, run_id: str):
-    """(a kept sweep, its pairs) by run_id."""
+async def _kept_attribution(db: Session, user: User, run_id: str):
+    """(a stored sweep, its pairs) by run_id."""
     from api.schemas.attribution import PairSpec
-    from services import lab_runs
 
-    kept = lab_runs.get(user.id, "attribution", run_id)
-    if kept is None:
-        raise HTTPException(status_code=404, detail="No kept Attribution sweep with that run_id: sweeps are kept on the server for a few "
-                                                    "hours (run_attribution runs one again)")
-    run, extra = kept
-    return run, PairSpec(**extra["pairs"])
+    kept = await stored_run(db, user, run_id, "attribution", "Attribution sweep", "run_attribution runs one again")
+    return kept.doc, PairSpec(**kept.inputs["pairs"])
 
 
 MAX_ASSISTANT_CELLS = 64
@@ -2270,12 +2273,12 @@ MAX_ASSISTANT_CELLS = 64
 VERIFY_CELLS = ("top", "heads", "positions", "resid", "layer_heads")
 
 
-def _verify_request(user: User, args: dict):
+async def _verify_request(db: Session, user: User, args: dict):
     import numpy as np
 
     from api.schemas.attribution import Cell, VerifyRequest
 
-    run, pairs = _kept_attribution(user, (args.get("run_id") or "").strip())
+    run, pairs = await _kept_attribution(db, user, (args.get("run_id") or "").strip())
     what = args.get("cells")
     if what not in VERIFY_CELLS:
         _bad(f"cells is one of: {', '.join(VERIFY_CELLS)}")
@@ -2321,7 +2324,7 @@ def _verify_request(user: User, args: dict):
 
 
 async def quote_verify_attribution(db: Session, user: User, ctx: ToolContext, args: dict) -> RunQuote:
-    run, cells, body = _verify_request(user, args)
+    run, cells, body = await _verify_request(db, user, args)
     estimate = await _attribution_estimate(db, user, "verify", body.model, body.pairs, cells=body.cells)
     return RunQuote(
         "Exact patching",
@@ -2341,7 +2344,7 @@ async def run_verify_attribution(db: Session, user: User, ctx: ToolContext, args
     from api.attribution import verify_for
     from api.schemas.attribution import VerifyResponse
 
-    run, described, body = _verify_request(user, args)
+    run, described, body = await _verify_request(db, user, args)
     run_id = (args.get("run_id") or "").strip()
     what = args.get("cells")
     result = VerifyResponse.model_validate(await verify_for(db, user, body)).model_dump(mode="json")
@@ -2396,12 +2399,12 @@ async def run_verify_attribution(db: Session, user: User, ctx: ToolContext, args
     })
 
 
-def _ablate_components_request(user: User, args: dict):
+async def _ablate_components_request(db: Session, user: User, args: dict):
     from api.schemas.attribution import AblateRequest, Component
     from core.assistant.tools import ABLATION_METHODS, COMPONENT_KINDS
     from core.attribution.budget import MAX_ABLATE_COMPONENTS
 
-    run, pairs = _kept_attribution(user, (args.get("run_id") or "").strip())
+    run, pairs = await _kept_attribution(db, user, (args.get("run_id") or "").strip())
     given = args.get("components")
     if not isinstance(given, list) or not given or len(given) > MAX_ABLATE_COMPONENTS:
         _bad(f"components is a list of 1 to {MAX_ABLATE_COMPONENTS} components")
@@ -2425,7 +2428,7 @@ def _component_name(c) -> str:
 
 
 async def quote_ablate_components(db: Session, user: User, ctx: ToolContext, args: dict) -> RunQuote:
-    run, body = _ablate_components_request(user, args)
+    run, body = await _ablate_components_request(db, user, args)
     estimate = await _attribution_estimate(db, user, "ablate", body.model, body.pairs, methods=body.methods)
     names = ", ".join(_component_name(c) for c in body.components[:8]) + (" …" if len(body.components) > 8 else "")
     return RunQuote(
@@ -2440,7 +2443,7 @@ async def run_ablate_components(db: Session, user: User, ctx: ToolContext, args:
     from api.attribution import ablate_for
     from api.schemas.attribution import AblateResponse
 
-    run, body = _ablate_components_request(user, args)
+    run, body = await _ablate_components_request(db, user, args)
     run_id = (args.get("run_id") or "").strip()
     result = AblateResponse.model_validate(await ablate_for(db, user, body)).model_dump(mode="json")
     methods = {}

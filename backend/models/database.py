@@ -6,6 +6,7 @@ from enum import Enum as PyEnum
 from typing import Optional
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     Column,
     Date,
@@ -20,13 +21,19 @@ from sqlalchemy import (
     Numeric,
     String,
     Text,
+    UniqueConstraint,
     false,
     text,
 )
+from sqlalchemy.dialects.postgresql import JSONB as PG_JSONB
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import relationship
 
 Base = declarative_base()
+
+# jsonb on Postgres, plain JSON on SQLite (tests). The rule: jsonb unless a column's exact bytes
+# are replayed to an API (assistant messages stay json)
+JSONB = JSON().with_variant(PG_JSONB, "postgresql")
 
 
 class User(Base):
@@ -43,8 +50,13 @@ class User(Base):
     is_active = Column(Boolean, default=True, nullable=False)
     is_verified = Column(Boolean, default=False, nullable=False)
     settings = Column(JSON, nullable=False, server_default='{}')
+    # When the user last made a signed-in request, to the day (the clock an idle-account rule would read)
+    last_seen_at = Column(DateTime, nullable=True)
+    # Storage granted on top of what the user's purchases give (services/runs/usage.py)
+    storage_bonus_bytes = Column(BigInteger, nullable=False, default=0, server_default="0")
 
-    # Relationships
+    # Relationships. Runs have none on purpose: a run owns objects outside the database, so its
+    # rows go only through services/runs/store.py, never a cascade
     credit_balance = relationship(
         "CreditBalance", back_populates="user", uselist=False, cascade="all, delete-orphan"
     )
@@ -671,6 +683,11 @@ class AssistantChat(Base):
     and reply (what the next call reads at least). cost_usd: what its turns' calls were charged;
     run_cost_usd: what its runs were charged. mode: manual (every tool call waits for approval) or
     auto. budget_usd: a hard cap on cost_usd + run_cost_usd (null: none).
+
+    A running turn writes heartbeat_at every few seconds; one whose heartbeat stopped died with
+    its process, and open_hold_usd (the hold of the call it had in flight) is what it is owed
+    back (services/assistant.py: release_dead_turn). stop_requested_at: the user's Stop, read by
+    the turn wherever it runs.
     """
 
     __tablename__ = "assistant_chats"
@@ -686,6 +703,9 @@ class AssistantChat(Base):
     run_cost_usd = Column(Numeric(precision=10, scale=4), nullable=False, default=0)
     mode = Column(String(10), nullable=False, default="manual")
     budget_usd = Column(Numeric(precision=10, scale=4), nullable=True)
+    open_hold_usd = Column(Numeric(precision=10, scale=4), nullable=False, default=0, server_default="0")
+    heartbeat_at = Column(DateTime, nullable=True)
+    stop_requested_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
     updated_at = Column(DateTime, default=datetime.utcnow, nullable=False, index=True)
 
@@ -737,3 +757,118 @@ class AssistantFreeUsage(Base):
     user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
     day = Column(Date, primary_key=True)
     count = Column(Integer, nullable=False, default=0)
+
+
+class MaintenanceTask(Base):
+    """
+    A periodic task's lease (services/maintenance.py): the replica that sets holder and
+    lease_until with a conditional update runs it; last_ok_at is when it last finished.
+    """
+
+    __tablename__ = "maintenance_tasks"
+
+    name = Column(String(50), primary_key=True)
+    holder = Column(String(100), nullable=True)
+    lease_until = Column(DateTime, nullable=True)
+    last_ok_at = Column(DateTime, nullable=True)
+    cursor = Column(JSONB, nullable=True)
+
+
+class Run(Base):
+    """
+    One charged computation, kept for its user (services/runs/, STORAGE_PLAN.md): its inputs,
+    the versions of its models, and its result, inline (gzipped, when small) or as objects in
+    the blob store (parts).
+
+    status: pending (a generation in flight; hold_usd is its unsettled up-front charge, and
+    expires_at when the sweeper may take it), stored, expiring (marked; its objects are being
+    removed), expired (a record: title, kind, model, summary and non-text settings), deleting,
+    failed, lost (its objects are missing).
+
+    Rows are written and removed only by services/runs/store.py and services/maintenance.py:
+    a row outlives its objects, so nothing may delete it by cascade.
+    """
+
+    __tablename__ = "runs"
+    __table_args__ = (
+        UniqueConstraint("user_id", "public_id", name="uq_runs_user_public_id"),
+        Index("ix_runs_user_created", "user_id", "created_at"),
+        Index("ix_runs_status_expires", "status", "expires_at"),
+    )
+
+    id = Column(String(36), primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    # What responses, links and the assistant name it by: <kind>-<8 hex> for lab runs
+    public_id = Column(String(64), nullable=False)
+    kind = Column(String(40), nullable=False)
+    view = Column(String(40), nullable=True)
+    status = Column(String(20), nullable=False, default="stored")
+    parent_id = Column(String(36), ForeignKey("runs.id"), nullable=True)
+    root_id = Column(String(36), nullable=False, index=True)
+    title = Column(String(200), nullable=True)
+    pinned = Column(Boolean, nullable=False, default=False, server_default=false())
+    model = Column(String(255), nullable=True)
+    models = Column(JSONB, nullable=True)  # [{role, id, kind, version, revision}]
+    inputs = Column(JSONB, nullable=True)  # The request; large uploaded fields as {"$blob": sha256}
+    summary = Column(JSONB, nullable=True)
+    result = Column(LargeBinary, nullable=True)  # A small result, gzipped
+    parts = Column(JSONB, nullable=True)  # {name: {key, bytes, type, encoding}}
+    store = Column(String(20), nullable=True)  # Which blob store holds its parts
+    format = Column(Integer, nullable=False, default=1)
+    bytes = Column(BigInteger, nullable=False, default=0)  # Stored size, the inputs it references included
+    cost_usd = Column(Numeric(precision=10, scale=4), nullable=True)
+    hold_usd = Column(Numeric(precision=10, scale=4), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    finalized_at = Column(DateTime, nullable=True)
+    last_opened_at = Column(DateTime, nullable=True)
+    expires_at = Column(DateTime, nullable=True)
+    attention_expires_at = Column(DateTime, nullable=True)
+
+    def __repr__(self):
+        return f"<Run(id={self.id}, user_id={self.user_id}, kind={self.kind}, status={self.status})>"
+
+
+class RunBlob(Base):
+    """An uploaded input of a user's runs, stored once per user and content (services/runs/store.py)."""
+
+    __tablename__ = "run_blobs"
+    __table_args__ = (UniqueConstraint("user_id", "sha256", name="uq_run_blobs_user_sha256"),)
+
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    sha256 = Column(String(64), nullable=False)
+    bytes = Column(BigInteger, nullable=False)
+    key = Column(String(300), nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class RunInputRef(Base):
+    """A run's reference to an input blob; a blob goes with its last reference."""
+
+    __tablename__ = "run_input_refs"
+
+    run_id = Column(String(36), ForeignKey("runs.id", ondelete="CASCADE"), primary_key=True)
+    blob_id = Column(Integer, ForeignKey("run_blobs.id"), primary_key=True, index=True)
+
+
+class StorageUsage(Base):
+    """
+    What a user stores, in bytes (services/runs/usage.py). recent_bytes: unsaved runs, outside
+    the limit. counted_bytes: everything saved, weighted by where it lives, against limit_bytes.
+    egress_bytes: what the backend has sent the user of their stored parts on egress_period (a day).
+    """
+
+    __tablename__ = "storage_usage"
+
+    user_id = Column(Integer, ForeignKey("users.id"), primary_key=True)
+    counted_bytes = Column(BigInteger, nullable=False, default=0, server_default="0")
+    recent_bytes = Column(BigInteger, nullable=False, default=0, server_default="0")
+    saved_items = Column(Integer, nullable=False, default=0, server_default="0")
+    limit_bytes = Column(BigInteger, nullable=False, default=0, server_default="0")
+    chat_bytes = Column(BigInteger, nullable=False, default=0, server_default="0")
+    probe_bytes = Column(BigInteger, nullable=False, default=0, server_default="0")
+    model_bytes = Column(BigInteger, nullable=False, default=0, server_default="0")
+    sae_bytes = Column(BigInteger, nullable=False, default=0, server_default="0")
+    dataset_bytes = Column(BigInteger, nullable=False, default=0, server_default="0")
+    egress_bytes = Column(BigInteger, nullable=False, default=0, server_default="0")
+    egress_period = Column(Date, nullable=True)

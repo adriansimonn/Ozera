@@ -6,6 +6,8 @@
  * example i is template floor(i / k) with value i % k.
  */
 
+import type { Stored } from './runs'
+
 import type { ProbeSaeInfo, SaeRef } from './probes'
 
 export type ConceptStructure = 'cyclic' | 'ordinal' | 'categorical'
@@ -138,6 +140,8 @@ export interface GeometryRun {
   cost: number
   /** The run's ID while the server keeps it (the assistant compares, steers and reads SAEs by it) */
   run_id?: string | null
+  /** Whether the run was kept in the account (the run is returned either way) */
+  stored?: Stored | null
 }
 
 export interface WireTensor {

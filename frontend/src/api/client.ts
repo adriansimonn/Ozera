@@ -155,6 +155,8 @@ import type {
   BatchExportRequest,
 } from '../types/export'
 
+import type { RunDetail, RunListResponse, RunPart, RunSort } from '../types/runs'
+
 const API_BASE_URL = import.meta.env.VITE_API_URL || (import.meta.env.VITE_APP_ENV === 'production' ? 'https://api.ozera.app' : 'http://localhost:8000')
 
 /**
@@ -514,6 +516,8 @@ const TRAINING_START_TIMEOUT_MS = 120_000
 const GEOMETRY_COMPARE_TIMEOUT_MS = 60_000
 // Atlases are read from the SAE volume through Modal's API (summaries run to a few MB)
 const ATLAS_READ_TIMEOUT_MS = 60_000
+// Stored runs are read from the blob store, some through the backend (a few MB at most)
+const RUN_READ_TIMEOUT_MS = 60_000
 // An intervention runs on the circuits worker, which may take up to 600s to start and 600s to
 // run (CIRCUIT_TIMEOUT_SECONDS in backend/services/modal_circuits.py); the backend waits for it
 // without a limit of its own
@@ -3472,6 +3476,84 @@ class AssistantAPIClient {
 }
 
 export const assistantClient = new AssistantAPIClient()
+
+/**
+ * A failed runs response as an Error that also carries the response's `code` (expired, lost,
+ * read_limit) next to its message.
+ */
+async function runsError(response: Response, fallback: string): Promise<Error & { code?: string }> {
+  const body = await response.clone().json().catch(() => ({}))
+  const error: Error & { code?: string } = await responseError(response, fallback)
+  if (typeof body?.code === 'string') error.code = body.code
+  return error
+}
+
+/** Stored runs (backend/api/runs.py): listed, read and deleted. None of it starts a GPU or charges. */
+class RunsAPIClient {
+  private baseUrl: string
+
+  constructor(baseUrl: string = API_BASE_URL) {
+    this.baseUrl = baseUrl
+  }
+
+  /** A page of the user's runs: every page's, or one app page's. */
+  async list(options: { page?: string; sort?: RunSort; limit?: number; offset?: number } = {}): Promise<RunListResponse> {
+    const params = new URLSearchParams({ sort: options.sort ?? 'newest', limit: String(options.limit ?? 50), offset: String(options.offset ?? 0) })
+    if (options.page) params.set('page', options.page)
+    const response = await fetchWithTimeout(`${this.baseUrl}/runs?${params}`, { headers: getAuthHeaders() }, RUN_READ_TIMEOUT_MS)
+    if (!response.ok) throw await runsError(response, 'Failed to load your runs')
+    return response.json()
+  }
+
+  /** A run with its request and its parts (410, code "expired", once its result is gone). */
+  async get(id: string): Promise<RunDetail> {
+    const response = await fetchWithTimeout(`${this.baseUrl}/runs/${encodeURIComponent(id)}`, { headers: getAuthHeaders() }, RUN_READ_TIMEOUT_MS)
+    if (!response.ok) throw await runsError(response, 'Failed to load the run')
+    return response.json()
+  }
+
+  /**
+   * A part's JSON. From its signed URL when it has one: a bare fetch, since the bucket refuses a
+   * request with any custom header, and the same URL again comes from the browser's cache.
+   * Otherwise through the backend. Parts are stored gzipped; the browser decodes them.
+   */
+  async part(id: string, part: RunPart): Promise<unknown> {
+    const response = part.url
+      ? await fetchWithTimeout(part.url, undefined, RUN_READ_TIMEOUT_MS)
+      : await fetchWithTimeout(
+          `${this.baseUrl}/runs/${encodeURIComponent(id)}/parts/${encodeURIComponent(part.name)}`,
+          { headers: getAuthHeaders() },
+          RUN_READ_TIMEOUT_MS,
+        )
+    if (!response.ok) throw part.url ? new Error('Failed to read the run') : await runsError(response, 'Failed to read the run')
+    return response.json()
+  }
+
+  /** A run whole: what the list shows of it, its request with uploaded inputs put back, and its result. */
+  async download(id: string): Promise<{ run: Omit<RunDetail, 'parts' | 'inputs'>; inputs: unknown; result: unknown }> {
+    const { parts, inputs, ...run } = await this.get(id)
+    const read: Record<string, unknown> = {}
+    for (const part of parts) read[part.name] = await this.part(id, part)
+    const resolve = (value: unknown): unknown => {
+      if (Array.isArray(value)) return value.map(resolve)
+      if (value && typeof value === 'object') {
+        const entries = Object.entries(value as Record<string, unknown>)
+        if (entries.length === 1 && entries[0][0] === '$blob') return read[`in-${String(entries[0][1])}`] ?? value
+        return Object.fromEntries(entries.map(([key, v]) => [key, resolve(v)]))
+      }
+      return value
+    }
+    return { run, inputs: resolve(inputs), result: read.result ?? null }
+  }
+
+  /** Delete a run: its result, the inputs no other run uses, and its row. */
+  async delete(id: string): Promise<void> {
+    const response = await fetchWithTimeout(`${this.baseUrl}/runs/${encodeURIComponent(id)}`, { method: 'DELETE', headers: getAuthHeaders() }, RUN_READ_TIMEOUT_MS)
+    if (!response.ok) throw await runsError(response, 'Failed to delete the run')
+  }
+}
+
+export const runsClient = new RunsAPIClient()
 
 // Export singleton instance
 export const apiClient = new OzeraAPIClient()

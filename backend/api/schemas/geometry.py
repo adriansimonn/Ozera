@@ -179,8 +179,11 @@ class GeometryRunResponse(BaseModel):
     shapes: Optional[ShapeTests] = Field(..., description="None when no hypothesis applies (categorical without groups)")
     total_tokens: int
     cost: float
-    run_id: Optional[str] = Field(
-        default=None, description="The run's ID while the server keeps it (a few hours), to compare, steer or read an SAE by"
+    run_id: Optional[str] = Field(default=None, description="The run's ID in the user's stored runs, to compare, steer or read an SAE by")
+    stored: Optional[dict] = Field(
+        default=None,
+        description="Whether the run was kept in the user's account: {kept: true, run_id, bytes, expires_at}, or "
+                    "{kept: false, reason} (error, too_large); the run itself is returned either way",
     )
 
 

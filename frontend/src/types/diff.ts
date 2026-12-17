@@ -2,6 +2,8 @@
  * Types of the Model Diff page (backend/api/schemas/diff.py).
  */
 
+import type { Stored } from './runs'
+
 export type PatchKind = 'resid' | 'attn' | 'mlp'
 export type Donor = 'other' | 'base'
 export type LayerMeasure = 'distance' | 'cka' | 'procrustes' | 'cosine'
@@ -85,8 +87,10 @@ interface ResultBase {
   texts_name: string
   seed: number
   cost: number
-  /** The run's ID while the server keeps it (a few hours): the assistant reads the run again by it */
+  /** The run's ID in the user's stored runs: the assistant reads the run again by it */
   run_id?: string | null
+  /** Whether the run was kept in the account (the run is returned either way) */
+  stored?: Stored | null
 }
 
 /**
@@ -203,4 +207,6 @@ export interface PatchRun {
   predictions: { donor: Prediction[]; recipient: Prediction[] }
   cost: number
   run_id?: string | null
+  /** Whether the run was kept in the account (the run is returned either way) */
+  stored?: Stored | null
 }

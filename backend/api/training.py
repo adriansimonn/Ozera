@@ -721,7 +721,7 @@ async def download_custom_model(
 # Uploaded model management
 
 @router.post("/models/upload", response_model=ModelUploadResponse)
-@limiter.limit("3/minute")
+@limiter.limit("5/hour")
 async def upload_model(
     request: Request,
     file: UploadFile = File(...),

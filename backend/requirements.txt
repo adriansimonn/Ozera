@@ -63,6 +63,7 @@ modal==1.3.0.post1  # Modal for cloud GPU execution
 
 # Autointerp (Claude explains and scores SAE features)
 anthropic==1.15.0
+boto3==1.45.2  # Stored runs' payloads in an S3-compatible bucket (services/blobstore/s3.py)
 
 # Paper-ready figure export
 matplotlib==3.10.8  # Server-side figure generation

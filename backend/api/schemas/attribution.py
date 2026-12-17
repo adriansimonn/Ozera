@@ -203,6 +203,11 @@ class SweepResponse(BaseModel):
     position_classes: list[Any]
     dla: Optional[Any]
     attention: Optional[AttentionPatterns]
+    stored: Optional[dict] = Field(
+        default=None,
+        description="Whether the run was kept in the user's account: {kept: true, run_id, bytes, expires_at}, or "
+                    "{kept: false, reason} (error, too_large); the run itself is returned either way",
+    )
     cost: float
 
 

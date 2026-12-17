@@ -641,7 +641,7 @@ def api_db(monkeypatch):
 
     import api.attribution
     from models.database import Base, CreditBalance, User
-    from services import assistant_runs, credit_service, lab_runs
+    from services import assistant_runs, credit_service
 
     engine = create_engine("sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False})
     Base.metadata.create_all(engine)
@@ -652,7 +652,6 @@ def api_db(monkeypatch):
                         lambda db, user_id: db.query(CreditBalance).filter(CreditBalance.user_id == user_id).first())
     worker = _local_worker()
     monkeypatch.setattr(api.attribution, "_get_inference_worker", lambda model_id: worker)
-    lab_runs.clear()
     db = Session()
     user = User(email="attribution@example.com", is_active=True)
     db.add(user)
@@ -661,7 +660,6 @@ def api_db(monkeypatch):
     db.commit()
     yield db, user
     db.close()
-    lab_runs.clear()
 
 
 def _charges(db, user) -> list:
@@ -677,8 +675,8 @@ def test_api_runs_a_sweep_then_verifies_and_ablates(api_db):
     )
     from core.tensor_codec import to_float32
     from models.database import TransactionType
-    from services import lab_runs
     from services.credit_service import min_gpu_request_charge
+    from services.runs import store as run_store
 
     db, user = api_db
     pairs = PairSpec(task="ioi", n=8, seed=0)
@@ -691,8 +689,9 @@ def test_api_runs_a_sweep_then_verifies_and_ablates(api_db):
     assert run["num_layers"] == 6 and run["num_heads"] == 6 and run["task_name"] == "Indirect object"
     assert to_float32(run["heads"]).shape == (6, 6) and run["heads"]["encoding"] == "base64_float32"
     assert len(run["position_pairs"]) == run["num_pairs"] and len(run["attention"]["patterns"]) == len(run["attention"]["pairs"])
-    kept, extra = lab_runs.get(user.id, "attribution", run["run_id"])
-    assert kept["attention"] is None and extra["pairs"]["task"] == "ioi", "the kept run leaves the attention patterns out"
+    assert run["stored"]["kept"] and run["stored"]["run_id"] == run["run_id"]
+    kept = asyncio.run(run_store.load(db, user.id, run["run_id"], kind="attribution"))
+    assert kept.doc["attention"] == run["attention"] and kept.inputs["pairs"]["task"] == "ioi", "the stored run keeps its attention patterns"
 
     heads = to_float32(run["heads"])
     cells = [Cell(kind="head", layer=layer, head=head, estimate=float(heads[layer, head])) for layer in range(6) for head in range(6)]

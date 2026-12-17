@@ -588,7 +588,7 @@ Charts export from the backend, drawn with matplotlib, as PNG, PDF, SVG (text ke
 
 ## Data and sharing
 
-Prompts and texts a user runs go to Ozera's backend and its GPU provider. Assistant chats, and the feature contexts autointerp shows Claude, go to Anthropic's API. Private to the account: chats, saved probes, runs, hypotheses and generation tests, custom models, uploaded datasets and uploaded SAEs. Shared with every user who has the same SAE: its atlases, feature explanations and community names. Atlases read only the built-in corpora, so a user's own text never enters an atlas or an explanation.
+Prompts and texts a user runs go to Ozera's backend and its GPU provider. Assistant chats, and the feature contexts autointerp shows Claude, go to Anthropic's API. Private to the account: chats, saved probes, runs, hypotheses and generation tests, custom models, uploaded datasets and uploaded SAEs. Probe sweeps, geometry runs, attribution sweeps and model diffs are kept in the account for 30 days with their inputs (uploaded rows, texts and prompts included), and can be downloaded or deleted under Settings, Storage. Shared with every user who has the same SAE: its atlases, feature explanations and community names. Atlases read only the built-in corpora, so a user's own text never enters an atlas or an explanation.
 
 ## Pricing in detail
 

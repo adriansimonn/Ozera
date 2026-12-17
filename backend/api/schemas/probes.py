@@ -216,8 +216,11 @@ class ProbeRunResponse(BaseModel):
     ood_examples: list[ProbeExample]
     pca_examples: list[ProbeExample]
     pca_ood_examples: list[ProbeExample]
-    run_id: Optional[str] = Field(
-        default=None, description="The sweep's ID while the server keeps it (a few hours), to save its probes by"
+    run_id: Optional[str] = Field(default=None, description="The sweep's ID in the user's stored runs, to read it again or save its probes by")
+    stored: Optional[dict] = Field(
+        default=None,
+        description="Whether the run was kept in the user's account: {kept: true, run_id, bytes, expires_at}, or "
+                    "{kept: false, reason} (error, too_large); the run itself is returned either way",
     )
 
 

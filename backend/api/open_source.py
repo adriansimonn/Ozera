@@ -21,7 +21,7 @@ logger = logging.getLogger(__name__)
 
 from core.activation_limits import ActivationLimitError
 from core.open_source import OPEN_SOURCE_MODELS, ModelFamily
-from middleware.auth_middleware import get_current_user
+from middleware.auth_middleware import get_current_user, require_admin
 from middleware.rate_limit import limiter
 from models.database import TransactionType, User
 from db import get_db
@@ -34,7 +34,7 @@ from services.credit_service import (
     InsufficientBalanceError,
 )
 from inference.activation_store import get_activation_store
-from api.streaming import SSE_HEADERS, billed_generation_stream
+from api.streaming import SSE_HEADERS, billed_generation_stream, charge_up_front
 from services.generation_control import GENERATION_ID_PATTERN, new_generation_id, stop_key
 
 router = APIRouter(prefix="/open-source", tags=["Open Source Models"])
@@ -266,12 +266,15 @@ async def get_cache_status(model_id: str, current_user: User = Depends(get_curre
 async def trigger_download(model_id: str, force: bool = False, current_user: User = Depends(get_current_user)):
     """
     Trigger download of a model to the Modal HuggingFace cache.
-    Requires authentication.
+    Requires authentication; forcing a re-download of weights every user shares is for
+    administrators (ADMIN_USER_IDS).
 
     Args:
         model_id: Internal model ID (e.g., "smollm-135m")
         force: Force re-download even if already cached
     """
+    if force:
+        require_admin(current_user)
     if model_id not in OPEN_SOURCE_MODELS:
         raise HTTPException(status_code=404, detail=f"Unknown model: {model_id}")
 
@@ -292,12 +295,13 @@ async def trigger_download(model_id: str, force: bool = False, current_user: Use
 @router.delete("/cache/{model_id}")
 async def delete_cached_model(model_id: str, current_user: User = Depends(get_current_user)):
     """
-    Delete a cached model from the HuggingFace volume.
-    Requires authentication.
+    Delete a cached model from the HuggingFace volume. The weights are shared by every user,
+    so only administrators (ADMIN_USER_IDS) may.
 
     Args:
         model_id: Internal model ID (e.g., "smollm-135m")
     """
+    require_admin(current_user)
     if model_id not in OPEN_SOURCE_MODELS:
         raise HTTPException(status_code=404, detail=f"Unknown model: {model_id}")
 
@@ -453,33 +457,8 @@ async def generate_stream(
     if body.model not in OPEN_SOURCE_MODELS:
         raise HTTPException(status_code=404, detail=f"Unknown model: {body.model}")
 
-    # Check credits (with model-size-based pricing)
-    prompt_token_estimate = len(body.prompt.split()) * 2
-    estimated_cost = calculate_inference_cost(
-        prompt_tokens=prompt_token_estimate,
-        generated_tokens=body.max_tokens,
-        model_id=body.model,
-    )
-    if not check_sufficient_balance(db, current_user.id, estimated_cost):
-        raise HTTPException(
-            status_code=402,
-            detail="Insufficient credits. Please add more credits to continue."
-        )
-
-    # Charge upfront based on estimated cost before streaming begins
-    try:
-        transaction = charge_inference(
-            db=db,
-            user_id=current_user.id,
-            prompt_tokens=prompt_token_estimate,
-            generated_tokens=body.max_tokens,
-            model_name=body.model,
-        )
-    except InsufficientBalanceError:
-        raise HTTPException(status_code=402, detail="Insufficient credits.")
-    except Exception:
-        logger.exception("Failed to charge credits before streaming")
-        raise HTTPException(status_code=500, detail="Failed to reserve credits for generation")
+    # Charged for max_tokens before streaming begins, with the pending row that refunds it if this process dies
+    charged_usd, hold_id = charge_up_front(db, current_user.id, body.model, body.prompt, body.max_tokens)
 
     generation_id = body.generation_id or new_generation_id()
 
@@ -501,7 +480,7 @@ async def generate_stream(
     return StreamingResponse(
         billed_generation_stream(
             chunks(), body.prompt, current_user.id, body.model,
-            charged_usd=-float(transaction.amount_usd), generation_id=generation_id,
+            charged_usd=charged_usd, generation_id=generation_id, hold_id=hold_id,
         ),
         media_type="text/event-stream; charset=utf-8",
         headers=SSE_HEADERS,

@@ -1,6 +1,6 @@
 /**
- * Settings page — account, credits, and UI preferences.
- * Tabbed interface with three separate views.
+ * Settings page — account, credits, transactions, stored runs, and UI preferences.
+ * Tabbed interface, one view per tab.
  */
 
 import { useState, useEffect, useCallback, useRef } from 'react'
@@ -19,6 +19,7 @@ import { usePurchaseCredits } from '../contexts/PurchaseCreditsContext'
 import { Dropdown } from '../components/common/Dropdown'
 import { Spinner } from '../components/common/Spinner'
 import { TransactionHistory } from '../components/payments/TransactionHistory'
+import { StoredRuns } from '../components/runs/StoredRuns'
 import { useAssistantPage } from '../hooks/useAssistantPage'
 import { settingsBridge, type SettingsTab } from '../components/assistant/pages/settings'
 
@@ -194,6 +195,7 @@ export default function SettingsPage() {
     { key: 'account', label: 'Account' },
     { key: 'credits', label: 'Credit Balance' },
     { key: 'transactions', label: 'Transactions' },
+    { key: 'storage', label: 'Storage' },
     { key: 'ui', label: 'UI Preferences' },
   ]
 
@@ -367,6 +369,9 @@ export default function SettingsPage() {
 
         {/* Transactions Tab */}
         {activeTab === 'transactions' && <TransactionHistory refresh={user.balance_usd} />}
+
+        {/* Storage Tab */}
+        {activeTab === 'storage' && <StoredRuns />}
 
         {/* UI Preferences Tab */}
         {activeTab === 'ui' && (

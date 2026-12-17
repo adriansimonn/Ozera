@@ -274,6 +274,10 @@ async def stop(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Stop a chat's running turn (its stream then ends with a done event, status stopped). Runs already started finish and are charged."""
+    """
+    Stop a chat's running turn (its stream then ends with a done event, status stopped). Runs
+    already started finish and are charged. A turn that died with its process is released: its
+    open hold is refunded and the chat is idle again.
+    """
     chat = _chat_or_404(db, current_user, chat_id)
-    return {"status": "stopping" if assistant.request_stop(chat.id) else "idle"}
+    return {"status": "stopping" if assistant.stop_turn(db, chat) else "idle"}

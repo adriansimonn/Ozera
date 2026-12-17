@@ -411,7 +411,7 @@ TOOLS: tuple[Tool, ...] = tuple(sorted((
         "A kept run read again by its run_id, free: a Probe Lab sweep (every probe type's best position and its test "
         "and control AUROC at every position), a Geometry Lab run (every hypothesis's fit at every position), an "
         "Attribution sweep (the gap, every head's estimate, the top layers and position cells) or a Model Diff run. "
-        "It also says whether the server still keeps the run (they're kept about three hours). Use it for a run "
+        "It also says until when the run is kept (runs are stored in the user's account for 30 days). Use it for a run "
         "on the user's screen (its page state gives the run_id) or one from earlier in the chat, before any charged rerun.",
         {"run_id": _string("The run's ID (sweep-…, geometry-…, attribution-… or diff-…)")},
         lambda a: f"Run · {a.get('run_id', '')}",
@@ -802,7 +802,7 @@ TOOLS: tuple[Tool, ...] = tuple(sorted((
         "save_probe", RUN,
         "Save one probe of a Probe Lab sweep to the user's saved probes (free), so score_probe, steer_probe, "
         "ablate_probe, compare_probe_sae and the Generate page can use it. run_id is the sweep's (train_probe's "
-        "result, or the Probe Lab's page state); sweeps are kept on the server for a few hours. It takes a sweep "
+        "result, or the Probe Lab's page state); sweeps are stored in the user's account for 30 days. It takes a sweep "
         "position, and the saved probe's layer is that position minus 1 (position 13 reads layer 12's output): "
         "when the user names a layer, say which of the two you took it as." + RUN_NOTE,
         {

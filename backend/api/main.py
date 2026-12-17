@@ -32,7 +32,8 @@ from inference.activation_store import TENSOR_NAMES, get_activation_store
 from services.inference_router import get_inference_router
 from services.custom_models import list_custom_model_names, resolve_model
 from services.model_specs import model_specs
-from services.job_reconciler import run_training_job_reconciler
+from services.blobstore import check_configured as check_blobstore
+from services.maintenance import run_maintenance
 from core.activation_limits import ActivationLimitError, check_fits_context
 from core.open_source import OPEN_SOURCE_MODELS
 from services.credit_service import (
@@ -62,7 +63,8 @@ from api.geometry import router as geometry_router
 from api.autointerp import router as autointerp_router
 from api.settings import router as settings_router
 from api.assistant import router as assistant_router
-from api.streaming import SSE_HEADERS, billed_generation_stream
+from api.runs import router as runs_router
+from api.streaming import SSE_HEADERS, billed_generation_stream, charge_up_front
 from services.generation_control import GENERATION_ID_PATTERN, new_generation_id, request_stop, stop_key
 from middleware.auth_middleware import get_current_user
 from middleware.rate_limit import limiter, rate_limit_exceeded_handler
@@ -80,14 +82,20 @@ if _app_env == "production":
     if _missing:
         raise RuntimeError(f"Missing required environment variables for production: {', '.join(_missing)}")
 
+# Where stored runs go must be configured before a run is charged, not found missing after
+check_blobstore()
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Settle training jobs whose worker never reported back (e.g. killed at its timeout)
-    reconciler = asyncio.create_task(run_training_job_reconciler())
+    # The periodic work, under a database lease (services/maintenance.py): refunds for streams
+    # and assistant turns cut off by a restart, expiry of stored runs, and the settling of jobs
+    # whose worker never reported back (e.g. killed at its timeout)
+    maintenance = asyncio.create_task(run_maintenance())
     try:
         yield
     finally:
-        reconciler.cancel()
+        maintenance.cancel()
 
 
 app = FastAPI(
@@ -171,6 +179,7 @@ app.include_router(geometry_router)
 app.include_router(autointerp_router)
 app.include_router(settings_router)
 app.include_router(assistant_router)
+app.include_router(runs_router)
 
 
 class GenerateRequest(BaseModel):
@@ -459,41 +468,15 @@ async def prepare_model(
         raise HTTPException(status_code=500, detail="Failed to prepare model")
 
 
-def _charge_before_streaming(db: Session, user_id: int, body: GenerateRequest):
+def _charge_before_streaming(db: Session, user_id: int, body: GenerateRequest) -> tuple[float, str]:
     """
     Charge a streaming generation for max_tokens before it starts (settled to the tokens it
     actually uses when the stream ends, see api/streaming.py).
 
     Returns:
-        (the transaction, the amount charged in USD)
+        (the amount charged in USD, the pending row that goes with it)
     """
-    prompt_token_estimate = len(body.prompt.split()) * 2  # Rough estimate
-    estimated_cost = calculate_inference_cost(
-        prompt_tokens=prompt_token_estimate,
-        generated_tokens=body.max_tokens,
-        model_id=body.model,
-    )
-    if not check_sufficient_balance(db, user_id, estimated_cost):
-        raise HTTPException(
-            status_code=402,
-            detail="Insufficient credits. Please add more credits to continue."
-        )
-
-    try:
-        transaction = charge_inference(
-            db=db,
-            user_id=user_id,
-            prompt_tokens=prompt_token_estimate,
-            generated_tokens=body.max_tokens,
-            model_name=body.model,
-        )
-    except InsufficientBalanceError:
-        raise HTTPException(status_code=402, detail="Insufficient credits.")
-    except Exception:
-        logger.exception("Failed to charge credits before streaming")
-        raise HTTPException(status_code=500, detail="Failed to reserve credits for generation")
-
-    return transaction, -float(transaction.amount_usd)
+    return charge_up_front(db, user_id, body.model, body.prompt, body.max_tokens)
 
 
 @app.post("/generate/stream")
@@ -516,7 +499,7 @@ async def generate_stream(
     """
     model = resolve_model(db, current_user.id, body.model)
     probe = await monitor_probe(db, current_user.id, body.probe_id, body.model) if body.probe_id is not None else None
-    _, charged_usd = _charge_before_streaming(db, current_user.id, body)
+    charged_usd, hold_id = _charge_before_streaming(db, current_user.id, body)
 
     generation_id = body.generation_id or new_generation_id()
     chunks = inference_router.generate_stream(
@@ -532,7 +515,7 @@ async def generate_stream(
     )
     return StreamingResponse(
         billed_generation_stream(
-            chunks, body.prompt, current_user.id, body.model, charged_usd, generation_id,
+            chunks, body.prompt, current_user.id, body.model, charged_usd, generation_id, hold_id=hold_id,
         ),
         media_type="text/event-stream; charset=utf-8",
         headers=SSE_HEADERS,
@@ -721,7 +704,7 @@ async def generate_with_activations_stream(
     model = resolve_model(db, current_user.id, body.model)
     await _check_visualizable(db, current_user.id, body)
     probe = await monitor_probe(db, current_user.id, body.probe_id, body.model) if body.probe_id is not None else None
-    _, charged_usd = _charge_before_streaming(db, current_user.id, body)
+    charged_usd, hold_id = _charge_before_streaming(db, current_user.id, body)
 
     generation_id = body.generation_id or new_generation_id()
     chunks = inference_router.generate_with_activations_stream(
@@ -745,7 +728,7 @@ async def generate_with_activations_stream(
     return StreamingResponse(
         billed_generation_stream(
             chunks, body.prompt, current_user.id, body.model, charged_usd, generation_id,
-            finalize=finalize,
+            finalize=finalize, hold_id=hold_id,
         ),
         media_type="text/event-stream; charset=utf-8",
         headers=SSE_HEADERS,

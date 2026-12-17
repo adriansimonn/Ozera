@@ -125,7 +125,12 @@ class _Result(BaseModel):
     texts_name: str
     seed: int
     cost: float
-    run_id: Optional[str] = Field(default=None, description="The run's ID while the server keeps it (a few hours), for the assistant to read it again by")
+    run_id: Optional[str] = Field(default=None, description="The run's ID in the user's stored runs, to read it again by")
+    stored: Optional[dict] = Field(
+        default=None,
+        description="Whether the run was kept in the user's account: {kept: true, run_id, bytes, expires_at}, or "
+                    "{kept: false, reason} (error, too_large); the run itself is returned either way",
+    )
 
 
 class LayersResponse(_Result):
@@ -256,4 +261,9 @@ class PatchResponse(BaseModel):
     all_positions: list[float]
     predictions: Predictions
     cost: float
-    run_id: Optional[str] = Field(default=None, description="The run's ID while the server keeps it (a few hours)")
+    run_id: Optional[str] = Field(default=None, description="The run's ID in the user's stored runs, to read it again by")
+    stored: Optional[dict] = Field(
+        default=None,
+        description="Whether the run was kept in the user's account: {kept: true, run_id, bytes, expires_at}, or "
+                    "{kept: false, reason} (error, too_large); the run itself is returned either way",
+    )

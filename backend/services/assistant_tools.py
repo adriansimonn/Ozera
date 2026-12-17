@@ -1158,17 +1158,19 @@ async def compare_geometry(db: Session, user: User, ctx: ToolContext, args: dict
 
     from api.geometry import compare_coords
     from core.tensor_codec import to_float32
-    from services import lab_runs
+    from services.runs import store
 
     run_id, other_id = (args.get("run_id") or "").strip(), (args.get("other_run_id") or "").strip()
     chip = f"Geometry · {run_id} vs {other_id}"
     runs = {}
     for rid in dict.fromkeys((run_id, other_id)):
-        kept = lab_runs.get(user.id, "geometry", rid)
-        if kept is None:
-            return ToolOutcome({"error": f"No kept run {rid!r}: runs are kept on the server for a few hours after they "
-                                         "run (run_geometry runs one again)"}, error=True, chip=chip)
-        runs[rid] = kept[0]
+        try:
+            runs[rid] = (await store.load(db, user.id, rid, kind="geometry")).doc
+        except store.RunGone as e:
+            gone = "has expired (runs are kept 30 days unless saved)" if e.code == "expired" else "can't be read any more"
+            return ToolOutcome({"error": f"Run {rid!r} {gone}: run_geometry runs one again"}, error=True, chip=chip)
+        except store.RunNotFound:
+            return ToolOutcome({"error": f"No stored Geometry Lab run {rid!r} among the user's runs (run_geometry runs one)"}, error=True, chip=chip)
     a, b = runs[run_id], runs[other_id]
     values = a["concept"]["values"]
     if values != b["concept"]["values"]:
@@ -1230,40 +1232,38 @@ RUN_KINDS = {"sweep": ("train_probe", "the Probe Lab"), "geometry": ("run_geomet
 
 
 async def get_run(db: Session, user: User, ctx: ToolContext, args: dict) -> ToolOutcome:
-    """A kept Probe Lab sweep, Geometry Lab run, Attribution sweep or Model Diff run, read again by its run_id (free)."""
-    from services import assistant_runs, lab_runs
+    """A stored Probe Lab sweep, Geometry Lab run, Attribution sweep or Model Diff run, read again by its run_id (free)."""
+    from services import assistant_runs
+    from services.runs import store
 
     run_id = (args.get("run_id") or "").strip()
-    kind = lab_runs.kind_of(run_id)
     chip = f"Run · {run_id}"
-    if kind is None:
-        return ToolOutcome({"error": "A run_id starts with sweep-, geometry-, attribution- or diff- (a run's result or its page's state gives it)"},
-                           error=True, chip=chip)
-    kept = lab_runs.get(user.id, kind, run_id)
-    tool_name, page = RUN_KINDS[kind]
-    if kept is None:
+    if not run_id:
+        return ToolOutcome({"error": "Give a run_id (a run's result or its page's state gives it)"}, error=True, chip=chip)
+    try:
+        kept = await store.load(db, user.id, run_id)
+    except store.RunGone as e:
+        tool_name, page = RUN_KINDS.get(e.info.get("kind"), ("the run", "its page"))
+        record = {k: e.info.get(k) for k in ("kind", "title", "model", "summary", "created_at", "expires_at")}
+        return ToolOutcome({
+            "kept": False, "record": record,
+            "error": f"This run's result is gone: {'it expired (runs are kept 30 days unless saved)' if e.code == 'expired' else 'its stored parts are missing'}. "
+                     f"record is what is left of it; tools that take a run_id need it run again ({tool_name})",
+        }, error=True, chip=chip)
+    except store.RunNotFound:
         return ToolOutcome({
             "kept": False,
-            "error": f"This run isn't kept on the server any more: runs are kept for about three hours, and a restart drops them. "
-                     f"{page} may still show it, and then its page state has its numbers; tools that take a run_id need it run "
-                     f"again ({tool_name})",
+            "error": "No run with that run_id among the user's stored runs: it was deleted, or the ID is wrong. Its page may still "
+                     "show it, and then the page state has its numbers; tools that take a run_id need it run again",
         }, error=True, chip=chip)
-    run, _ = kept
-    age = lab_runs.age_seconds(user.id, kind, run_id) or 0.0
+    run, kind, view = kept.doc, kept.info.get("kind"), kept.info.get("view")
     if kind == "sweep":
-        from api.schemas.probes import ProbeRunResponse
-
-        summary = assistant_runs._sweep_summary(ProbeRunResponse.model_validate(run).model_dump(mode="json"))
+        summary = assistant_runs._sweep_summary(run)
     elif kind == "geometry":
-        from api.schemas.geometry import GeometryRunResponse
-
-        summary = assistant_runs._geometry_summary(GeometryRunResponse.model_validate(run).model_dump(mode="json"))
+        summary = assistant_runs._geometry_summary(run)
     elif kind == "attribution":
-        from api.schemas.attribution import SweepResponse
-
-        summary = assistant_runs._attribution_summary(SweepResponse.model_validate({**run, "run_id": run_id}).model_dump(mode="json"), every_head=True)
-    else:
-        view = run.get("view")
+        summary = assistant_runs._attribution_summary({**run, "run_id": run_id}, every_head=True)
+    elif kind == "diff":
         if view == "layers":
             summary = assistant_runs._diff_layers_summary(run)
         elif view == "directions":
@@ -1271,7 +1271,13 @@ async def get_run(db: Session, user: User, ctx: ToolContext, args: dict) -> Tool
         else:
             summary = assistant_runs._diff_patch_summary(run)
         summary = {"view": view, **summary}
-    summary = {**summary, "run_id": run_id, "kept": True, "kept_for_about_minutes": max(0, round((lab_runs.TTL_SECONDS - age) / 60))}
+    else:
+        return ToolOutcome({"error": f"get_run doesn't read {kind} runs yet"}, error=True, chip=chip)
+    if kept.kept:
+        summary = {**summary, "run_id": run_id, "kept": True, "kept_until": kept.info.get("expires_at")}
+    else:
+        # It couldn't be stored: it is only in the server's memory, for a few hours
+        summary = {**summary, "run_id": run_id, "kept": False, "note": "This run couldn't be stored; it can be read again for a few hours only"}
     return ToolOutcome(summary, chip=chip)
 
 

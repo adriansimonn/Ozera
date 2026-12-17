@@ -51,7 +51,9 @@ from db import get_db
 from middleware.auth_middleware import get_current_user, get_optional_current_user
 from middleware.rate_limit import limiter
 from models.database import TransactionType, User
-from services import lab_runs, tokenization
+from services import tokenization
+from services.runs import kinds as run_kinds
+from services.runs import store as run_store
 from services.credit_service import (
     InsufficientBalanceError,
     calculate_attribution_cost,
@@ -346,15 +348,12 @@ async def run_sweep_for(db: Session, current_user: User, body: SweepRequest) -> 
         "seed": body.pairs.seed,
         "cost": cost,
     }
-    # Kept for a while so the assistant can verify and ablate what it found (services/lab_runs.py);
-    # without the attention patterns, which only the page shows
-    kept = {**out, "attention": None}
-    # The kept copy carries its own ID (verify and ablate report the sweep they read by it)
-    out["run_id"] = kept["run_id"] = lab_runs.keep(current_user.id, "attribution", kept, pairs=body.pairs.model_dump())
     out["attention"] = None if attention is None else {
         "pairs": attention["pairs"],
         "patterns": [base64.b64encode(pattern["data"]).decode("ascii") for pattern in attention["patterns"]],
     }
+    # Kept in the user's account whole (attention patterns included), with its pairs and the model's version
+    await run_store.record(db, current_user.id, "attribution", body, out, models=[run_kinds.model_entry("model", model)], cost=cost)
     return out
 
 
