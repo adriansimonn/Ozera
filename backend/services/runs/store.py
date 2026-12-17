@@ -1053,9 +1053,9 @@ def finalize_generation(
             db, user_id, charged_usd, actual,
             description or f"Inference ({model}) settled: {prompt_tokens} input + {generated_tokens} output tokens",
         )
-        cost = float(charged_usd) - refunded
+        cost = round(float(charged_usd) - refunded, 4)
     else:
-        cost = float(cost_usd or 0)
+        cost = round(float(cost_usd or 0), 4)
 
     attention = sum(size for name, size in sizes.items() if codec.attention_layer(name) is not None)
     days = attention_days(cost, total - attention, attention)

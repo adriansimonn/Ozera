@@ -69,6 +69,11 @@ class Kept:
     # Why a capture that was made isn't in the store: "error", "too_large"
     reason: Optional[str] = None
 
+    @property
+    def held(self) -> bool:
+        """The capture isn't in the store but is in this process's memory: readable by its ID for a few hours."""
+        return self.captured and self.outcome is None
+
 
 def plan(model, body: Any) -> dict:
     """

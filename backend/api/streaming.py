@@ -293,7 +293,7 @@ async def _consume(
         if capture is not None:
             # The ID its views are read by: its run when it was kept, and for a few hours this
             # process's memory when it couldn't be
-            readable = stored is not None and (stored["kept"] or kept.captured)
+            readable = stored is not None and (stored["kept"] or kept.held)
             done["activation_id"] = capture.run_id if readable else None
             if stored is not None:
                 done["stored"] = stored
@@ -322,6 +322,8 @@ async def _finalize_or_keep_charge(
         logger.warning("Generation %s of user %s had already been settled as interrupted", job.run_id, job.user_id)
         return charged_usd - actual_usd, {"kept": True, "run_id": job.run_id}
     logger.warning("Generation %s of user %s had already been refunded as interrupted", job.run_id, job.user_id)
+    # Its row is gone or failed: what was written for it goes too
+    _in_background(store.delete_prefix(job.user_id, job.run_id))
     return charged_usd, {"kept": False, "reason": "error"}
 
 

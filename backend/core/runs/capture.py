@@ -36,8 +36,9 @@ FLOW_DIMS = 10
 # Layers are packed side by side: zlib releases the GIL, and one thread took 5.6 s for the
 # largest capture (STORAGE_PLAN.md, Phase 0)
 PACK_THREADS = 8
-# 37 parts of 3 MiB, eight at a time, took about 3 s from a Modal container
-UPLOAD_THREADS = 8
+# Parts go up side by side: a write takes about a second whatever its size, so eight at a time
+# took 4 to 5 s for a 30-layer model's 31 parts (measured on an L4, 2026-12-16)
+UPLOAD_THREADS = 32
 UPLOAD_ATTEMPTS = 3
 UPLOAD_TIMEOUT_SECONDS = 60
 
@@ -264,7 +265,7 @@ def deliver(parts: dict[str, bytes], capture: dict) -> dict:
     targets = capture.get("parts") or {}
     if capture.get("sink") == "put" and all(name in targets for name in parts):
         try:
-            with ThreadPoolExecutor(max_workers=UPLOAD_THREADS) as pool:
+            with ThreadPoolExecutor(max_workers=min(UPLOAD_THREADS, len(parts))) as pool:
                 writes = [pool.submit(_put, targets[name]["url"], targets[name]["headers"], data) for name, data in parts.items()]
                 for write in writes:
                     write.result()

@@ -627,6 +627,41 @@ def test_a_worker_whose_write_fails_returns_the_capture_and_the_backend_keeps_it
     assert _row(gen, activation_id).status == "stored" and _get(gen, f"/activations/{activation_id}/summary")["num_layers"] == 6
 
 
+def test_a_stream_the_sweeper_took_for_dead_is_not_settled_again(gen):
+    import api.streaming as streaming
+    import services.modal_inference as mi
+    from services import maintenance
+    from services.custom_models import resolve_model
+    from services.runs import captures, store
+
+    body = gen.main.GenerateRequest(prompt=PROMPT, model="nano", max_tokens=5, temperature=0.0)
+    plan = captures.plan(resolve_model(gen.db, gen.users[0], "nano"), body)
+    charged, run_id = streaming.charge_up_front(gen.db, gen.users[0], "nano", PROMPT, 2000, capture=plan)
+    job = asyncio.run(captures.job(gen.users[0], run_id, "nano", plan, 6))
+    # Its heartbeat stalls, and the sweeper refunds it (the worker has recorded nothing yet)
+    gen.monkeypatch.setattr(store, "STREAM_HEARTBEAT_SECONDS", 3600)
+    assert asyncio.run(maintenance.recover_streams(datetime.utcnow() + timedelta(seconds=121))) == 1 and _balance(gen) == Decimal("10")
+
+    raw = mi._InferenceWorker.__dict__["generate_with_activations"]._get_raw_f()
+
+    async def chunks():
+        yield "text"
+        yield raw(gen.worker, model_id="nano", prompt=PROMPT, max_tokens=5, temperature=0.0, capture=job.spec)
+
+    async def stream() -> list[dict]:
+        events = []
+        async for event in streaming.billed_generation_stream(chunks(), PROMPT, gen.users[0], "nano", charged, "gen-1", hold_id=run_id, capture=job):
+            events.append(json.loads(event.decode()[len("data: "):]))
+        # The cleanup it leaves running
+        await asyncio.gather(*streaming._background_tasks, return_exceptions=True)
+        return events
+
+    done = asyncio.run(stream())[-1]
+    # Then it ends after all: nothing more is charged, and it names no generation, since none can be read
+    assert done["type"] == "done" and done["charged_usd"] == 0 and done["activation_id"] is None and done["stored"] == {"kept": False, "reason": "error"}
+    assert _balance(gen) == Decimal("10") and _row(gen, run_id).status == "failed" and not gen.blobs.objects
+
+
 def test_a_stream_that_fails_is_refunded_and_leaves_nothing(gen, monkeypatch):
     from models.database import Run
 

@@ -700,7 +700,8 @@ async def generate_with_activations_for(db: Session, current_user: User, body: G
         if kept.outcome is not None and done is None:
             await run_store.delete_prefix(user_id, run_id)
         result['charged'] = True
-        result['activation_id'] = run_id if stored is not None and (stored["kept"] or kept.captured) else None
+        # The ID its views are read by: its run when it was kept, this process's memory when it couldn't be
+        result['activation_id'] = run_id if stored is not None and (stored["kept"] or kept.held) else None
         if stored is not None:
             result['stored'] = stored
 
