@@ -32,6 +32,8 @@ MAX_BYTES = 50_000_000_000
 # A trained model's file: its parameters as float32 (nano 12,417,216; mini 51,213,824)
 NANO_BYTES = 49_668_864
 MINI_BYTES = 204_855_296
+# How long an unsaved run is kept
+RECENT_DAYS = 30
 
 
 def upgrade() -> None:
@@ -83,6 +85,18 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    # The code before this can't save a run: saved ones go back among the unsaved, kept for the
+    # rest of their 30 days and at least a day, so that none is left that never expires
+    op.execute("""
+        UPDATE storage_usage s SET recent_bytes = recent_bytes + COALESCE((
+            SELECT SUM(r.bytes) FROM runs r WHERE r.user_id = s.user_id AND r.pinned AND r.status = 'stored'
+        ), 0)
+    """)
+    op.execute(f"""
+        UPDATE runs SET pinned = false, expires_at = COALESCE(
+            expires_at, GREATEST(created_at + interval '{RECENT_DAYS} days', (now() AT TIME ZONE 'utc') + interval '1 day')
+        ) WHERE pinned
+    """)
     op.execute("""
         UPDATE storage_usage SET counted_bytes = 0, chat_bytes = 0, probe_bytes = 0, model_bytes = 0, sae_bytes = 0, dataset_bytes = 0,
             saved_items = 0
