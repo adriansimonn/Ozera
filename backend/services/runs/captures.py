@@ -361,12 +361,15 @@ async def open(db: Session, user_id: int, activation_id: str) -> Capture:
     """
     activation_id = (activation_id or "").strip()
     held = cache.get(user_id, activation_id)
-    if held is not None and held.kind != "generation":
+    # A text-only generation has no capture
+    if held is not None and (held.kind != "generation" or held.view == kinds.TEXT):
         raise store.RunNotFound()
     if held is not None and not held.kept:
         return Capture(activation_id, held.info, held.doc["core"], held.inputs or {}, held=held.doc["parts"])
 
     row = store._check_readable(store._row(db, user_id, activation_id), "generation")
+    if row.view == kinds.TEXT:
+        raise store.RunNotFound()
     info, inputs, store_name = store.info(row), row.inputs or {}, row.store
     parts = store._part_entries(row.parts)
     store._end_read(db)

@@ -57,6 +57,11 @@ class CircuitProgress(BaseModel):
 
 class CircuitJobInfo(BaseModel):
     job_id: str
+    graph: Optional[Literal["stored", "volume", "expired", "deleted"]] = Field(
+        default=None,
+        description="Where a completed job's graph is: a stored run under the job's ID (GET /runs/{job_id}), still to be moved there, "
+                    "expired (kept 30 days unless saved), or deleted",
+    )
     model: str
     transcoders: str
     transcoders_name: str
@@ -76,6 +81,7 @@ class CircuitJobInfo(BaseModel):
 
 class CircuitJobList(BaseModel):
     jobs: list[CircuitJobInfo]
+    total: int = Field(default=0, description="How many jobs the user has, in all")
 
 
 class InterveneRequest(BaseModel):
@@ -127,3 +133,8 @@ class InterveneResponse(BaseModel):
     seed: int
     seconds: float
     cost: float
+    run_id: Optional[str] = Field(default=None, description="Its ID in the user's stored runs")
+    stored: Optional[dict] = Field(
+        default=None,
+        description="Whether it was kept in the user's account: {kept: true, run_id, bytes, expires_at, saved}, or {kept: false, reason}",
+    )

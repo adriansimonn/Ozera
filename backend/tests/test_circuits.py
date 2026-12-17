@@ -340,8 +340,9 @@ def stored_graph(job_id: str, model_id: str, set_id: str, prompt: str, target) -
 class FakeWorker:
     """The circuits worker's calls as the backend makes them: jobs end when `finish` says so."""
 
-    def __init__(self):
-        self.files: dict[str, bytes] = {}
+    def __init__(self, volume=None):
+        # The SAE volume the jobs write their graphs to (tests/conftest.py's stand-in), by its own paths
+        self.volume = volume
         self.calls: dict[str, dict] = {}
         self.interventions: list[dict] = []
         self.fail_spawn = False
@@ -384,20 +385,22 @@ class FakeWorker:
         if error:
             call["outcome"] = Outcome("failed", error, seconds)
             return
+        from services import atlas_store
+
         graph = stored_graph(call["job_id"], *call["args"])
-        self.files[graph_path(call["job_id"])] = json.dumps(graph).encode()
+        self.volume.files[atlas_store.volume_path(graph_path(call["job_id"]))] = json.dumps(graph).encode()
         call["outcome"] = Outcome("completed", None, seconds, graphs.summary(graph))
 
 
 @pytest.fixture()
-def api(monkeypatch):
+def api(monkeypatch, sae_volume):
     from sqlalchemy import create_engine
     from sqlalchemy.orm import sessionmaker
     from sqlalchemy.pool import StaticPool
 
     import api.circuits
     from models.database import Base, CreditBalance, User
-    from services import assistant_runs, atlas_store, circuit_jobs, credit_service
+    from services import assistant_runs, circuit_jobs, credit_service
 
     engine = create_engine("sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False})
     Base.metadata.create_all(engine)
@@ -406,7 +409,7 @@ def api(monkeypatch):
     # SQLite has no row locks (Postgres's FOR UPDATE and lock_timeout)
     monkeypatch.setattr(credit_service, "get_credit_balance_for_update",
                         lambda db, user_id: db.query(CreditBalance).filter(CreditBalance.user_id == user_id).first())
-    worker = FakeWorker()
+    worker = FakeWorker(sae_volume)
     monkeypatch.setattr(api.circuits, "_get_circuit_worker", lambda model_id: worker)
     monkeypatch.setattr(circuit_jobs, "_worker", lambda model_id: worker)
 
@@ -416,14 +419,8 @@ def api(monkeypatch):
     async def progress(job_id):
         return {"stage": "Tracing", "fraction": 0.5}
 
-    async def read_bytes(path):
-        if path not in worker.files:
-            raise FileNotFoundError(path)
-        return worker.files[path]
-
     monkeypatch.setattr(circuit_jobs, "call_outcome", call_outcome)
     monkeypatch.setattr(circuit_jobs, "progress", progress)
-    monkeypatch.setattr(atlas_store, "read_bytes", read_bytes)
     db = Session()
     users = [User(email="circuits@example.com", is_active=True), User(email="other@example.com", is_active=True)]
     db.add_all(users)

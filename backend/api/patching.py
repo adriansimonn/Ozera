@@ -25,6 +25,8 @@ from services.custom_models import list_custom_model_names, resolve_model
 from services.model_specs import BASE_MODEL_CONFIGS, model_specs
 from models.database import User
 from db import get_db
+from services.runs import kinds as run_kinds
+from services.runs import store as run_store
 from services.credit_service import (
     estimate_patching_cost,
     charge_patching,
@@ -192,7 +194,7 @@ async def run_patching_experiment(
         target_tokens = len(result.get('baseline_tokens', []))
         generated_tokens = len(result.get('patched_tokens', [])) - target_tokens
 
-        charge_patching(
+        charged = charge_patching(
             db=db,
             user_id=current_user.id,
             source_tokens=source_tokens,
@@ -203,7 +205,7 @@ async def run_patching_experiment(
         )
 
         # Convert Modal result to response
-        return _convert_modal_result_to_response(result, request.patches)
+        response = _convert_modal_result_to_response(result, request.patches)
 
     except InsufficientBalanceError:
         raise HTTPException(status_code=402, detail="Insufficient credits.")
@@ -216,6 +218,14 @@ async def run_patching_experiment(
         raise
     except Exception:
         raise HTTPException(status_code=500, detail="Patching experiment failed")
+
+    # Kept in the user's account, with its prompts and patches and the model's version
+    out = response.model_dump(mode="json")
+    await run_store.record(
+        db, current_user.id, "continuation", request, out, models=[run_kinds.model_entry("model", model)], cost=-float(charged.amount_usd),
+    )
+    response.run_id, response.stored = out["run_id"], out["stored"]
+    return response
 
 
 def _convert_result_to_response(result, patches: list[PatchSpec]) -> PatchingResult:

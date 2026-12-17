@@ -5,9 +5,9 @@ update of the task's row in maintenance_tasks makes it the holder. Every task is
 repeat (its steps are conditional updates), so a lease that runs out mid-task costs nothing.
 
 | Task | Every | Does |
-| recover | 60 s | Settles or refunds generations whose process died; frees assistant turns whose process died |
+| recover | 60 s | Settles (and keeps) or refunds generations whose process died; frees assistant turns whose process died |
 | finish | 5 min | Finishes expiries and deletions left marked |
-| expire | 10 min | Expires runs and captures' attention, purges old records, and settles jobs whose worker never reported back |
+| expire | 10 min | Expires runs and captures' attention, purges old records, settles jobs whose worker never reported back, and moves circuit graphs into the run store |
 | recount | daily | Sets each user's storage counters from their rows |
 | audit | weekly | Compares the blob store's objects with the rows |
 
@@ -141,17 +141,26 @@ async def _stored_outcome(stream: store.StaleStream) -> Optional[dict]:
     return outcome
 
 
+async def _text_outcome(stream: store.StaleStream) -> Optional[dict]:
+    """What a dead text-only stream's worker recorded (its text and token counts), or None. Raises when Modal can't be reached."""
+    outcome = await outcomes.read(stream.id)
+    if not isinstance(outcome, dict) or outcome.get("kind") != "text" or outcome.get("prompt_tokens") is None:
+        return None
+    return outcome
+
+
 async def recover_streams(now: Optional[datetime] = None) -> int:
     """
     Settle generations whose process died: a pending row whose time passed is taken with one
     conditional update (a stream that is alive keeps pushing its row's time forward and is
     never taken), and in the same transaction either
 
-    - its worker finished and wrote the capture (it left an outcome): the row becomes the
-      stored run and the up-front charge is settled to the tokens used, so the user is charged
-      for the generation and finds it in their account; or
-    - the up-front charge is given back in full (a text-only stream, or one whose worker left
-      nothing: Ozera absorbs the GPU time, as it does for failed requests).
+    - its worker finished (it left an outcome: a capture's parts written to the store, or a
+      text-only generation's text): the row becomes the stored run and the up-front charge is
+      settled to the tokens used, so the user is charged for the generation and finds it in
+      their account; or
+    - the up-front charge is given back in full (its worker left nothing: Ozera absorbs the
+      GPU time, as it does for failed requests).
 
     A request that is charged only when it succeeds (no up-front charge) is just removed.
     Returns how many were recovered.
@@ -167,30 +176,38 @@ async def recover_streams(now: Optional[datetime] = None) -> int:
         for stream in stale:
             try:
                 outcome = None
-                if stream.capture and stream.hold_usd:
+                recorded = (stream.capture or stream.text) and stream.hold_usd
+                if recorded:
                     try:
-                        outcome = await _stored_outcome(stream)
+                        outcome = await (_stored_outcome(stream) if stream.capture else _text_outcome(stream))
                     except Exception:
                         if now - stream.since < OUTCOME_RETRY:
                             logger.warning("Couldn't read the outcome of the interrupted stream %s; trying again later", stream.id, exc_info=True)
                             continue
                         logger.exception("Couldn't read the outcome of the interrupted stream %s; refunding it", stream.id)
 
+                done = None
                 if outcome is not None:
-                    done = store.finalize_generation(
-                        db, stream.id, outcome, charged_usd=stream.hold_usd, now=now, stale=True,
-                        description=(
-                            f"Inference ({stream.model}) settled after an interruption: "
-                            f"{int(outcome.get('prompt_tokens') or 0)} input + {int(outcome.get('generated_tokens') or 0)} output tokens"
-                        ),
+                    description = (
+                        f"Inference ({stream.model}) settled after an interruption: "
+                        f"{int(outcome.get('prompt_tokens') or 0)} input + {int(outcome.get('generated_tokens') or 0)} output tokens"
                     )
+                    if stream.capture:
+                        done = store.finalize_generation(db, stream.id, outcome, charged_usd=stream.hold_usd, now=now, stale=True, description=description)
+                    else:
+                        inputs = db.query(Run.inputs).filter(Run.id == stream.id).scalar()
+                        db.commit()
+                        # A text too large for its row is written before the row says so
+                        packed = await store.pack_text(stream.user_id, stream.id, store.text_document(inputs, stream.model, outcome))
+                        done = store.finalize_text(db, stream.id, packed, charged_usd=stream.hold_usd, now=now, stale=True, description=description)
                     if done is None:
+                        # The stream was alive after all and settled itself meanwhile
                         db.rollback()
                         continue
                     db.commit()
                     recovered += 1
                     logger.warning(
-                        "Settled the interrupted stream %s of user %s to $%.4f and kept its capture", stream.id, stream.user_id, done["cost"],
+                        "Settled the interrupted stream %s of user %s to $%.4f and kept it", stream.id, stream.user_id, done["cost"],
                     )
                 else:
                     if not store.fail_stream(db, stream.id, now):
@@ -207,7 +224,7 @@ async def recover_streams(now: Optional[datetime] = None) -> int:
                     if stream.capture:
                         # Whatever its worker wrote before the row failed
                         await store.delete_prefix(stream.user_id, stream.id)
-                if stream.capture:
+                if recorded:
                     await outcomes.forget(stream.id)
             except Exception:
                 db.rollback()

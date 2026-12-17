@@ -77,7 +77,8 @@ class ToolOutcome:
     """
     What a tool gives back: its result for Claude, and for the panel a chip and maybe a UI
     action. A run also gives the page its full result ({"page", "data"}, opened there) and what
-    its service charged.
+    its service charged. A run that was kept in the user's account is named on its chip
+    (run_id and the page it opens on), so the chip opens it after a reload and on a later day.
     """
 
     content: Any
@@ -496,6 +497,28 @@ def _result_block(tool_use_id: str, outcome: ToolOutcome) -> dict:
     return block
 
 
+def kept_run(result: Optional[dict]) -> Optional[dict]:
+    """
+    The stored run a tool's result is, {"id", "page"}, when it was kept in the user's account:
+    the run's own response says so (`stored.kept`, with its run_id), wherever the result holds
+    it. None for a result that is no stored run, or one that couldn't be kept.
+    """
+    if not isinstance(result, dict) or not result.get("page"):
+        return None
+    data = result.get("data") if isinstance(result.get("data"), dict) else {}
+    for doc in (data.get("run"), data.get("response"), data.get("result"), data):
+        if not isinstance(doc, dict):
+            continue
+        stored = doc.get("stored")
+        if isinstance(stored, dict) and stored.get("kept") and (stored.get("run_id") or doc.get("run_id")):
+            return {"id": stored.get("run_id") or doc["run_id"], "page": result["page"]}
+    # A circuit graph's run is its job's, once the graph is stored
+    job = data.get("job")
+    if isinstance(job, dict) and job.get("graph") == "stored" and job.get("job_id"):
+        return {"id": job["job_id"], "page": result["page"]}
+    return None
+
+
 def _finish_chip(chip: dict, outcome: ToolOutcome, emit: Emit) -> dict:
     """A tool call's chip once it has run (emitted, with its UI action and result for the page)."""
     if outcome.chip:
@@ -504,6 +527,9 @@ def _finish_chip(chip: dict, outcome: ToolOutcome, emit: Emit) -> dict:
     chip["status"] = "error" if outcome.error else "done"
     if outcome.charged is not None:
         chip["charged"] = round(outcome.charged, 4)
+    run = kept_run(outcome.result) if not outcome.error else None
+    if run is not None:
+        chip["run_id"], chip["run_page"] = run["id"], run["page"]
     emit({"type": "tool", **chip})
     if outcome.ui is not None and not outcome.error:
         emit({"type": "ui", "action": outcome.ui})

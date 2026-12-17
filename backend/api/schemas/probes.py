@@ -247,6 +247,7 @@ class ScoreProbeRequest(BaseModel):
     texts: list[str] = Field(..., min_length=1, max_length=MAX_SCORE_TEXTS)
     probe_id: Optional[int] = None
     probe: Optional[InlineProbe] = None
+    parent_run_id: Optional[str] = Field(default=None, max_length=64, description="The stored run this follows (its run_id): kept with it, and refused if that run's custom model has changed")
 
     @field_validator("texts")
     @classmethod
@@ -271,6 +272,11 @@ class ScoreProbeResponse(BaseModel):
     pooling: Pooling
     results: list[TextScores]
     cost: float
+    run_id: Optional[str] = Field(default=None, description="Its ID in the user's stored runs")
+    stored: Optional[dict] = Field(
+        default=None,
+        description="Whether it was kept in the user's account: {kept: true, run_id, bytes, expires_at, saved}, or {kept: false, reason}",
+    )
 
 
 # Causal validation: steering and directional ablation
@@ -280,6 +286,7 @@ class _ProbeChoice(BaseModel):
     model: Optional[str] = Field(default=None, description="Required with an inline probe; a saved probe has its own")
     probe_id: Optional[int] = None
     probe: Optional[InlineProbe] = None
+    parent_run_id: Optional[str] = Field(default=None, max_length=64, description="The stored run this follows (its run_id): kept with it, and refused if that run's custom model has changed")
 
 
 class SteerProbeRequest(_ProbeChoice):
@@ -361,6 +368,11 @@ class SteerProbeResponse(BaseModel):
     generations: list[SteeredGeneration]
     controls: list[ControlGeneration] = Field(default_factory=list, description="The same strengths along random control directions")
     cost: float
+    run_id: Optional[str] = Field(default=None, description="Its ID in the user's stored runs")
+    stored: Optional[dict] = Field(
+        default=None,
+        description="Whether it was kept in the user's account: {kept: true, run_id, bytes, expires_at, saved}, or {kept: false, reason}",
+    )
 
 
 class AblateProbeRequest(_ProbeChoice):
@@ -405,6 +417,11 @@ class AblateProbeResponse(BaseModel):
     curves: dict[str, list[Optional[float]]]
     behaviour: dict[Literal["probe", "control"], AblationBehaviour]
     cost: float
+    run_id: Optional[str] = Field(default=None, description="Its ID in the user's stored runs")
+    stored: Optional[dict] = Field(
+        default=None,
+        description="Whether it was kept in the user's account: {kept: true, run_id, bytes, expires_at, saved}, or {kept: false, reason}",
+    )
 
 
 # Generalization matrices
@@ -433,6 +450,7 @@ class GeneralizeRequest(BaseModel):
     read_span: ReadSpan = "text"
     test_fraction: float = Field(default=0.3, ge=0.1, le=0.5)
     seed: int = Field(default=0, ge=0, le=2**31 - 1)
+    parent_run_id: Optional[str] = Field(default=None, max_length=64, description="The stored run this follows (its run_id): kept with it, and refused if that run's custom model has changed")
 
 
 class MatrixDatasetSize(BaseModel):
@@ -484,6 +502,11 @@ class GeneralizeResponse(BaseModel):
     overlap: list[list[int]]
     total_tokens: int
     cost: float
+    run_id: Optional[str] = Field(default=None, description="Its ID in the user's stored runs")
+    stored: Optional[dict] = Field(
+        default=None,
+        description="Whether it was kept in the user's account: {kept: true, run_id, bytes, expires_at, saved}, or {kept: false, reason}",
+    )
 
 
 # SAE features
@@ -598,6 +621,11 @@ class SaeProbeResponse(BaseModel):
     examples: list[ProbeExample] = Field(..., description="The examples features' top_example refers to")
     total_tokens: int
     cost: float
+    run_id: Optional[str] = Field(default=None, description="Its ID in the user's stored runs")
+    stored: Optional[dict] = Field(
+        default=None,
+        description="Whether it was kept in the user's account: {kept: true, run_id, bytes, expires_at, saved}, or {kept: false, reason}",
+    )
 
 
 EstimateProbesRequest.model_rebuild()

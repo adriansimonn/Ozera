@@ -3,9 +3,10 @@ Circuit Tracing jobs (an attribution graph of one prompt): submitting one to the
 worker, and settling it once its call ends.
 
 A job is charged its estimate when submitted. When its call ends, it's marked completed (its
-graph is then on the SAE volume, and its summary on its row), or failed and refunded all but the
-GPU time it used (Modal bills that either way). The job's endpoint settles it when it's polled,
-and the reconciler settles any nobody polls.
+summary on its row, and its graph moved from the SAE volume into the run store as the run whose
+ID is the job's: services/circuit_graphs.py), or failed and refunded all but the GPU time it
+used (Modal bills that either way). The job's endpoint settles it when it's polled, and the
+reconciler settles any nobody polls and moves any graph that is still on the volume.
 """
 
 import logging
@@ -182,8 +183,11 @@ async def refresh(db: Session, job: CircuitJob) -> CircuitJob:
                 finish(db, job.job_id, Outcome("failed", "The job was never started", seconds=0.0))
         else:
             outcome = await call_outcome(job.modal_call_id)
-            if outcome is not None:
-                finish(db, job.job_id, outcome)
+            if outcome is not None and finish(db, job.job_id, outcome) and outcome.status == "completed":
+                from services import circuit_graphs
+
+                # Its graph becomes a stored run (never raises: the reconciler moves it otherwise)
+                await circuit_graphs.move(db, job.job_id)
     except Exception:
         logger.exception("Failed to check circuit job %s", job.job_id)
         db.rollback()
@@ -204,7 +208,13 @@ async def progress(job_id: str) -> Optional[dict]:
 
 
 async def reconcile_circuit_jobs() -> None:
-    """Settle every unfinished circuit job whose call has ended (for jobs nobody polls)."""
+    """
+    Settle every unfinished circuit job whose call has ended (for jobs nobody polls), then move
+    into the run store the graph of every completed job that is still on the volume: those
+    built before graphs were stored runs, and any whose move failed when it settled.
+    """
+    from services import circuit_graphs
+
     db = SessionLocal()
     try:
         jobs = db.query(CircuitJob).filter(CircuitJob.status.in_(ACTIVE)).all()
@@ -213,5 +223,9 @@ async def reconcile_circuit_jobs() -> None:
             job = await refresh(db, job)
             if job.status != before:
                 logger.warning("Reconciled circuit job %s: %s (%s)", job.job_id, job.status, job.error_message)
+        db.commit()
+        moved = await circuit_graphs.move_pending(db)
+        if moved:
+            logger.info("Moved %d circuit graphs into the run store", moved)
     finally:
         db.close()

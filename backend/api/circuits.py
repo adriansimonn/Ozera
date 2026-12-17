@@ -11,7 +11,7 @@ import json
 import logging
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from sqlalchemy.orm import Session
 
 from api.schemas.circuits import (
@@ -34,13 +34,17 @@ from core.circuits.budget import (
     estimate_trace_seconds,
 )
 from core.circuits.registry import TRANSCODERS, TranscoderSet, transcoder_set
-from core.circuits.store import graph_path, is_job_id
+from core.circuits.store import is_job_id
 from core.open_source import OPEN_SOURCE_MODELS, get_gpu_tier
 from db import get_db
 from middleware.auth_middleware import get_current_user
 from middleware.rate_limit import limiter
 from models.database import CircuitJob, TransactionType, User
-from services import atlas_store, circuit_jobs
+from api.runs import parent_of
+from services import circuit_graphs, circuit_jobs
+from services.custom_models import ModelRef
+from services.runs import kinds as run_kinds
+from services.runs import store as run_store
 from services.credit_service import InsufficientBalanceError, calculate_circuit_cost, charge_flat, check_sufficient_balance
 
 logger = logging.getLogger(__name__)
@@ -128,9 +132,10 @@ async def estimate_trace_for(current_user: User, body: TraceRequest) -> dict:
     }
 
 
-async def _job_info(job: CircuitJob) -> dict:
+async def _job_info(job: CircuitJob, db: Optional[Session] = None) -> dict:
     transcoders = transcoder_set(job.model_id, job.transcoders)
     return {
+        "graph": circuit_graphs.where(db, job) if db is not None else None,
         "job_id": job.job_id,
         "model": job.model_id,
         "transcoders": job.transcoders,
@@ -192,31 +197,33 @@ async def submit_job_for(db: Session, current_user: User, body: TraceRequest) ->
         logger.exception("Circuit job %s couldn't be started", job.job_id)
         raise HTTPException(status_code=502, detail="The job couldn't be started; you weren't charged")
     db.refresh(job)
-    return await _job_info(job)
+    return await _job_info(job, db)
 
 
 @router.get("/jobs", response_model=CircuitJobList)
 @limiter.limit("60/minute")
 async def list_jobs(
     request: Request,
+    limit: int = Query(default=LISTED_JOBS, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """The user's graphs, newest first (jobs whose Modal call has ended are settled here)."""
-    return await list_jobs_for(db, current_user)
+    """
+    The user's graph jobs, newest first, a page at a time, with how many there are (jobs whose
+    Modal call has ended are settled here). A completed job's `graph` says where its graph is:
+    a stored run under the job's ID, still to be moved there, expired, or deleted.
+    """
+    return await list_jobs_for(db, current_user, limit, offset)
 
 
-async def list_jobs_for(db: Session, current_user: User, limit: int = LISTED_JOBS) -> dict:
+async def list_jobs_for(db: Session, current_user: User, limit: int = LISTED_JOBS, offset: int = 0) -> dict:
     """GET /circuits/jobs as the user (also the assistant's reads)."""
-    jobs = (
-        db.query(CircuitJob)
-        .filter(CircuitJob.user_id == current_user.id)
-        .order_by(CircuitJob.created_at.desc())
-        .limit(limit)
-        .all()
-    )
+    query = db.query(CircuitJob).filter(CircuitJob.user_id == current_user.id)
+    total = query.count()
+    jobs = query.order_by(CircuitJob.created_at.desc(), CircuitJob.job_id).offset(offset).limit(limit).all()
     jobs = [await circuit_jobs.refresh(db, job) for job in jobs]
-    return {"jobs": [await _job_info(job) for job in jobs]}
+    return {"jobs": [await _job_info(job, db) for job in jobs], "total": total}
 
 
 def _own_job(db: Session, user: User, job_id: str) -> CircuitJob:
@@ -242,22 +249,21 @@ async def get_job(
 async def job_for(db: Session, current_user: User, job_id: str) -> dict:
     """GET /circuits/jobs/{id} as the user."""
     job = await circuit_jobs.refresh(db, _own_job(db, current_user, job_id))
-    return await _job_info(job)
-
-
-async def _graph_bytes(db: Session, user: User, job_id: str) -> bytes:
-    job = await circuit_jobs.refresh(db, _own_job(db, user, job_id))
-    if job.status != "completed":
-        raise HTTPException(status_code=409 if job.status in circuit_jobs.ACTIVE else 404, detail="This graph isn't built" if job.status == "failed" else "This graph is still being built")
-    try:
-        return await atlas_store.read_bytes(graph_path(job.job_id))
-    except FileNotFoundError:
-        raise HTTPException(status_code=404, detail="This graph's file is missing")
+    return await _job_info(job, db)
 
 
 async def graph_for(db: Session, current_user: User, job_id: str) -> dict:
-    """A completed job's graph (core.circuits.trace.trace's result) as the user."""
-    return json.loads(await _graph_bytes(db, current_user, job_id))
+    """
+    A completed job's graph (core.circuits.trace.trace's result) as the user: read from their
+    stored runs (or from the volume while it hasn't been moved there), with no GPU and no charge.
+    """
+    job = await circuit_jobs.refresh(db, _own_job(db, current_user, job_id))
+    if job.status != "completed":
+        raise HTTPException(status_code=409 if job.status in circuit_jobs.ACTIVE else 404, detail="This graph isn't built" if job.status == "failed" else "This graph is still being built")
+    try:
+        return await circuit_graphs.read(db, job)
+    except circuit_graphs.GraphGone as e:
+        raise HTTPException(status_code=410 if e.code == "expired" else 404, detail=e.detail)
 
 
 @router.get("/jobs/{job_id}/graph")
@@ -271,9 +277,10 @@ async def get_graph(
     """
     A completed job's graph: the prompt's tokens, the target and the model's reading of it,
     the scores (how much of the target's attribution flows through features rather than error
-    nodes), and the pruned nodes and edges (see core.circuits.graph).
+    nodes), and the pruned nodes and edges (see core.circuits.graph). The graph is a stored
+    run under the job's ID (GET /runs/{job_id}); 410 once it has expired.
     """
-    return Response(content=await _graph_bytes(db, current_user, job_id), media_type="application/json")
+    return Response(content=json.dumps(await graph_for(db, current_user, job_id), separators=(",", ":")), media_type="application/json")
 
 
 # Interventions
@@ -337,6 +344,8 @@ async def intervene_for(db: Session, current_user: User, body: InterveneRequest)
     """POST /circuits/intervene as the user (also the assistant's intervene_circuit). Raises HTTPException as the route does."""
     graph = await graph_for(db, current_user, body.job_id)
     transcoders, nodes, _, cost = _intervention(graph, body)
+    # Its graph's run, which it is kept with
+    parent = parent_of(db, current_user.id, body.job_id, "circuit_intervene")
     if not check_sufficient_balance(db, current_user.id, cost):
         raise HTTPException(status_code=402, detail="INSUFFICIENT_CREDITS")
 
@@ -365,7 +374,7 @@ async def intervene_for(db: Session, current_user: User, body: InterveneRequest)
     except InsufficientBalanceError:
         raise HTTPException(status_code=402, detail="INSUFFICIENT_CREDITS")
 
-    return {
+    out = {
         "job_id": body.job_id,
         "model": model_id,
         "target": {key: graph["target"][key] for key in ("token", "token_id")},
@@ -382,3 +391,7 @@ async def intervene_for(db: Session, current_user: User, body: InterveneRequest)
         "seconds": result["seconds"],
         "cost": cost,
     }
+    await run_store.record(
+        db, current_user.id, "circuit_intervene", body, out, models=[run_kinds.model_entry("model", ModelRef(model_id))], cost=cost, parent=parent,
+    )
+    return out

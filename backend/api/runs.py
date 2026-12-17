@@ -27,6 +27,7 @@ from middleware.auth_middleware import get_current_user
 from middleware.rate_limit import limiter
 from models.database import User
 from services.blobstore import CACHE_CONTROL, BlobNotFound, get_blobstore
+from services.custom_models import custom_model_versions
 from services.runs import kinds, store, usage
 
 logger = logging.getLogger(__name__)
@@ -48,6 +49,40 @@ class DeleteRequest(BaseModel):
 
     ids: Optional[list[str]] = Field(default=None, max_length=500, description="Runs to delete, by ID")
     unsaved: bool = Field(default=False, description="Delete every run that isn't saved")
+
+
+class ModelChanged(HTTPException):
+    """
+    A follow-up of a run whose custom model has since been retrained, replaced or deleted: 409
+    with code MODEL_CHANGED (api/main.py renders `code` beside `detail`). The run still opens;
+    nothing more is run from it, since it would run on other weights than the run's.
+    """
+
+    def __init__(self):
+        super().__init__(
+            status_code=409,
+            detail="This run was made on a custom model that has since been retrained, replaced or deleted, "
+                   "so nothing more can be run from it. Run it again on the model as it is now.",
+        )
+
+
+def parent_of(db: Session, user_id: int, parent_run_id: Optional[str], kind: str, model: Optional[str] = None) -> Optional[store.Parent]:
+    """
+    The run a follow-up of this kind says it follows (its request's parent_run_id), to keep it
+    with: one of the user's own runs of a kind this one can follow, made on the model the
+    follow-up runs on. Anything else is ignored (None), and the follow-up is kept on its own.
+
+    Raises:
+        ModelChanged: a custom model the run was made on has changed since
+    """
+    parent = store.find_parent(db, user_id, parent_run_id, kinds.KINDS[kind].follows)
+    if parent is None:
+        return None
+    if model is not None and parent.models and all(m.get("id") != model for m in parent.models):
+        return None
+    if store.model_changed(parent.models, custom_model_versions(db, user_id)):
+        raise ModelChanged()
+    return parent
 
 
 def gone(e: store.RunGone) -> JSONResponse:
@@ -75,14 +110,20 @@ async def list_runs(
     kind: Optional[str] = Query(default=None),
     q: Optional[str] = Query(default=None, max_length=100, description="Runs whose name or model contains this"),
     saved: Optional[bool] = Query(default=None, description="Only saved runs, or only unsaved ones"),
+    parent: Optional[str] = Query(default=None, max_length=64, description="A run's follow-ups, by its ID, instead of the runs nothing precedes"),
     sort: Literal["newest", "largest"] = "newest",
     limit: int = Query(default=50, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """The user's runs, newest (or largest) first, a page at a time: {runs, total, usage}. Expired runs are listed as records."""
-    runs, total = store.list_runs(db, current_user.id, page=page, kind=kind, q=q, sort=sort, limit=limit, offset=offset, saved=saved)
+    """
+    The user's runs, newest (or largest) first, a page at a time: {runs, total, usage}. Expired
+    runs are listed as records. A run's follow-ups (a verify of a sweep) are listed with `parent`.
+    """
+    runs, total = store.list_runs(
+        db, current_user.id, page=page, kind=kind, q=q, sort=sort, limit=limit, offset=offset, saved=saved, parent=parent,
+    )
     return {"runs": runs, "total": total, "usage": usage.summary(db, current_user.id)}
 
 
@@ -103,8 +144,9 @@ async def get_run(
 ):
     """
     A run: what lists show of it, its request (large uploaded fields as {"$blob": sha256},
-    readable as the part in-<sha256>), and its parts with their sizes and, when the store signs
-    them, URLs. 410 with its record once it has expired.
+    readable as the part in-<sha256>), its parts with their sizes and, when the store signs
+    them, URLs, and its follow-ups, newest first (a follow-up names the run it follows as
+    `parent`). 410 with its record once it has expired.
     """
     try:
         run = store.get_info(db, current_user.id, run_id)
@@ -178,8 +220,8 @@ async def update_run(
     """
     Rename a run, save it, or stop saving it. A saved run is kept until deleted and counts
     against the storage limit: 409 with code STORAGE_FULL, used_bytes and limit_bytes when it
-    doesn't fit (nothing is ever deleted to make room). Only a root run is saved; its
-    follow-ups go with it. A run that is no longer saved is kept for the rest of its 30 days,
+    doesn't fit (nothing is ever deleted to make room). Only a run nothing precedes is saved;
+    its follow-ups go with it (404 for a follow-up's own ID). A run that is no longer saved is kept for the rest of its 30 days,
     and at least a day.
     """
     try:
@@ -205,7 +247,10 @@ async def delete_run(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Delete a run: its result, its inputs that no other run uses, and its row. Nothing of it is left."""
+    """
+    Delete a run: its result, its inputs that no other run uses, and its row, with its
+    follow-ups (a follow-up's own ID deletes it alone). Nothing of it is left.
+    """
     deleted = await store.delete(db, current_user.id, [run_id])
     if not deleted:
         raise HTTPException(status_code=404, detail="Run not found")

@@ -429,9 +429,10 @@ class CircuitJob(Base):
     a model's transcoders on the circuits worker (services/modal_circuits.py), charged when
     submitted.
 
-    The graph is stored on the SAE volume (core.circuits.store), not here, and is its user's
-    alone; this row keeps what the lists show (the target, the scores, the graph's size). A job
-    that fails is refunded all but the GPU time it used.
+    The worker writes the graph to the SAE volume (core.circuits.store); when the job settles
+    the backend moves it into the run store, as the run whose ID is the job's
+    (services/circuit_graphs.py). This row stays as the job and its billing: the target, the
+    scores, the graph's size. A job that fails is refunded all but the GPU time it used.
     """
 
     __tablename__ = "circuit_jobs"
@@ -453,6 +454,10 @@ class CircuitJob(Base):
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False, index=True)
     started_at = Column(DateTime, nullable=True)
     finished_at = Column(DateTime, nullable=True)
+    # Completed before graphs were stored runs: its graph is registered as a saved run
+    predates_runs = Column(Boolean, nullable=False, default=False, server_default=false())
+    # Its graph is no longer on the volume: it is a stored run (or there was none to move)
+    graph_moved = Column(Boolean, nullable=False, default=False, server_default=false())
 
     # Relationships
     user = relationship("User", back_populates="circuit_jobs")

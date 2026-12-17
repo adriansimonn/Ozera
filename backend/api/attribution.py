@@ -52,6 +52,7 @@ from middleware.auth_middleware import get_current_user, get_optional_current_us
 from middleware.rate_limit import limiter
 from models.database import TransactionType, User
 from services import tokenization
+from api.runs import parent_of
 from services.runs import kinds as run_kinds
 from services.runs import store as run_store
 from services.credit_service import (
@@ -383,6 +384,7 @@ async def verify_for(db: Session, current_user: User, body: VerifyRequest) -> di
     specs = await _model_specs(db, current_user.id, body.model)
     spec, _ = _worker_spec(body.pairs)
     _check_shape(specs, [cell.layer for cell in body.cells], [cell.head for cell in body.cells])
+    parent = parent_of(db, current_user.id, body.parent_run_id, "attribution_verify", body.model)
     await tokenization.ensure(body.model)
     sizes = _sizes(body.model, specs, spec)
     _check_run(db, current_user.id, body.model, _seconds("verify", body.model, specs, sizes, _cell_tokens(body.cells, sizes)))
@@ -409,7 +411,7 @@ async def verify_for(db: Session, current_user: User, body: VerifyRequest) -> di
 
     cells = [{**cell, "estimate": given.estimate} for cell, given in zip(result["cells"], body.cells)]
     compared = [cell for cell in cells if cell["estimate"] is not None]
-    return {
+    out = {
         **{key: result[key] for key in (
             "metric", "normalized", "gap", "clean_mean", "corrupted_mean", "num_layers", "num_heads", "num_pairs", "pairs_key",
         )},
@@ -418,6 +420,11 @@ async def verify_for(db: Session, current_user: User, body: VerifyRequest) -> di
         "rank_correlation": spearman([cell["estimate"] for cell in compared], [cell["effect"] for cell in compared]),
         "cost": cost,
     }
+    # Kept with the sweep it follows (or on its own), with its pairs, cells and the model's version
+    await run_store.record(
+        db, current_user.id, "attribution_verify", body, out, models=[run_kinds.model_entry("model", model)], cost=cost, parent=parent,
+    )
+    return out
 
 
 @router.post("/ablate", response_model=AblateResponse)
@@ -448,6 +455,7 @@ async def ablate_for(db: Session, current_user: User, body: AblateRequest) -> di
     _check_shape(specs, [c.layer for c in body.components], [c.head for c in body.components])
     if any(c.kind == "head" and c.head is None for c in body.components):
         raise HTTPException(status_code=400, detail="A head component names its head")
+    parent = parent_of(db, current_user.id, body.parent_run_id, "attribution_ablate", body.model)
     methods = [method for method in ABLATION_METHODS if method in body.methods]
     await tokenization.ensure(body.model)
     sizes = _sizes(body.model, specs, spec)
@@ -475,7 +483,7 @@ async def ablate_for(db: Session, current_user: User, body: AblateRequest) -> di
     except Exception as e:
         raise _run_errors("ablation")(e)
 
-    return {
+    out = {
         **{key: result[key] for key in (
             "metric", "normalized", "gap", "clean_mean", "corrupted_mean", "num_layers", "num_heads", "num_pairs", "pairs_key",
             "components", "random_sets", "mean_over", "methods",
@@ -484,3 +492,7 @@ async def ablate_for(db: Session, current_user: User, body: AblateRequest) -> di
         "seed": body.seed,
         "cost": cost,
     }
+    await run_store.record(
+        db, current_user.id, "attribution_ablate", body, out, models=[run_kinds.model_entry("model", model)], cost=cost, parent=parent,
+    )
+    return out

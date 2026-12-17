@@ -554,6 +554,7 @@ class _InferenceWorker:
         stop_at_eos: bool = False,
         stop_key: Optional[str] = None,
         probe: Optional[dict] = None,
+        outcome_key: Optional[str] = None,
     ) -> Iterator[str | dict]:
         """
         Stream text generation token by token.
@@ -567,9 +568,47 @@ class _InferenceWorker:
         With a stop_key, it also ends once the backend puts that key in the stop signals.
         With a probe ({"layer", "weights", "bias"}), the probe's score of each token is
         streamed too, as {"event": "probe", ...} items (see core.probes.monitor).
+        With an outcome_key (the run the backend keeps the generation as), its text, token
+        counts and why it ended are recorded under that key when it ends, so a backend that
+        died meanwhile can still be settled for it and keep it.
+        """
+        for item in self._generate_stream(
+            model_id, prompt, max_tokens, temperature, top_k, top_p, owner_id, version, outcome_key is not None or report_usage,
+            stop_at_eos, stop_key, probe,
+        ):
+            if isinstance(item, dict) and "event" not in item:
+                # The generation's usage: the last item
+                if outcome_key is not None:
+                    self._record_text(outcome_key, prompt, item)
+                if report_usage:
+                    yield {key: item[key] for key in ("prompt_tokens", "generated_tokens", "finish_reason")}
+            else:
+                yield item
+
+    @staticmethod
+    def _record_text(outcome_key: str, prompt: str, usage: dict) -> None:
+        """Record a text-only generation's outcome under its run's ID (the sweeper's, if the backend died)."""
+        try:
+            run_outcomes.put(outcome_key, {
+                "kind": "text", "prompt": prompt, "text": usage.get("text") or "",
+                "prompt_tokens": usage["prompt_tokens"], "generated_tokens": usage["generated_tokens"],
+                "finish_reason": usage.get("finish_reason"), "probe": usage.get("probe"),
+            })
+        except Exception as e:
+            # The backend that is listening settles from the stream itself
+            print(f"Couldn't record the outcome of run {outcome_key}: {e}")
+
+    def _generate_stream(
+        self, model_id, prompt, max_tokens, temperature, top_k, top_p, owner_id, version, report_usage,
+        stop_at_eos, stop_key, probe,
+    ) -> Iterator[str | dict]:
+        """
+        generate_stream's items; with report_usage the last one is the generation's usage, with
+        the text that was streamed ("text") and a monitoring probe's trace ("probe").
         """
         should_stop = _StopWatcher(stop_key)
         monitor = self._probe_monitor(model_id, probe)
+        pieces: list[str] = []
         try:
             # Handle open-source models with HuggingFace streamer
             if self._is_open_source_model(model_id):
@@ -593,12 +632,15 @@ class _InferenceWorker:
                     if monitor is not None:
                         yield from monitor.take_events()
                     if isinstance(item, str):
+                        pieces.append(item)
                         yield item
                     elif "event" not in item and report_usage:
                         yield {
                             "prompt_tokens": item["prompt_tokens"],
                             "generated_tokens": item["generated_tokens"],
                             "finish_reason": item["finish_reason"],
+                            "text": "".join(pieces),
+                            "probe": monitor.trace() if monitor is not None else None,
                         }
                 return
 
@@ -617,6 +659,7 @@ class _InferenceWorker:
                     continue  # The EOS that ends the generation isn't part of its text
                 new_text = deltas.push(token)
                 if new_text:
+                    pieces.append(new_text)
                     yield new_text
             if monitor is not None:
                 yield from monitor.take_events()
@@ -626,6 +669,8 @@ class _InferenceWorker:
                     "prompt_tokens": len(prompt_ids),
                     "generated_tokens": stream.input_ids.size(1) - len(prompt_ids),
                     "finish_reason": stream.finish_reason,
+                    "text": "".join(pieces),
+                    "probe": monitor.trace() if monitor is not None else None,
                 }
         finally:
             should_stop.close()

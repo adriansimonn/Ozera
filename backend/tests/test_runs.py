@@ -731,6 +731,10 @@ def test_a_stream_that_ends_is_settled_once_and_never_taken_while_alive(app):
         await asyncio.sleep(0.2)
         app.db.expire_all()
         seen.append(app.db.get(Run, seen[0]).expires_at)
+        # The heartbeat stops before the stream settles: SQLite's one connection is shared by
+        # every thread here, and a beat committing in the middle of the settlement undoes it
+        app.monkeypatch.setattr(store, "STREAM_HEARTBEAT_SECONDS", 3600)
+        await asyncio.sleep(0.1)
         yield {"prompt_tokens": 4, "generated_tokens": tokens, "finish_reason": "length"}
 
     async def stream(hold_id: str, charged: float, chunks) -> list[dict]:
@@ -878,11 +882,11 @@ def test_the_store_must_be_configured(monkeypatch):
     assert blobstore._configured() == "local"
 
 
-def test_every_kind_is_described():
+def test_the_first_kinds_are_described():
+    """The four lab sweeps and captures (tests/test_run_kinds.py covers every kind, and that each opens on its page)."""
     from services.runs import kinds
 
-    assert set(kinds.KINDS) == {"sweep", "geometry", "attribution", "diff", "generation"}
-    assert {k.page for k in kinds.KINDS.values()} == {"probes", "geometry", "attribution", "diff", "generate"}
+    assert {"sweep", "geometry", "attribution", "diff", "generation"} <= set(kinds.KINDS)
     for kind in ("sweep", "geometry", "attribution"):
         assert kinds._response_model(kind, None) is not None and "stored" in kinds._response_model(kind, None).model_fields
     for view in kinds.KINDS["diff"].views:
@@ -904,35 +908,6 @@ def test_every_kind_is_described():
     assert record == {"base": "nano", "prompt": None, "texts": {"sample": None, "texts": None, "name": "Mine", "seed": 2}}
     assert kinds.record_inputs("geometry", {"model": "nano", "concept": {"builtin_id": "months", "custom": None}})["concept"]["builtin_id"] == "months"
     assert kinds.record_inputs("sweep", {"$blob": "abc"}) is None
-
-
-def test_every_kind_with_a_stored_result_opens_on_its_page():
-    """The frontend's lib/runs.ts has an opener for each kind whose result is stored (and each of its views), and a path for its page."""
-    import re
-
-    from services.runs import kinds
-
-    path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "frontend", "src", "lib", "runs.ts")
-    if not os.path.exists(path):
-        pytest.skip("needs the frontend next to the backend")
-    with open(path) as f:
-        source = f.read()
-    openers = source[source.index("export const OPENERS"):]
-    openers = openers[: openers.index("\n}\n")]
-    stored = set()
-    for kind in kinds.KINDS.values():
-        try:
-            kinds._response_model(kind.id, kind.views[0] if kind.views else None)
-        except ValueError:
-            # A generation is stored as its capture's parts, and opens by its ID
-            if kind.id != "generation":
-                continue
-        stored.add(kind.id)
-        for view in kind.views:
-            assert f"read.run.view === '{view}'" in openers, f"no opener for a {kind.id} run's {view} view"
-    assert set(re.findall(r"^  ([a-z_]+): \(read, loaders\) =>", openers, re.M)) == stored
-    pages = source[source.index("export const RUN_PAGES"):]
-    assert set(re.findall(r"^  ([a-z]+): \{ path: '/", pages[: pages.index("\n}\n")], re.M)) == {kinds.KINDS[k].page for k in stored}
 
 
 def test_the_storage_constants_keep_every_class_inside_the_margin():

@@ -17,6 +17,7 @@ from middleware.auth_middleware import get_current_user
 from middleware.rate_limit import limiter
 from services.runs import usage as storage_usage
 from models.database import TransactionType, User, UserExternalSAE
+from services.runs import store as run_store
 from services.credit_service import (
     MIN_SAE_CHARGE,
     SAE_UPLOAD_CHARGE,
@@ -82,12 +83,31 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/sae", tags=["sae"])
 
 
+# A text's length in characters: an analysis is kept in its user's account with its text, and
+# the SAE service reads at most 256 tokens of it
+MAX_SAE_TEXT_CHARS = 20_000
+
+
+async def _keep(db: Session, user: User, kind: str, request: BaseModel, result: dict, raw: bytes, charged, view: Optional[str] = None) -> None:
+    """
+    Keep an analysis or a comparison in the user's account, with its text: the SAE service's
+    response as it arrived (it is large; encoding it again would take seconds). Sets the
+    result's run_id and stored. Never raises: the run was paid for.
+    """
+    models = []
+    for field in ("model", "model_a", "model_b"):
+        model_id = getattr(request, field, None)
+        if model_id and not getattr(request, "sae_id", None) and not getattr(request, field.replace("model", "external_id"), None):
+            models.append({"role": field, "id": model_id, "kind": "ozera", "version": None, "revision": None})
+    await run_store.record(db, user.id, kind, request, result, models=models, cost=-float(charged.amount_usd), view=view, raw=raw)
+
+
 # Request/Response models
 class SAEAnalyzeRequest(BaseModel):
     model: str = Field(default="nano", description="Model to use ('nano' or 'mini')")
     layer: int = Field(..., ge=0, description="Layer index")
     activation_type: str = Field(..., description="'residual' or 'mlp_output'")
-    text: str = Field(..., description="Text to analyze")
+    text: str = Field(..., max_length=MAX_SAE_TEXT_CHARS, description="Text to analyze")
     top_k: int = Field(default=20, ge=1, le=100, description="Top K features to return")
 
 
@@ -100,7 +120,7 @@ class SAECompareSAEsRequest(BaseModel):
     activation_type_b: str = Field(default="residual")
     external_id_a: Optional[str] = None
     external_id_b: Optional[str] = None
-    text: str = Field(...)
+    text: str = Field(..., max_length=MAX_SAE_TEXT_CHARS)
     top_k: int = Field(default=100, ge=1, le=200)
 
 
@@ -111,7 +131,7 @@ class SAECompareLayersRequest(BaseModel):
     activation_type_b: Optional[str] = None
     external_id_a: Optional[str] = None
     external_id_b: Optional[str] = None
-    text: str = Field(...)
+    text: str = Field(..., max_length=MAX_SAE_TEXT_CHARS)
 
 
 class SAEAnalyzeBatchRequest(BaseModel):
@@ -183,7 +203,7 @@ async def analyze_text(
                 json=request.model_dump(),
             )
             response.raise_for_status()
-            result = response.json()
+            result, raw = response.json(), response.content
         except httpx.TimeoutException:
             raise HTTPException(
                 status_code=status.HTTP_504_GATEWAY_TIMEOUT,
@@ -209,7 +229,7 @@ async def analyze_text(
 
     # Charge credits based on actual token count
     num_tokens = result.get("num_tokens", 1)
-    charge_sae(
+    charged = charge_sae(
         db=db,
         user_id=user.id,
         num_tokens=num_tokens,
@@ -218,6 +238,7 @@ async def analyze_text(
         description=f"SAE analysis: {request.model} L{request.layer} {request.activation_type}",
     )
 
+    await _keep(db, user, "sae_analyze", request, result, raw, charged)
     return result
 
 
@@ -390,7 +411,7 @@ async def compare_saes(
                 json=request.model_dump(),
             )
             response.raise_for_status()
-            result = response.json()
+            result, raw = response.json(), response.content
         except httpx.TimeoutException:
             raise HTTPException(
                 status_code=status.HTTP_504_GATEWAY_TIMEOUT,
@@ -417,7 +438,7 @@ async def compare_saes(
     num_tokens = result.get("num_tokens", 1)
     name_a = request.external_id_a or request.model_a
     name_b = request.external_id_b or request.model_b
-    charge_sae(
+    charged = charge_sae(
         db=db,
         user_id=user.id,
         num_tokens=num_tokens,
@@ -426,6 +447,7 @@ async def compare_saes(
         description=f"SAE comparison: {name_a} vs {name_b}",
     )
 
+    await _keep(db, user, "sae_compare", request, result, raw, charged, view="features")
     return result
 
 
@@ -465,7 +487,7 @@ async def compare_layers(
                 json=request.model_dump(),
             )
             response.raise_for_status()
-            result = response.json()
+            result, raw = response.json(), response.content
         except httpx.TimeoutException:
             raise HTTPException(
                 status_code=status.HTTP_504_GATEWAY_TIMEOUT,
@@ -490,7 +512,7 @@ async def compare_layers(
 
     # Charge credits
     num_tokens = result.get("num_tokens", 1)
-    charge_sae(
+    charged = charge_sae(
         db=db,
         user_id=user.id,
         num_tokens=num_tokens,
@@ -499,6 +521,7 @@ async def compare_layers(
         description="SAE layer-by-layer comparison",
     )
 
+    await _keep(db, user, "sae_compare", request, result, raw, charged, view="layers")
     return result
 
 
@@ -557,7 +580,7 @@ class SAEUploadRequest(BaseModel):
 
 class ExternalSAEAnalyzeRequest(BaseModel):
     sae_id: str = Field(..., description="External SAE ID")
-    text: str = Field(..., description="Text to analyze")
+    text: str = Field(..., max_length=MAX_SAE_TEXT_CHARS, description="Text to analyze")
     top_k: int = Field(default=20, ge=1, le=100, description="Top K features to return")
 
 
@@ -595,7 +618,7 @@ async def analyze_external_sae(
                 json=request.model_dump(),
             )
             response.raise_for_status()
-            result = response.json()
+            result, raw = response.json(), response.content
         except httpx.TimeoutException:
             raise HTTPException(
                 status_code=status.HTTP_504_GATEWAY_TIMEOUT,
@@ -619,7 +642,7 @@ async def analyze_external_sae(
         )
 
     num_tokens = result.get("num_tokens", 1)
-    charge_sae(
+    charged = charge_sae(
         db=db,
         user_id=user.id,
         num_tokens=num_tokens,
@@ -628,6 +651,7 @@ async def analyze_external_sae(
         description=f"External SAE analysis: {request.sae_id}",
     )
 
+    await _keep(db, user, "sae_analyze", request, result, raw, charged)
     return result
 
 

@@ -240,6 +240,7 @@ class SteerRequest(BaseModel):
     target: int = Field(..., ge=0, lt=MAX_VALUES, description="Index of the value the walk ends at")
     steps: int = Field(default=DEFAULT_STEER_STEPS, ge=MIN_STEER_STEPS, le=MAX_STEER_STEPS)
     eval_template: str = Field(..., max_length=MAX_TEMPLATE_CHARS, description="Ends where the model would say a value, e.g. 'Today is {x}. Tomorrow is'")
+    parent_run_id: Optional[str] = Field(default=None, max_length=64, description="The stored run this follows (its run_id): kept with it, and refused if that run's custom model has changed")
 
 
 class SteerEstimate(BaseModel):
@@ -310,6 +311,11 @@ class SteerResponse(BaseModel):
     plot: SteerPlot
     total_tokens: int
     cost: float
+    run_id: Optional[str] = Field(default=None, description="Its ID in the user's stored runs")
+    stored: Optional[dict] = Field(
+        default=None,
+        description="Whether it was kept in the user's account: {kept: true, run_id, bytes, expires_at, saved}, or {kept: false, reason}",
+    )
 
 
 # SAE
@@ -322,6 +328,7 @@ class GeometrySaeRequest(BaseModel):
     chat_template: bool = False
     sae: SaeRef = Field(..., description="An SAE from GET /probes/saes for the model")
     seed: int = Field(default=0, ge=0, le=2**31 - 1, description="Seed for the random-feature baseline")
+    parent_run_id: Optional[str] = Field(default=None, max_length=64, description="The stored run this follows (its run_id): kept with it, and refused if that run's custom model has changed")
 
 
 class GeometrySaeEstimate(BaseModel):
@@ -391,6 +398,11 @@ class GeometrySaeResponse(BaseModel):
     fits: list[SaeShapeFit]
     total_tokens: int
     cost: float
+    run_id: Optional[str] = Field(default=None, description="Its ID in the user's stored runs")
+    stored: Optional[dict] = Field(
+        default=None,
+        description="Whether it was kept in the user's account: {kept: true, run_id, bytes, expires_at, saved}, or {kept: false, reason}",
+    )
 
 
 # Atlas

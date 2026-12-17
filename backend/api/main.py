@@ -46,7 +46,7 @@ from services.credit_service import (
     get_credit_balance,
     InsufficientBalanceError,
 )
-from services.runs import captures, store as run_store
+from services.runs import captures, kinds as run_kinds, store as run_store
 from api.datasets import router as datasets_router
 from api.training import router as training_router
 from api.auth import router as auth_router
@@ -65,7 +65,7 @@ from api.geometry import router as geometry_router
 from api.autointerp import router as autointerp_router
 from api.settings import router as settings_router
 from api.assistant import router as assistant_router
-from api.runs import gone as run_gone, router as runs_router
+from api.runs import ModelChanged, gone as run_gone, router as runs_router
 from api.streaming import SSE_HEADERS, billed_generation_stream, charge_up_front, keep_alive
 from services.generation_control import GENERATION_ID_PATTERN, new_generation_id, request_stop, stop_key
 from middleware.auth_middleware import get_current_user
@@ -121,6 +121,14 @@ async def storage_full_handler(request: Request, exc: StorageFull):
 
 
 app.add_exception_handler(StorageFull, storage_full_handler)
+
+
+async def model_changed_handler(request: Request, exc: ModelChanged):
+    """A follow-up of a run whose custom model has changed: `detail` stays a string, with `code` beside it."""
+    return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail, "code": "MODEL_CHANGED"})
+
+
+app.add_exception_handler(ModelChanged, model_changed_handler)
 
 # CORS middleware for frontend
 _cors_origins = [
@@ -230,6 +238,8 @@ class GenerateResponse(BaseModel):
     top_k: Optional[int]
     top_p: Optional[float]
     finish_reason: Optional[str] = None  # "eos", "length", or "stop"
+    run_id: Optional[str] = Field(default=None, description="Its ID in the user's stored runs")
+    stored: Optional[dict] = Field(default=None, description="Whether it was kept in the user's account: {kept: true, run_id, bytes, expires_at}, or {kept: false, reason}")
 
 
 class ModelInfo(BaseModel):
@@ -345,7 +355,7 @@ async def generate(
         )
 
         # Charge user — fail if charge fails
-        charge_inference(
+        charged = charge_inference(
             db=db,
             user_id=current_user.id,
             prompt_tokens=result['prompt_tokens'],
@@ -353,7 +363,7 @@ async def generate(
             model_name=body.model,
         )
 
-        return GenerateResponse(
+        response = GenerateResponse(
             text=result['text'],
             prompt=result['prompt'],
             model=result.get('model', body.model),
@@ -377,6 +387,18 @@ async def generate(
     except Exception:
         logger.exception("Unhandled error")
         raise HTTPException(status_code=500, detail="Internal server error")
+
+    # Kept in the user's account, like a streamed one: its text, counts and settings
+    plan = run_store.text_plan(model, body)
+    doc = run_store.text_document(plan["inputs"], response.model, {
+        "text": response.text, "prompt": body.prompt, "prompt_tokens": response.prompt_tokens,
+        "generated_tokens": response.generated_tokens, "finish_reason": response.finish_reason,
+    })
+    stored = await run_store.record(
+        db, current_user.id, "generation", plan["inputs"], doc, models=plan["models"], cost=-float(charged.amount_usd), view=run_kinds.TEXT,
+    )
+    response.run_id, response.stored = doc["run_id"], stored
+    return response
 
 
 @app.get("/models", response_model=list[str])
@@ -480,18 +502,21 @@ async def prepare_model(
         raise HTTPException(status_code=500, detail="Failed to prepare model")
 
 
-def _charge_before_streaming(db: Session, user_id: int, body: GenerateRequest, capture: Optional[dict] = None) -> tuple[float, str]:
+def _charge_before_streaming(
+    db: Session, user_id: int, body: GenerateRequest, capture: Optional[dict] = None, text: Optional[dict] = None,
+) -> tuple[float, str]:
     """
     Charge a streaming generation for max_tokens before it starts (settled to the tokens it
     actually uses when the stream ends, see api/streaming.py).
 
     Args:
         capture: For a generation whose capture will be stored, what its row holds from the start (captures.plan)
+        text: For a text-only generation, the same (run_store.text_plan)
 
     Returns:
         (the amount charged in USD, the pending row that goes with it)
     """
-    return charge_up_front(db, user_id, body.model, body.prompt, body.max_tokens, capture=capture)
+    return charge_up_front(db, user_id, body.model, body.prompt, body.max_tokens, capture=capture, text=text)
 
 
 @app.post("/generate/stream")
@@ -511,10 +536,16 @@ async def generate_stream(
     stopped by the generation_id in the "start" event (POST /generate/{id}/stop). With a
     probe_id, a saved probe scores every token as it's generated ("probe" events), at no
     extra charge.
+
+    The generation is kept in the user's account: the "done" event carries its "run_id" (GET
+    /runs/{id} reads it again: its text, counts and settings) and "stored" (whether it could
+    be kept). If the backend restarts mid-stream, a generation whose worker finished is
+    charged for its tokens and kept; otherwise the charge is refunded.
     """
     model = resolve_model(db, current_user.id, body.model)
     probe = await monitor_probe(db, current_user.id, body.probe_id, body.model) if body.probe_id is not None else None
-    charged_usd, hold_id = _charge_before_streaming(db, current_user.id, body)
+    plan = run_store.text_plan(model, body)
+    charged_usd, hold_id = _charge_before_streaming(db, current_user.id, body, text=plan)
 
     generation_id = body.generation_id or new_generation_id()
     chunks = inference_router.generate_stream(
@@ -527,10 +558,13 @@ async def generate_stream(
         stop_at_eos=body.stop_at_eos,
         stop_key=stop_key(current_user.id, generation_id),
         probe=probe,
+        # The worker records the text under the run's ID, for the sweeper if this process dies
+        outcome_key=hold_id,
     )
     return StreamingResponse(
         billed_generation_stream(
             chunks, body.prompt, current_user.id, body.model, charged_usd, generation_id, hold_id=hold_id,
+            text={**plan, "prompt": body.prompt},
         ),
         media_type="text/event-stream; charset=utf-8",
         headers=SSE_HEADERS,

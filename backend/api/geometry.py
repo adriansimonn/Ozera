@@ -88,6 +88,7 @@ from middleware.auth_middleware import get_current_user
 from middleware.rate_limit import limiter
 from models.database import AtlasJob, TransactionType, User, UserExternalSAE
 from services import atlas_jobs, atlas_store
+from api.runs import parent_of
 from services.runs import kinds as run_kinds
 from services.runs import store as run_store
 from services.credit_service import (
@@ -473,6 +474,7 @@ async def steer_for(db: Session, current_user: User, body: SteerRequest) -> dict
     specs = await _model_specs(db, current_user.id, body.model)
     concept, _ = _concept(body.concept)
     eval_template = _check_steer(body, concept, specs)
+    parent = parent_of(db, current_user.id, body.parent_run_id, "geometry_steer", body.model)
 
     concept_tokens, passes, eval_tokens = _steer_tokens(body.model, specs, concept, body, eval_template)
     seconds, estimated_cost = _steer_estimate(body.model, specs, concept, concept_tokens, passes, eval_tokens)
@@ -518,7 +520,7 @@ async def steer_for(db: Session, current_user: User, body: SteerRequest) -> dict
         raise HTTPException(status_code=500, detail="Steering failed")
 
     result = _finite(result)
-    return {
+    out = {
         **{key: result[key] for key in (
             "num_layers", "prompt", "edited_tokens", "prefix", "readable", "tokens", "path", "explained",
             "eval_decoding", "reference", "methods", "plot", "total_tokens",
@@ -535,6 +537,11 @@ async def steer_for(db: Session, current_user: User, body: SteerRequest) -> dict
         "values": values,
         "cost": cost,
     }
+    # Kept with the run it follows (or on its own), with its request and the model's version
+    await run_store.record(
+        db, current_user.id, "geometry_steer", body, out, models=[run_kinds.model_entry("model", model)], cost=cost, parent=parent,
+    )
+    return out
 
 
 # SAE
@@ -608,6 +615,7 @@ async def sae_geometry_for(db: Session, current_user: User, body: GeometrySaeReq
     specs = await _model_specs(db, current_user.id, body.model)
     concept, _ = _concept(body.concept)
     info = _resolve_sae(db, current_user.id, body.model, specs, body.sae, None)
+    parent = parent_of(db, current_user.id, body.parent_run_id, "geometry_sae", body.model)
     num_examples = len(concept_texts(concept))
 
     tokens = _tokens(body.model, specs, concept, body.chat_template)
@@ -650,7 +658,7 @@ async def sae_geometry_for(db: Session, current_user: User, body: GeometrySaeReq
         raise HTTPException(status_code=500, detail="SAE run failed")
 
     result = _finite(result)
-    return {
+    out = {
         "model": body.model,
         "num_layers": result["num_layers"],
         "hidden_dim": result["hidden_dim"],
@@ -668,6 +676,10 @@ async def sae_geometry_for(db: Session, current_user: User, body: GeometrySaeReq
         "total_tokens": result["total_tokens"],
         "cost": cost,
     }
+    await run_store.record(
+        db, current_user.id, "geometry_sae", body, out, models=[run_kinds.model_entry("model", model)], cost=cost, parent=parent,
+    )
+    return out
 
 
 # Atlas

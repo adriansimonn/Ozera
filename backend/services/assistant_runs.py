@@ -158,7 +158,7 @@ async def run_generate(db: Session, user: User, ctx: ToolContext, args: dict) ->
     return ToolOutcome(out, chip=f"Generated · {_model_name(body.model)}", result={
         "page": "generate",
         "route": f"{PAGES['generate'].route}?id={activation_id}" if activation_id else None,
-        "data": {"activation_id": activation_id, "prompt": body.prompt, "model": body.model},
+        "data": {"activation_id": activation_id, "prompt": body.prompt, "model": body.model, "run_id": activation_id, "stored": result.get("stored")},
     })
 
 
@@ -1957,6 +1957,8 @@ async def _geometry_steer_request(db: Session, user: User, args: dict):
         position=_int(args, "layer", 0, run["num_layers"], "layer"), dims=_int(args, "dims", 1, 16, "dims"),
         source=_value_index(values, args.get("source"), "source"), target=_value_index(values, args.get("target"), "target"),
         steps=_int(args, "steps", 4, 32, "steps"), eval_template=template,
+        # Kept with the run it follows
+        parent_run_id=run_id,
     )
 
 
@@ -2051,7 +2053,7 @@ async def _geometry_sae_request(db: Session, user: User, args: dict):
     key, ref, name, _ = _sae_target(db, user, args)
     return run_id, run, key, name, GeometrySaeRequest(
         model=run["model"], concept=_run_concept(run), read=run["read"], chat_template=run["chat_template"],
-        sae=_parse_sae(key)[1], seed=run["seed"],
+        sae=_parse_sae(key)[1], seed=run["seed"], parent_run_id=run_id,
     )
 
 
@@ -2326,7 +2328,9 @@ async def _verify_request(db: Session, user: User, args: dict):
         described = described.format(n=len(cells))
     if len(cells) > MAX_ASSISTANT_CELLS and what != "heads":
         _bad(f"That's {len(cells)} cells; at most {MAX_ASSISTANT_CELLS} (fewer layers)")
-    return run, described, VerifyRequest(model=run["model"], pairs=pairs, metric=run["metric"], cells=cells, pairs_key=run["pairs_key"])
+    return run, described, VerifyRequest(
+        model=run["model"], pairs=pairs, metric=run["metric"], cells=cells, pairs_key=run["pairs_key"], parent_run_id=run.get("run_id"),
+    )
 
 
 async def quote_verify_attribution(db: Session, user: User, ctx: ToolContext, args: dict) -> RunQuote:
@@ -2425,7 +2429,7 @@ async def _ablate_components_request(db: Session, user: User, args: dict):
     if not methods:
         _bad(f"methods are among: {', '.join(ABLATION_METHODS)}")
     return run, AblateRequest(model=run["model"], pairs=pairs, metric=run["metric"], components=components, methods=methods,
-                              pairs_key=run["pairs_key"])
+                              pairs_key=run["pairs_key"], parent_run_id=run.get("run_id"))
 
 
 def _component_name(c) -> str:

@@ -6,6 +6,11 @@ from typing import Optional, Literal
 from pydantic import BaseModel, Field
 
 
+# A prompt's length in characters (a continuation is kept in its user's account with its prompts);
+# the workers' own limits on tokens are well inside it
+MAX_PROMPT_CHARS = 20_000
+
+
 # Patch specification schemas
 
 class PatchSpec(BaseModel):
@@ -38,9 +43,10 @@ class RunPatchingRequest(BaseModel):
     """Request to run a patching experiment."""
     source_prompt: Optional[str] = Field(
         default=None,
+        max_length=MAX_PROMPT_CHARS,
         description="Source prompt (activations to copy from). Required for 'patch' intervention type, optional for ablation types."
     )
-    target_prompt: str = Field(..., min_length=1, description="Target prompt (to run generation on)")
+    target_prompt: str = Field(..., min_length=1, max_length=MAX_PROMPT_CHARS, description="Target prompt (to run generation on)")
     model: str = Field(..., description="Model ID")
     patches: list[PatchSpec] = Field(..., min_length=1, description="List of patches to apply")
     max_tokens: int = Field(default=50, ge=1, le=500, description="Maximum tokens to generate")
@@ -81,5 +87,8 @@ class PatchingResult(BaseModel):
     )
     patches_applied: list[PatchSpec]
     effect_summary: EffectSummary
-
-
+    run_id: Optional[str] = Field(default=None, description="Its ID in the user's stored runs")
+    stored: Optional[dict] = Field(
+        default=None,
+        description="Whether it was kept in the user's account: {kept: true, run_id, bytes, expires_at, saved}, or {kept: false, reason}",
+    )

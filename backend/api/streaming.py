@@ -20,8 +20,9 @@ A generation with visualizations is kept: its pending row is the run it becomes,
 its views are read by (services/runs/captures.py). When it ends, one transaction turns the row
 into the stored capture and settles the charge (store.finalize_generation). If the process
 died instead, the sweeper does the same from the outcome the worker recorded, so the stream is
-charged for its tokens and kept; without an outcome it is refunded in full. A text-only stream's
-row is removed in the transaction that settles it, and a dead one is refunded in full.
+charged for its tokens and kept; without an outcome it is refunded in full. A text-only stream is
+kept too, as a run whose result is one small document (its text, counts and settings): its
+worker records the text with the outcome, so a dead one is settled and kept the same way.
 """
 
 import asyncio
@@ -75,7 +76,7 @@ def _in_background(coro) -> asyncio.Task:
 
 
 def charge_up_front(
-    db: Session, user_id: int, model_id: str, prompt: str, max_tokens: int, capture: Optional[dict] = None,
+    db: Session, user_id: int, model_id: str, prompt: str, max_tokens: int, capture: Optional[dict] = None, text: Optional[dict] = None,
 ) -> tuple[float, str]:
     """
     Charge a streaming generation for max_tokens before it starts (settled to the tokens it
@@ -85,6 +86,7 @@ def charge_up_front(
     Args:
         capture: For a generation whose capture will be stored, what its row holds from the
             start (captures.plan); the row's ID is then the ID the generation is read by
+        text: The same for a text-only generation (store.text_plan)
 
     Returns:
         (the amount charged in USD, the pending row's ID, for billed_generation_stream)
@@ -102,7 +104,7 @@ def charge_up_front(
             f"Inference ({model_id}): {prompt_tokens} input + {max_tokens} output tokens",
         )
         charged_usd = -float(transaction.amount_usd)
-        hold_id = store.open_stream(db, user_id, model_id, charged_usd, capture=capture)
+        hold_id = store.open_stream(db, user_id, model_id, charged_usd, capture=capture, text=text)
         db.commit()
     except InsufficientBalanceError:
         db.rollback()
@@ -175,6 +177,52 @@ def _finalize(job: captures.Job, outcome: dict, charged_usd: float, description:
         db.close()
 
 
+def _finalize_text(run_id: str, packed: store.PackedText, charged_usd: float, description: str) -> tuple[Optional[dict], Optional[str]]:
+    """As _finalize, for a text-only generation (store.finalize_text)."""
+    db = SessionLocal()
+    try:
+        done = store.finalize_text(db, run_id, packed, charged_usd=charged_usd, description=description)
+        if done is None:
+            status = store.stream_status(db, run_id)
+            db.rollback()
+            return None, status
+        db.commit()
+        return done, None
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+async def _keep_text_or_settle(
+    user_id: int, model_id: str, hold_id: str, plan: dict, doc: dict, charged_usd: float, actual_usd: float, description: str,
+) -> tuple[float, dict]:
+    """
+    Store a text-only generation and settle its charge; returns (what was refunded, what the
+    response says of the storing). A store that fails never costs the user the generation: the
+    charge is settled all the same, and the text is held in memory under its ID for a few hours.
+    """
+    try:
+        packed = await store.pack_text(user_id, hold_id, doc)
+        done, status = await run_in_threadpool(_finalize_text, hold_id, packed, charged_usd, description)
+    except Exception:
+        logger.exception("Failed to store text generation %s of user %s", hold_id, user_id)
+        refunded = await _settle_or_keep_charge(user_id, charged_usd, actual_usd, description, hold_id)
+        _in_background(store.delete_prefix(user_id, hold_id))
+        store.hold_text(user_id, hold_id, model_id, plan, doc, charged_usd - refunded)
+        return refunded, {"kept": False, "reason": "error"}
+    if done is not None:
+        return done["refunded"], done["stored"]
+    if status == "stored":
+        # The sweeper took the stream for dead and settled it from the worker's outcome
+        logger.warning("Text generation %s of user %s had already been settled as interrupted", hold_id, user_id)
+        return charged_usd - actual_usd, {"kept": True, "run_id": hold_id}
+    logger.warning("Text generation %s of user %s had already been refunded as interrupted", hold_id, user_id)
+    _in_background(store.delete_prefix(user_id, hold_id))
+    return charged_usd, {"kept": False, "reason": "error"}
+
+
 def _beat(hold_id: str) -> None:
     db = SessionLocal()
     try:
@@ -208,6 +256,7 @@ async def _run_generation(
     charged_usd: float,
     hold_id: Optional[str] = None,
     capture: Optional[captures.Job] = None,
+    text: Optional[dict] = None,
 ) -> None:
     """
     Consume a generation, putting its SSE events on `events` and settling its charge.
@@ -216,13 +265,13 @@ async def _run_generation(
     """
     alive = _in_background(keep_alive(hold_id)) if hold_id is not None else None
     try:
-        await _consume(chunks, events, user_id, model_id, charged_usd, hold_id, capture)
+        await _consume(chunks, events, user_id, model_id, charged_usd, hold_id, capture, text)
     finally:
         if alive is not None:
             alive.cancel()
-        if capture is not None:
+        if capture is not None or (text is not None and hold_id is not None):
             # Settled one way or the other: the worker's record of it has done its work
-            _in_background(outcomes.forget(capture.run_id))
+            _in_background(outcomes.forget(capture.run_id if capture is not None else hold_id))
 
 
 async def _consume(
@@ -233,22 +282,34 @@ async def _consume(
     charged_usd: float,
     hold_id: Optional[str],
     capture: Optional[captures.Job],
+    text: Optional[dict] = None,
 ) -> None:
     result = None
     kept = captures.Kept()
+    # A text-only generation is kept as its text (and a monitoring probe's scores of it)
+    pieces: list[str] = []
+    trace: dict = {"tokens": [], "scores": [], "prompt_tokens": None}
     try:
         async for chunk in chunks:
             if isinstance(chunk, str):
                 events.put_nowait({"type": "token", "text": chunk})
+                if text is not None:
+                    pieces.append(chunk)
             elif chunk.get("event") == "probe":
                 # A monitoring probe's scores of the newest tokens (core.probes.monitor)
+                scores = [score if math.isfinite(score) else None for score in chunk["scores"]]
                 events.put_nowait({
                     "type": "probe",
                     "start": chunk["start"],
                     "tokens": chunk["tokens"],
-                    "scores": [score if math.isfinite(score) else None for score in chunk["scores"]],
+                    "scores": scores,
                     "prompt_tokens": chunk["prompt_tokens"],
                 })
+                if text is not None and chunk["start"] + len(scores) <= store.TEXT_TRACE_MAX:
+                    for name, values in (("tokens", chunk["tokens"]), ("scores", scores)):
+                        trace[name] += [None] * (chunk["start"] + len(values) - len(trace[name]))
+                        trace[name][chunk["start"]:chunk["start"] + len(values)] = values
+                    trace["prompt_tokens"] = chunk["prompt_tokens"]
             elif "event" in chunk:
                 # Generation is done; the worker is capturing activations
                 events.put_nowait({"type": "status", "status": "capturing"})
@@ -285,11 +346,21 @@ async def _consume(
         description = f"Inference ({model_id}) settled{stopped}: {prompt_tokens} input + {generated_tokens} output tokens"
         if kept.outcome is not None:
             refunded, stored = await _finalize_or_keep_charge(capture, kept.outcome, charged_usd, actual_usd, description)
+        elif text is not None and hold_id is not None and capture is None:
+            doc = store.text_document(text.get("inputs"), model_id, {
+                "text": "".join(pieces), "prompt": text.get("prompt"), "prompt_tokens": prompt_tokens, "generated_tokens": generated_tokens,
+                "finish_reason": finish_reason, "probe": trace if trace["scores"] else None,
+            })
+            refunded, stored = await _keep_text_or_settle(user_id, model_id, hold_id, text, doc, charged_usd, actual_usd, description)
+            # The ID it is read by: its run, or for a few hours this process's memory
+            done["run_id"] = hold_id
         else:
             refunded = await _settle_or_keep_charge(user_id, charged_usd, actual_usd, description, hold_id)
             stored = {"kept": False, "reason": kept.reason or "error"} if kept.captured or kept.reason else None
         charged_usd -= refunded
         done.update(prompt_tokens=prompt_tokens, generated_tokens=generated_tokens, finish_reason=finish_reason)
+        if capture is None and stored is not None:
+            done["stored"] = stored
         if capture is not None:
             # The ID its views are read by: its run when it was kept, and for a few hours this
             # process's memory when it couldn't be
@@ -336,6 +407,7 @@ async def billed_generation_stream(
     generation_id: str,
     hold_id: Optional[str] = None,
     capture: Optional[captures.Job] = None,
+    text: Optional[dict] = None,
 ) -> AsyncIterator[bytes]:
     """
     SSE events for a generation stream that was charged `charged_usd` up front.
@@ -353,9 +425,11 @@ async def billed_generation_stream(
         hold_id: The pending row charge_up_front wrote with the charge
         capture: For a generation whose capture is stored (captures.job, for the same row):
             the "done" event then carries its "activation_id" and "stored"
+        text: For a text-only generation that is stored (store.text_plan, with its "prompt"):
+            the "done" event then carries its "run_id" and "stored"
     """
     events: asyncio.Queue = asyncio.Queue()
-    generation = _in_background(_run_generation(chunks, events, user_id, model_id, charged_usd, hold_id, capture))
+    generation = _in_background(_run_generation(chunks, events, user_id, model_id, charged_usd, hold_id, capture, text))
     try:
         yield _event({"type": "start", "prompt": prompt, "generation_id": generation_id})
         while True:

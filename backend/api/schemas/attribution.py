@@ -109,6 +109,7 @@ class VerifyRequest(BaseModel):
     metric: Optional[MetricName] = None
     cells: list[Cell] = Field(..., min_length=1, max_length=MAX_VERIFY_CELLS)
     pairs_key: Optional[str] = Field(default=None, max_length=64, description="The sweep's pairs_key: refuses other pairs")
+    parent_run_id: Optional[str] = Field(default=None, max_length=64, description="The stored run this follows (its run_id): kept with it, and refused if that run's custom model has changed")
 
 
 class AblateRequest(BaseModel):
@@ -119,6 +120,7 @@ class AblateRequest(BaseModel):
     methods: list[AblationMethod] = Field(default=list(ABLATION_METHODS), min_length=1, max_length=len(ABLATION_METHODS))
     seed: int = Field(default=0, ge=0, le=2**31 - 1, description="Seed of the random sets")
     pairs_key: Optional[str] = Field(default=None, max_length=64)
+    parent_run_id: Optional[str] = Field(default=None, max_length=64, description="The stored run this follows (its run_id): kept with it, and refused if that run's custom model has changed")
 
 
 class EstimateRequest(BaseModel):
@@ -238,6 +240,11 @@ class VerifyResponse(BaseModel):
     cells: list[VerifiedCell]
     rank_correlation: Optional[float] = Field(description="Spearman's, between the estimates and the exact effects of the cells that have both")
     cost: float
+    run_id: Optional[str] = Field(default=None, description="Its ID in the user's stored runs")
+    stored: Optional[dict] = Field(
+        default=None,
+        description="Whether it was kept in the user's account: {kept: true, run_id, bytes, expires_at, saved}, or {kept: false, reason}",
+    )
 
 
 class MethodResult(BaseModel):
@@ -263,3 +270,8 @@ class AblateResponse(BaseModel):
     methods: dict[str, MethodResult]
     seed: int
     cost: float
+    run_id: Optional[str] = Field(default=None, description="Its ID in the user's stored runs")
+    stored: Optional[dict] = Field(
+        default=None,
+        description="Whether it was kept in the user's account: {kept: true, run_id, bytes, expires_at, saved}, or {kept: false, reason}",
+    )

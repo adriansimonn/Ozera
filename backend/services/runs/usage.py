@@ -181,6 +181,18 @@ def claim_saved(db: Session, user_id: int, counted: int, items: int, recent: int
     return claimed == 1
 
 
+def add_saved(db: Session, user_id: int, counted: int, items: int) -> None:
+    """
+    Count runs that are saved whatever the limit says (a circuit graph from before graphs were
+    stored runs: nothing an account already had is refused). Not committed.
+    """
+    ensure(db, user_id)
+    db.execute(
+        text("UPDATE storage_usage SET counted_bytes = counted_bytes + :counted, saved_items = saved_items + :items WHERE user_id = :user_id"),
+        {"counted": int(counted), "items": int(items), "user_id": user_id},
+    )
+
+
 def release_saved(db: Session, user_id: int, counted: int, items: int, recent: int = 0) -> None:
     """
     Saved runs stop counting (unsaved, or deleted): `counted` bytes and `items` runs off, and

@@ -97,6 +97,7 @@ from services.credit_service import (
 )
 from services.custom_models import ModelRef, list_custom_model_names, resolve_model
 from services.model_specs import BASE_MODEL_CONFIGS, ModelSpecs, model_specs
+from api.runs import parent_of
 from services.runs import kinds as run_kinds
 from services.runs import store as run_store
 from services.runs import usage as run_usage
@@ -477,6 +478,15 @@ async def train_probes_for(db: Session, current_user: User, body: TrainProbesReq
     return out
 
 
+async def _keep(db: Session, user_id: int, kind: str, body, out: dict, model: ModelRef, cost: float, parent) -> None:
+    """
+    Keep one of the other views' runs in the user's account, with its request (the probe and any
+    uploaded rows included) and the model's version: with the sweep it follows, when the request
+    names one, else on its own.
+    """
+    await run_store.record(db, user_id, kind, body, out, models=[run_kinds.model_entry("model", model)], cost=cost, parent=parent)
+
+
 # Scoring
 
 def _saved_as_inline(saved: Probe) -> InlineProbe:
@@ -561,6 +571,7 @@ async def score_probe_for(db: Session, current_user: User, body: ScoreProbeReque
     """POST /probes/score as the user (also the assistant's). Raises HTTPException as the route does."""
     model_id, probe = _resolve_probe(db, current_user.id, body.probe_id, body.probe, body.model)
     model, specs = await _probe_model(db, current_user.id, model_id, probe)
+    parent = parent_of(db, current_user.id, body.parent_run_id, "probe_score", model_id)
     if model_id not in OPEN_SOURCE_MODELS:
         _ozera_token_counts(body.texts, specs)
 
@@ -594,13 +605,15 @@ async def score_probe_for(db: Session, current_user: User, body: ScoreProbeReque
         logger.exception("Probe scoring failed")
         raise HTTPException(status_code=500, detail="Probe scoring failed")
 
-    return {
+    out = {
         "model": model_id,
         "layer": probe.layer,
         "pooling": probe.pooling,
         "results": [TextScores(text=text, **result) for text, result in zip(body.texts, results)],
         "cost": cost,
     }
+    await _keep(db, current_user.id, "probe_score", body, out, model, cost, parent)
+    return out
 
 
 # Causal validation: does the model use the probe's direction?
@@ -654,6 +667,7 @@ async def steer_probe_for(db: Session, current_user: User, body: SteerProbeReque
     """POST /probes/steer as the user (also the assistant's). Raises HTTPException as the route does."""
     model_id, probe = _resolve_probe(db, current_user.id, body.probe_id, body.probe, body.model)
     model, specs = await _probe_model(db, current_user.id, model_id, probe)
+    parent = parent_of(db, current_user.id, body.parent_run_id, "probe_steer", model_id)
 
     weights = np.asarray(probe.weights, dtype=np.float64)
     norm = float(np.linalg.norm(weights))
@@ -727,7 +741,7 @@ async def steer_probe_for(db: Session, current_user: User, body: SteerProbeReque
         logger.exception("Probe steering failed")
         raise HTTPException(status_code=500, detail="Probe steering failed")
 
-    return {
+    out = {
         "model": model_id,
         "layer": probe.layer,
         "pooling": probe.pooling,
@@ -742,6 +756,8 @@ async def steer_probe_for(db: Session, current_user: User, body: SteerProbeReque
         "controls": result.get("controls", []),
         "cost": cost,
     }
+    await _keep(db, current_user.id, "probe_steer", body, out, model, cost, parent)
+    return out
 
 
 @router.post("/ablate", response_model=AblateProbeResponse)
@@ -773,6 +789,7 @@ async def ablate_probe_for(db: Session, current_user: User, body: AblateProbeReq
     """POST /probes/ablate as the user (also the assistant's). Raises HTTPException as the route does."""
     model_id, probe = _resolve_probe(db, current_user.id, body.probe_id, body.probe, body.model)
     model, specs = await _probe_model(db, current_user.id, model_id, probe)
+    parent = parent_of(db, current_user.id, body.parent_run_id, "probe_ablate", model_id)
     if not np.any(np.asarray(probe.weights)):
         raise HTTPException(status_code=400, detail="The probe's weights are all zeros")
     rows, _, dataset_info = _dataset_rows(body.dataset)
@@ -841,7 +858,7 @@ async def ablate_probe_for(db: Session, current_user: User, body: AblateProbeReq
         logger.exception("Probe ablation failed")
         raise HTTPException(status_code=500, detail="Probe ablation failed")
 
-    return {
+    out = {
         "model": model_id,
         "num_layers": result["num_layers"],
         "hidden_dim": result["hidden_dim"],
@@ -858,6 +875,8 @@ async def ablate_probe_for(db: Session, current_user: User, body: AblateProbeReq
         "behaviour": result["behaviour"],
         "cost": cost,
     }
+    await _keep(db, current_user.id, "probe_ablate", body, out, model, cost, parent)
+    return out
 
 
 async def monitor_probe(db: Session, user_id: int, probe_id: int, model_id: str) -> dict:
@@ -1001,6 +1020,7 @@ async def generalize_probes_for(db: Session, current_user: User, body: Generaliz
     """POST /probes/generalize as the user (also the assistant's). Raises HTTPException as the route does."""
     model = resolve_model(db, current_user.id, body.model)
     specs = await _model_specs(db, current_user.id, body.model)
+    parent = parent_of(db, current_user.id, body.parent_run_id, "probe_generalize", body.model)
     _check_transfer(body.model, body.transfer_model)
     models = [body.model] + ([body.transfer_model] if body.transfer_model else [])
     if body.chat_template and not any(_is_instruct(m) for m in models):
@@ -1090,7 +1110,7 @@ async def generalize_probes_for(db: Session, current_user: User, body: Generaliz
         logger.exception("Probe generalization failed")
         raise HTTPException(status_code=500, detail="Probe generalization failed")
 
-    return {
+    out = {
         "model": body.model,
         "transfer_model": body.transfer_model,
         "models": models,
@@ -1107,6 +1127,11 @@ async def generalize_probes_for(db: Session, current_user: User, body: Generaliz
         "total_tokens": result["total_tokens"],
         "cost": cost,
     }
+    refs = [run_kinds.model_entry("model", model)]
+    if body.transfer_model:
+        refs.append(run_kinds.model_entry("transfer", resolve_model(db, current_user.id, body.transfer_model)))
+    await run_store.record(db, current_user.id, "probe_generalize", body, out, models=refs, cost=cost, parent=parent)
+    return out
 
 
 # SAE features: which SAE features lie along a probe's direction, and probes on a few of them
@@ -1250,6 +1275,7 @@ async def sae_probe_for(db: Session, current_user: User, body: SaeProbeRequest) 
     """The SAE comparison route's logic, callable without a request (the assistant's compare_probe_sae)."""
     model_id, probe = _resolve_probe(db, current_user.id, body.probe_id, body.probe, body.model)
     model, specs = await _probe_model(db, current_user.id, model_id, probe)
+    parent = parent_of(db, current_user.id, body.parent_run_id, "probe_sae", model_id)
     info = _resolve_sae(db, current_user.id, model_id, specs, body.sae, probe.layer)
     if not np.any(np.asarray(probe.weights)):
         raise HTTPException(status_code=400, detail="The probe's weights are all zeros")
@@ -1334,7 +1360,7 @@ async def sae_probe_for(db: Session, current_user: User, body: SaeProbeRequest) 
         for i in referenced
     ]
 
-    return {
+    out = {
         "model": model_id,
         "layer": probe.layer,
         "pooling": probe.pooling,
@@ -1353,6 +1379,8 @@ async def sae_probe_for(db: Session, current_user: User, body: SaeProbeRequest) 
         "total_tokens": result["total_tokens"],
         "cost": cost,
     }
+    await _keep(db, current_user.id, "probe_sae", body, out, model, cost, parent)
+    return out
 
 
 # Saved probes

@@ -197,6 +197,7 @@ class InferenceRouter:
         stop_at_eos: bool = False,
         stop_key: Optional[str] = None,
         probe: Optional[dict] = None,
+        outcome_key: Optional[str] = None,
     ) -> AsyncIterator[str | dict]:
         """
         Stream text generation.
@@ -213,6 +214,9 @@ class InferenceRouter:
             stop_key: The generation ends early once this key is stopped
                 (services.generation_control)
             probe: {"layer", "weights", "bias"} of a probe to score each token with
+            outcome_key: The run the generation is kept as: a GPU worker records its text and
+                token counts under it when it ends, so the sweeper can settle and keep the
+                generation if this process dies first (services/maintenance.py)
 
         Yields:
             Generated text tokens, the probe's {"event": "probe", ...} scores (with a probe),
@@ -229,6 +233,8 @@ class InferenceRouter:
             from services.modal_inference import get_inference_worker
 
             worker = get_inference_worker(self.get_gpu_tier(model.name))
+            if outcome_key is not None:
+                kwargs["outcome_key"] = outcome_key
             async for item in worker().generate_stream.remote_gen.aio(
                 model_id=model.name, report_usage=True, stop_key=stop_key,
                 **kwargs, **model.worker_kwargs(),

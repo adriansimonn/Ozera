@@ -90,6 +90,19 @@ class Loaded:
     kept: bool = True
 
 
+@dataclass
+class Parent:
+    """The run a follow-up follows (find_parent)."""
+
+    public_id: str
+    kind: str
+    # False: it couldn't be kept and is only in this process's memory, so its follow-ups aren't kept either
+    kept: bool
+    models: list
+    row_id: Optional[str] = None
+    root_id: Optional[str] = None
+
+
 # Keys and encoding
 
 def run_prefix(user_id: int, run_id: str) -> str:
@@ -134,16 +147,20 @@ def model_changed(models: Optional[list], versions: Optional[dict[str, str]]) ->
     return any(m.get("kind") == "custom" and versions.get(m.get("id")) != m.get("version") for m in models or [])
 
 
-def info(row: Run, versions: Optional[dict[str, str]] = None) -> dict:
-    """A run as lists and responses show it. With versions (the user's custom models' current ones), whether its model has changed."""
+def info(row: Run, versions: Optional[dict[str, str]] = None, parent: Optional[str] = None) -> dict:
+    """
+    A run as lists and responses show it. With versions (the user's custom models' current
+    ones), whether its model has changed. parent: for a follow-up, the ID of the run it follows.
+    """
     expired = row.status in ("expiring", "expired")
     capture = {}
-    if row.kind == "generation":
+    if row.kind == "generation" and row.view != kinds.TEXT:
         # A capture's attention can go before the rest of it (attention_expires_at)
         capture = {"attention": None if expired else attention_state(row.parts), "attention_expires_at": _iso(row.attention_expires_at)}
     return {
         **capture,
         "model_changed": model_changed(row.models, versions),
+        "parent": parent,
         "id": row.public_id,
         "kind": row.kind,
         "view": row.view,
@@ -228,6 +245,29 @@ def new_public_id(kind: str) -> str:
     return f"{kind}-{secrets.token_hex(4)}"
 
 
+def find_parent(db: Session, user_id: int, public_id: Optional[str], kinds_allowed: tuple[str, ...]) -> Optional[Parent]:
+    """
+    The run a follow-up says it follows (its request's parent_run_id), if it is one of this
+    user's runs of a kind it can follow and still has its result: a stored run, or one that
+    couldn't be kept and is held in memory. None for anything else (another user's ID, another
+    kind, an expired run): the follow-up is then kept on its own.
+    """
+    public_id = (public_id or "").strip()
+    if not public_id:
+        return None
+    held = cache.get(user_id, public_id)
+    if held is not None and not held.kept:
+        return Parent(public_id, held.kind, False, list(held.info.get("models") or [])) if held.kind in kinds_allowed else None
+    row = (
+        db.query(Run.id, Run.root_id, Run.kind, Run.status, Run.models)
+        .filter(Run.user_id == user_id, Run.public_id == public_id)
+        .first()
+    )
+    if row is None or row.kind not in kinds_allowed or row.status != "stored":
+        return None
+    return Parent(public_id, row.kind, True, list(row.models or []), row.id, row.root_id)
+
+
 async def record(
     db: Session,
     user_id: int,
@@ -238,29 +278,57 @@ async def record(
     models: list[dict],
     cost: float,
     view: Optional[str] = None,
+    parent: Optional[Parent] = None,
+    public_id: Optional[str] = None,
+    saved: bool = False,
+    created_at: Optional[datetime] = None,
+    raw: Optional[bytes] = None,
 ) -> dict:
     """
     Keep a run that was just charged. Sets response["run_id"] and response["stored"], and
-    returns the latter: {"kept": True, "run_id", "bytes", "expires_at"}, or {"kept": False,
-    "reason"} ("error": the store failed; "too_large": over what its charge pays to write).
-    Never raises: the run was paid for, and is returned whatever the store does.
+    returns the latter: {"kept": True, "run_id", "bytes", "expires_at", "saved"}, or {"kept":
+    False, "reason"} ("error": the store failed; "too_large": over what its charge pays to
+    write; "parent": it follows a run that couldn't be kept). Never raises: the run was paid
+    for, and is returned whatever the store does.
+
+    A follow-up (parent) goes with its root: it restarts the 30 days of an unsaved tree, and is
+    saved with a saved root when it fits the limit; when it doesn't it is kept unsaved for its
+    own 30 days, and "note" says "storage_full".
 
     Args:
         request: The route's request (a pydantic model or a dict); the run's inputs
         response: The route's result, before its response model
         models: The models it ran on (kinds.model_entry of each resolved ModelRef)
         cost: What it was charged, in USD
+        parent: The run it follows (find_parent)
+        public_id: Its ID, when it isn't a new one (a circuit graph's is its job's)
+        saved: Keep it saved from the start, counted against the limit even past it (a circuit
+            graph from before graphs were stored runs)
+        created_at: When it was made, when that isn't now
+        raw: The result's JSON as it arrived, stored as it is instead of the response encoded again
     """
-    public_id = new_public_id(kind)
+    public_id = public_id or new_public_id(kind)
     response["run_id"] = public_id
     inputs: dict = {}
     doc: Optional[dict] = None
     packed = None
+    row_info = None
     try:
         inputs = request.model_dump(mode="json") if hasattr(request, "model_dump") else copy.deepcopy(request)
-        doc, raw_bytes, gz = await asyncio.to_thread(_pack, kind, view, response)
+        if raw is not None:
+            # What is read back later is the JSON as it arrived: without what this storing adds to the response
+            doc = {key: value for key, value in response.items() if key not in ("run_id", "stored")}
+            raw_bytes, gz = len(raw), await asyncio.to_thread(gzip.compress, raw, GZIP_LEVEL)
+        else:
+            doc, raw_bytes, gz = await asyncio.to_thread(_pack, kind, view, response)
         packed = (raw_bytes, gz)
-        stored, row_info = await _keep(db, user_id, kind, view, public_id, inputs, doc, gz, models, cost)
+        if parent is not None and not parent.kept:
+            # It follows a run that is only in this process's memory: it goes the same way
+            stored = {"kept": False, "reason": "parent"}
+        else:
+            stored, row_info = await _keep(
+                db, user_id, kind, view, public_id, inputs, doc, gz, models, cost, parent=parent, saved=saved, created_at=created_at,
+            )
     except Exception:
         logger.exception("Couldn't keep %s run %s of user %s", kind, public_id, user_id)
         try:
@@ -274,11 +342,12 @@ async def record(
         # A run that wasn't kept is held as it is; if even its JSON couldn't be made, as the route built it
         held = doc if doc is not None else response
         if row_info is None:
-            title, model, summary = (kinds.describe(kind, view, doc) if doc is not None else (kinds.label(kind, view), None, {}))
+            title, model, summary = (kinds.describe(kind, view, doc, inputs) if doc is not None else (kinds.label(kind, view), None, {}))
             row_info = {
                 "id": public_id, "kind": kind, "view": view, "page": kinds.KINDS[kind].page, "label": kinds.label(kind, view),
                 "title": title[:200], "model": model, "models": models, "summary": _fit_summary(summary), "status": "unkept",
                 "saved": False, "bytes": 0, "cost": float(cost), "created_at": _iso(datetime.utcnow()), "expires_at": None,
+                "parent": parent.public_id if parent is not None else None,
             }
         cache.put(cache.Entry(user_id, public_id, kind, view, held, inputs, row_info, kept=bool(stored["kept"]), size=size))
     except Exception:
@@ -290,7 +359,7 @@ async def record(
 
 async def _keep(
     db: Session, user_id: int, kind: str, view: Optional[str], public_id: str, inputs: dict, doc: dict, gz: bytes,
-    models: list[dict], cost: float,
+    models: list[dict], cost: float, parent: Optional[Parent] = None, saved: bool = False, created_at: Optional[datetime] = None,
 ) -> tuple[dict, Optional[dict]]:
     """Write a run's objects, then its row. Returns (stored, the row's info when it was kept)."""
     store = get_blobstore()
@@ -319,39 +388,60 @@ async def _keep(
             written.append(key)
             parts["result"] = {"key": key, "bytes": len(gz), "type": "application/json", "encoding": "gzip"}
 
-        title, model, summary = kinds.describe(kind, view, doc)
+        title, model, summary = kinds.describe(kind, view, doc, inputs)
         now = datetime.utcnow()
-        row = Run(
-            id=run_id, user_id=user_id, public_id=public_id, kind=kind, view=view, status="stored", parent_id=None, root_id=run_id,
-            title=title[:200], pinned=False, model=model, models=models, inputs=row_inputs, summary=_fit_summary(summary),
-            result=gz if inline else None, parts=parts, store=store.name, format=kinds.KINDS[kind].format, bytes=0,
-            cost_usd=Decimal(str(round(float(cost), 4))), created_at=now, finalized_at=now, expires_at=now + timedelta(days=RECENT_DAYS),
-        )
-        for attempt in (0, 1):
+
+        def row_for(parent: Optional[Parent]) -> Run:
+            return Run(
+                id=run_id, user_id=user_id, public_id=public_id, kind=kind, view=view, status="stored",
+                parent_id=parent.row_id if parent is not None else None, root_id=parent.root_id if parent is not None else run_id,
+                title=title[:200], pinned=False, model=model, models=models, inputs=row_inputs, summary=_fit_summary(summary),
+                result=gz if inline else None, parts=parts, store=store.name, format=kinds.format_of(kind, view), bytes=0,
+                cost_usd=Decimal(str(round(float(cost), 4))), created_at=created_at or now, finalized_at=now,
+                expires_at=now + timedelta(days=RECENT_DAYS),
+            )
+
+        row = row_for(parent)
+        stored_again = False
+        while True:
             try:
-                unused = _insert(db, row, blobs, len(gz))
+                unused, note = _insert(db, row, blobs, len(gz), force_saved=saved)
                 break
+            except _ParentGone:
+                # The run it follows expired or was deleted just now: it is kept on its own
+                db.rollback()
+                parent = None
+                row = row_for(None)
             except (_BlobVanished, IntegrityError) as e:
                 # An input blob this run counted on was deleted with its last other reference
                 # just now: store it again, once
                 db.rollback()
-                if attempt or not blobs:
+                if stored_again or not blobs:
                     raise
+                stored_again = True
                 logger.info("Storing run %s's inputs again (%s)", public_id, type(e).__name__)
                 for b in blobs:
                     if b.key is None:
                         b.key = _input_key(user_id, b.sha256)
                         await store.put(b.key, b.data, "application/json", "gzip")
                         written.append(b.key)
+                row = row_for(parent)
     except Exception:
         await _delete_quietly(store, written)
         raise
     # Copies another request stored first (the same upload, sent twice at once)
     await _delete_quietly(store, unused)
-    return {"kept": True, "run_id": public_id, "bytes": int(row.bytes), "expires_at": _iso(row.expires_at)}, info(row)
+    stored = {"kept": True, "run_id": public_id, "bytes": int(row.bytes), "expires_at": _iso(row.expires_at), "saved": bool(row.pinned)}
+    if note:
+        stored["note"] = note
+    return stored, info(row, parent=parent.public_id if parent is not None else None)
 
 
 class _BlobVanished(Exception):
+    pass
+
+
+class _ParentGone(Exception):
     pass
 
 
@@ -361,14 +451,26 @@ def _existing_blobs(db: Session, user_id: int, shas: list[str]) -> set[str]:
     return {sha for (sha,) in db.query(RunBlob.sha256).filter(RunBlob.user_id == user_id, RunBlob.sha256.in_(shas))}
 
 
-def _insert(db: Session, row: Run, blobs: list[_Blob], result_bytes: int) -> list[str]:
+def _insert(db: Session, row: Run, blobs: list[_Blob], result_bytes: int, force_saved: bool = False) -> tuple[list[str], Optional[str]]:
     """
     One transaction: the run's row, its input blobs' rows (those not there yet) and references,
-    and its bytes counted. Returns the keys this call wrote that another request's row made
-    unnecessary. No await inside.
+    and its bytes counted. A follow-up's root is read under a lock first, so the tree can't be
+    expired or deleted between that and this commit: with an unsaved root, the whole tree's 30
+    days start again; with a saved one, the follow-up is saved too if it fits the limit.
+    Returns (the keys this call wrote that another request's row made unnecessary, "storage_full"
+    when it follows a saved run and didn't fit). No await inside.
+
+    Raises:
+        _ParentGone: its root is no longer stored
     """
     unused: list[str] = []
     total = result_bytes
+    root_saved = False
+    if row.parent_id is not None:
+        root = db.query(Run.status, Run.pinned).filter(Run.id == row.root_id).with_for_update().first()
+        if root is None or root.status != "stored":
+            raise _ParentGone()
+        root_saved = bool(root.pinned)
     db.add(row)
     db.flush()
     for b in blobs:
@@ -388,9 +490,24 @@ def _insert(db: Session, row: Run, blobs: list[_Blob], result_bytes: int) -> lis
         db.add(RunInputRef(run_id=row.id, blob_id=found.id))
         total += int(found.bytes)
     row.bytes = total
-    usage.add_recent(db, row.user_id, total)
+    note = None
+    if force_saved:
+        # Saved whatever the limit says: nothing the account already had is lost to it
+        row.pinned, row.expires_at = True, None
+        usage.add_saved(db, row.user_id, usage.run_counted(row), 1)
+    elif root_saved and usage.claim_saved(db, row.user_id, usage.run_counted(row), 1, 0):
+        row.pinned, row.expires_at = True, None
+    else:
+        usage.add_recent(db, row.user_id, total)
+        if root_saved:
+            note = "storage_full"
+        elif row.parent_id is not None:
+            db.flush()
+            db.query(Run).filter(Run.root_id == row.root_id, Run.status == "stored", Run.pinned.is_(False)).update(
+                {"expires_at": row.expires_at}, synchronize_session=False,
+            )
     db.commit()
-    return unused
+    return unused, note
 
 
 async def _delete_quietly(store, keys: list[str]) -> None:
@@ -473,10 +590,11 @@ async def load(db: Session, user_id: int, public_id: str, kind: Optional[str] = 
         cache.drop(user_id, public_id)
 
     row = _check_readable(_row(db, user_id, public_id), kind)
-    if row.kind == "generation":
+    if not kinds.has_document(row.kind, row.view):
         # A capture is read piece by piece (services/runs/captures.py), not as one document
         raise RunNotFound()
-    row_info, inline, parts, row_inputs, store_name, run_id = info(row), row.result, row.parts or {}, row.inputs or {}, row.store, row.id
+    row_info = info(row, parent=_parent_public_id(db, row))
+    inline, parts, row_inputs, store_name, run_id = row.result, row.parts or {}, row.inputs or {}, row.store, row.id
     keys = dict(
         db.query(RunBlob.sha256, RunBlob.key).join(RunInputRef, RunInputRef.blob_id == RunBlob.id).filter(RunInputRef.run_id == run_id)
     )
@@ -495,16 +613,39 @@ async def load(db: Session, user_id: int, public_id: str, kind: Optional[str] = 
     return Loaded(row_info, doc, inputs)
 
 
+def _parent_public_id(db: Session, row: Run) -> Optional[str]:
+    if row.parent_id is None:
+        return None
+    return db.query(Run.public_id).filter(Run.id == row.parent_id).scalar()
+
+
+def follow_ups(db: Session, row: Run, versions: Optional[dict[str, str]] = None) -> list[dict]:
+    """A run's follow-ups that still have their result, newest first."""
+    rows = (
+        db.query(Run)
+        .filter(Run.user_id == row.user_id, Run.root_id == row.root_id, Run.parent_id.isnot(None), Run.status == "stored")
+        .order_by(Run.created_at.desc(), Run.id)
+        .all()
+    )
+    return [info(r, versions, parent=row.public_id) for r in rows]
+
+
 def get_info(db: Session, user_id: int, public_id: str) -> dict:
-    """A run's info and what can be read of it (parts and input blobs by name, with sizes). Raises RunNotFound."""
+    """
+    A run's info and what can be read of it (parts and input blobs by name, with sizes), and
+    for a root its follow-ups. Raises RunNotFound.
+    """
     row = _row(db, user_id, public_id)
     if row is None or row.status not in LISTED + ("lost",):
         raise RunNotFound()
-    out = info(row, custom_model_versions(db, user_id))
+    versions = custom_model_versions(db, user_id)
+    out = info(row, versions, parent=_parent_public_id(db, row))
     if row.status in ("expiring", "expired"):
         out["inputs"] = kinds.record_inputs(row.kind, row.inputs)
         out["parts"] = []
+        out["follow_ups"] = []
         return out
+    out["follow_ups"] = follow_ups(db, row, versions) if row.parent_id is None else []
     out["inputs"] = row.inputs
     names = []
     if row.result is not None:
@@ -551,10 +692,19 @@ def part_location(db: Session, user_id: int, public_id: str, name: str) -> tuple
 
 def list_runs(
     db: Session, user_id: int, page: Optional[str] = None, kind: Optional[str] = None, q: Optional[str] = None,
-    sort: str = "newest", limit: int = 50, offset: int = 0, saved: Optional[bool] = None,
+    sort: str = "newest", limit: int = 50, offset: int = 0, saved: Optional[bool] = None, parent: Optional[str] = None,
 ) -> tuple[list[dict], int]:
-    """A page of the user's runs (roots; expired ones as records), and how many there are. saved: only saved ones, or only unsaved."""
-    query = db.query(Run).filter(Run.user_id == user_id, Run.status.in_(LISTED), Run.parent_id.is_(None))
+    """
+    A page of the user's runs (roots; expired ones as records), and how many there are. saved:
+    only saved ones, or only unsaved. parent: a run's follow-ups instead of roots.
+    """
+    if parent:
+        root = _row(db, user_id, parent)
+        if root is None:
+            return [], 0
+        query = db.query(Run).filter(Run.user_id == user_id, Run.status.in_(LISTED), Run.root_id == root.root_id, Run.parent_id.isnot(None))
+    else:
+        query = db.query(Run).filter(Run.user_id == user_id, Run.status.in_(LISTED), Run.parent_id.is_(None))
     if saved is not None:
         query = query.filter(Run.pinned.is_(bool(saved)))
     if page:
@@ -572,7 +722,7 @@ def list_runs(
         order = (Run.created_at.desc(), Run.id)
     rows = query.order_by(*order).offset(offset).limit(limit).all()
     versions = custom_model_versions(db, user_id) if any(m.get("kind") == "custom" for row in rows for m in row.models or []) else {}
-    return [info(row, versions) for row in rows], total
+    return [info(row, versions, parent=parent or None) for row in rows], total
 
 
 def rename(db: Session, user_id: int, public_id: str, title: str) -> dict:
@@ -583,7 +733,7 @@ def rename(db: Session, user_id: int, public_id: str, title: str) -> dict:
     row.title = " ".join(title.split())[:200] or row.title
     db.commit()
     cache.drop(user_id, row.public_id)
-    return info(row, custom_model_versions(db, user_id))
+    return info(row, custom_model_versions(db, user_id), parent=_parent_public_id(db, row))
 
 
 def _tree(db: Session, user_id: int, public_id: str) -> tuple[Run, list[Run]]:
@@ -636,16 +786,18 @@ def save(db: Session, user_id: int, public_id: str) -> dict:
 def unsave(db: Session, user_id: int, public_id: str, now: Optional[datetime] = None) -> dict:
     """
     Stop saving a run: it and its follow-ups stop counting against the limit and are unsaved
-    runs again, until the later of RECENT_DAYS from when each was made and UNSAVE_GRACE from
-    now (so saving and unsaving can't keep a run for longer than either rule alone).
+    runs again, until the later of RECENT_DAYS from when the newest of them was made and
+    UNSAVE_GRACE from now (so saving and unsaving can't keep a run for longer than either rule alone).
 
     Raises:
         RunNotFound, RunGone: no such stored root run of this user
     """
     now = now or datetime.utcnow()
     row, tree = _tree(db, user_id, public_id)
+    # One time for the tree, from its newest run (a follow-up restarts its tree's 30 days), so
+    # a root never goes before a run that follows it
+    until = max(max(r.created_at for r in tree) + timedelta(days=RECENT_DAYS), now + UNSAVE_GRACE)
     for r in [r for r in tree if r.pinned]:
-        until = max(r.created_at + timedelta(days=RECENT_DAYS), now + UNSAVE_GRACE)
         values = {"pinned": False, "expires_at": until}
         if r.kind == "generation" and attention_state(r.parts) == "kept":
             # Its attention's own time again, by the same rule
@@ -740,7 +892,12 @@ async def finish(db: Session, run_id: str) -> bool:
         db.rollback()
         return False
     user_id, status, kind, row_inputs, store_name, summary = row.user_id, row.status, row.kind, row.inputs, row.store, row.summary
+    # A follow-up kept while its root was being deleted points to this row: it goes first
+    late = [r for (r,) in db.query(Run.id).filter(Run.parent_id == run_id)] if status == "deleting" else []
     _end_read(db)
+    for child in late:
+        _mark(db, child, "deleting", REMOVABLE)
+        await finish(db, child)
 
     store = _store_named(store_name)
     keys = [b.key for b in await store.list(run_prefix(user_id, run_id))]
@@ -763,26 +920,25 @@ async def finish(db: Session, run_id: str) -> bool:
 
 async def delete(db: Session, user_id: int, public_ids: Optional[list[str]] = None, unsaved: bool = False) -> int:
     """
-    Delete a user's runs by ID, or with unsaved every run that isn't saved: each tree's rows
-    are marked, its objects deleted, then its rows. A deleted run leaves nothing. Returns how
-    many runs were deleted; IDs that aren't the user's are skipped.
+    Delete a user's runs by ID, or with unsaved every run that isn't saved: the rows are marked,
+    their objects deleted, then the rows. A root goes with its follow-ups; a follow-up named by
+    its own ID goes alone. A deleted run leaves nothing. Returns how many runs were deleted;
+    IDs that aren't the user's are skipped.
     """
-    query = db.query(Run.root_id).filter(Run.user_id == user_id, Run.status.in_(REMOVABLE))
+    conditions = [Run.user_id == user_id, Run.status.in_(REMOVABLE)]
     if unsaved:
-        query = query.filter(Run.pinned.is_(False))
+        conditions.append(Run.pinned.is_(False))
     else:
         ids = [i.strip() for i in (public_ids or []) if i and i.strip()]
-        if not ids:
+        named = db.query(Run.id, Run.parent_id).filter(*conditions, Run.public_id.in_(ids)).all() if ids else []
+        if not named:
+            _end_read(db)
             return 0
-        query = query.filter(Run.public_id.in_(ids))
-    roots = sorted({root for (root,) in query})
-    # Newest first: a follow-up's row goes before the run it points to
-    tree = [
-        run_id
-        for (run_id,) in db.query(Run.id)
-        .filter(Run.user_id == user_id, Run.root_id.in_(roots), Run.status.in_(REMOVABLE))
-        .order_by(Run.created_at.desc(), Run.parent_id.is_(None))
-    ] if roots else []
+        roots = [r.id for r in named if r.parent_id is None]
+        chosen = Run.id.in_([r.id for r in named])
+        conditions.append(or_(chosen, Run.root_id.in_(roots)) if roots else chosen)
+    # Follow-ups first: each points to the run it follows
+    tree = [run_id for (run_id,) in db.query(Run.id).filter(*conditions).order_by(Run.parent_id.is_(None), Run.created_at.desc())]
     _end_read(db)
 
     deleted = 0
@@ -828,7 +984,7 @@ async def finish_marked(db: Session, batch: int = 200) -> int:
         run_id
         for (run_id,) in db.query(Run.id)
         .filter(Run.status.in_(("expiring", "deleting")))
-        .order_by(Run.created_at.desc(), Run.parent_id.is_(None))
+        .order_by(Run.parent_id.is_(None), Run.created_at.desc())
         .limit(batch)
     ]
     _end_read(db)
@@ -862,8 +1018,8 @@ def purge(db: Session, now: Optional[datetime] = None) -> int:
 # generation ends, one conditional update turns the row into a stored capture and settles the
 # charge to the tokens used; a row whose time passed belongs to a dead process and is the
 # sweeper's (services/maintenance.py), which does the same from what the worker recorded, or
-# refunds. A text-only stream has a pending row too, removed when it settles: its result isn't
-# stored yet.
+# refunds. A text-only stream goes the same way: its row becomes a stored run of the view
+# "text", whose result is one small document (its text, counts and settings).
 
 # A pending row is the sweeper's once its expires_at passes; the stream pushes it forward while it lives
 STREAM_HEARTBEAT_SECONDS = 20
@@ -880,9 +1036,24 @@ class StaleStream:
     model: Optional[str]
     capture: bool  # Its capture was to be stored, so its worker recorded an outcome
     since: datetime  # When its process last pushed its time forward
+    text: bool = False  # A text-only generation that was to be stored: its worker recorded its text
 
 
-def open_stream(db: Session, user_id: int, model: str, hold_usd: Optional[float], capture: Optional[dict] = None) -> str:
+def text_plan(model, body: Any) -> dict:
+    """
+    What a text-only generation's row holds from the start: its request (the prompt in the row
+    when it fits; a longer one is read from its document, which always has it), the model with
+    its version, and the start of the prompt for lists.
+    """
+    inputs = body.model_dump(mode="json", exclude={"generation_id"})
+    if len(_dump(inputs)) > INPUTS_MAX_BYTES:
+        inputs["prompt"] = {"$part": "result"}
+    return {"inputs": inputs, "models": [kinds.model_entry("model", model)], "summary": kinds.generation_opening(body.prompt)}
+
+
+def open_stream(
+    db: Session, user_id: int, model: str, hold_usd: Optional[float], capture: Optional[dict] = None, text: Optional[dict] = None,
+) -> str:
     """
     A pending row for a generation that is about to start. For a stream, hold_usd is what it
     was just charged up front. Not committed: the caller commits it with the charge, so neither
@@ -891,15 +1062,17 @@ def open_stream(db: Session, user_id: int, model: str, hold_usd: Optional[float]
     Args:
         capture: For a generation whose capture will be stored: what its row holds from the
             start, {"inputs", "models", "summary"} (services/runs/captures.py: plan)
+        text: The same for a text-only generation (text_plan)
     """
     run_id = str(uuid.uuid4())
     now = datetime.utcnow()
-    capture = capture or {}
+    capture = capture or text or {}
     db.add(Run(
         id=run_id, user_id=user_id, public_id=run_id, kind="generation", status="pending", root_id=run_id, model=model,
+        view=kinds.TEXT if text else None,
         title=kinds.generation_title(model) if capture else None,
         inputs=capture.get("inputs"), models=capture.get("models"), summary=capture.get("summary"),
-        format=kinds.KINDS["generation"].format if capture else 1,
+        format=kinds.KINDS["generation"].format if capture and not text else 1,
         hold_usd=Decimal(str(round(float(hold_usd), 4))) if hold_usd is not None else None,
         created_at=now, expires_at=now + timedelta(seconds=STREAM_STALE_SECONDS),
     ))
@@ -928,7 +1101,7 @@ def stale_streams(db: Session, now: Optional[datetime] = None, batch: int = 100)
     """Pending generations whose process stopped pushing their time forward."""
     now = now or datetime.utcnow()
     rows = (
-        db.query(Run.id, Run.user_id, Run.hold_usd, Run.model, Run.format, Run.expires_at)
+        db.query(Run.id, Run.user_id, Run.hold_usd, Run.model, Run.format, Run.expires_at, Run.view)
         .filter(Run.kind == "generation", Run.status == "pending", Run.expires_at < now)
         .limit(batch)
         .all()
@@ -936,7 +1109,8 @@ def stale_streams(db: Session, now: Optional[datetime] = None, batch: int = 100)
     return [
         StaleStream(
             r.id, r.user_id, float(r.hold_usd) if r.hold_usd is not None else None, r.model,
-            r.format == kinds.KINDS["generation"].format, r.expires_at - timedelta(seconds=STREAM_STALE_SECONDS),
+            r.format == kinds.KINDS["generation"].format and r.view != kinds.TEXT, r.expires_at - timedelta(seconds=STREAM_STALE_SECONDS),
+            text=r.view == kinds.TEXT,
         )
         for r in rows
     ]
@@ -1066,6 +1240,137 @@ def finalize_generation(
     usage.add_recent(db, user_id, total)
     stored = {"kept": True, "run_id": run_id, "bytes": total, "expires_at": _iso(expires_at), "attention_expires_at": _iso(attention_expires_at)}
     return {"stored": stored, "refunded": refunded, "cost": cost}
+
+
+# Text-only generations
+
+# Positions of a monitoring probe's trace a text generation keeps
+TEXT_TRACE_MAX = 4096
+
+
+def text_document(inputs: Optional[dict], model: Optional[str], outcome: dict) -> dict:
+    """
+    A text-only generation's stored document: its text, the token counts it was charged by,
+    why it ended, the settings it ran with, and a monitoring probe's trace when it had one.
+
+    Args:
+        inputs: Its request, as its row holds it
+        outcome: {"text", "prompt", "prompt_tokens", "generated_tokens", "finish_reason", "probe"}:
+            what the stream gave, or what its worker recorded
+    """
+    inputs = inputs if isinstance(inputs, dict) else {}
+    prompt = outcome.get("prompt")
+    if prompt is None and isinstance(inputs.get("prompt"), str):
+        prompt = inputs["prompt"]
+    prompt_tokens, generated_tokens = int(outcome.get("prompt_tokens") or 0), int(outcome.get("generated_tokens") or 0)
+    doc = {
+        "text": outcome.get("text") or "", "prompt": prompt or "", "model": model,
+        "prompt_tokens": prompt_tokens, "generated_tokens": generated_tokens, "total_tokens": prompt_tokens + generated_tokens,
+        "finish_reason": outcome.get("finish_reason"),
+        **{key: inputs.get(key) for key in ("max_tokens", "temperature", "top_k", "top_p", "stop_at_eos", "probe_id")},
+    }
+    probe = outcome.get("probe")
+    if isinstance(probe, dict) and probe.get("scores"):
+        scores = [s if isinstance(s, (int, float)) and s == s and abs(s) != float("inf") else None for s in probe["scores"][:TEXT_TRACE_MAX]]
+        doc["probe"] = {
+            "layer": probe.get("layer"), "prompt_tokens": probe.get("prompt_tokens"),
+            "tokens": list(probe.get("tokens") or [])[:TEXT_TRACE_MAX], "scores": scores,
+        }
+    return doc
+
+
+@dataclass
+class PackedText:
+    doc: dict
+    result: Optional[bytes]  # The gzipped document, when it is kept in its row
+    parts: dict  # Else its object
+    size: int
+    raw_size: int
+
+
+async def pack_text(user_id: int, run_id: str, doc: dict) -> PackedText:
+    """
+    A text generation's document ready for its row: gzipped, and written to the store first
+    when it is too large for the row (object before row). Raises when that write fails.
+    """
+    raw = _dump(doc)
+    gz = await asyncio.to_thread(gzip.compress, raw, GZIP_LEVEL)
+    if len(gz) <= INLINE_MAX_BYTES:
+        return PackedText(doc, gz, {}, len(gz), len(raw))
+    key = _result_key(user_id, run_id)
+    await get_blobstore().put(key, gz, "application/json", "gzip")
+    return PackedText(doc, None, {"result": {"key": key, "bytes": len(gz), "type": "application/json", "encoding": "gzip"}}, len(gz), len(raw))
+
+
+def finalize_text(
+    db: Session,
+    run_id: str,
+    packed: PackedText,
+    *,
+    charged_usd: Optional[float] = None,
+    description: Optional[str] = None,
+    now: Optional[datetime] = None,
+    stale: bool = False,
+) -> Optional[dict]:
+    """
+    Turn a text-only generation's pending row into its stored run: one conditional update on
+    status = 'pending' (a second caller matches nothing), with the up-front charge settled to
+    the tokens used and the bytes counted in the same transaction. Not committed: the caller
+    commits. A document too large for the row is already in the store (pack_text).
+
+    Returns:
+        {"stored": what the response says of it, "refunded": USD given back, "cost": USD it
+        cost in the end, "info": the run as lists show it}, or None when the row was no longer pending
+    """
+    now = now or datetime.utcnow()
+    row = db.query(Run).filter(Run.id == run_id).populate_existing().first()
+    if row is None or row.status != "pending" or row.kind != "generation":
+        return None
+    user_id, model, opening, doc = row.user_id, row.model, dict(row.summary or {}), packed.doc
+    expires_at = now + timedelta(days=RECENT_DAYS)
+    summary = _fit_summary(kinds.generation_summary(opening, doc["prompt_tokens"], doc["generated_tokens"], doc.get("finish_reason")))
+    conditions = [Run.id == run_id, Run.status == "pending"]
+    if stale:
+        conditions.append(Run.expires_at < now)
+    taken = db.query(Run).filter(*conditions).update(
+        {
+            "status": "stored", "view": kinds.TEXT, "result": packed.result, "parts": packed.parts, "store": get_blobstore().name,
+            "bytes": packed.size, "summary": summary, "title": row.title or kinds.generation_title(model), "format": kinds.format_of("generation", kinds.TEXT),
+            "hold_usd": None, "finalized_at": now, "expires_at": expires_at,
+        },
+        synchronize_session=False,
+    )
+    if not taken:
+        return None
+
+    refunded = 0.0
+    cost = 0.0
+    if charged_usd is not None:
+        actual = calculate_inference_cost(doc["prompt_tokens"], doc["generated_tokens"], model_id=model)
+        refunded = settle_inference_uncommitted(
+            db, user_id, charged_usd, actual,
+            description or f"Inference ({model}) settled: {doc['prompt_tokens']} input + {doc['generated_tokens']} output tokens",
+        )
+        cost = round(float(charged_usd) - refunded, 4)
+    db.query(Run).filter(Run.id == run_id).update({"cost_usd": Decimal(str(round(cost, 4)))}, synchronize_session=False)
+    usage.add_recent(db, user_id, packed.size)
+    stored = {"kept": True, "run_id": run_id, "bytes": packed.size, "expires_at": _iso(expires_at), "saved": False}
+    return {"stored": stored, "refunded": refunded, "cost": cost}
+
+
+def hold_text(user_id: int, run_id: str, model: Optional[str], plan: dict, doc: dict, cost: float) -> None:
+    """Hold a text generation that couldn't be kept in this process's memory, as record() does. Never raises."""
+    try:
+        row_info = {
+            "id": run_id, "kind": "generation", "view": kinds.TEXT, "page": kinds.KINDS["generation"].page, "label": kinds.label("generation", kinds.TEXT),
+            "title": kinds.generation_title(model), "model": model, "models": plan.get("models") or [],
+            "summary": kinds.generation_summary(plan.get("summary") or {}, doc["prompt_tokens"], doc["generated_tokens"], doc.get("finish_reason")),
+            "status": "unkept", "saved": False, "bytes": 0, "cost": float(cost), "created_at": _iso(datetime.utcnow()), "expires_at": None,
+            "parent": None,
+        }
+        cache.put(cache.Entry(user_id, run_id, "generation", kinds.TEXT, doc, plan.get("inputs") or {}, row_info, kept=False, size=len(_dump(doc))))
+    except Exception:
+        logger.exception("Couldn't hold text generation %s in memory", run_id)
 
 
 async def delete_prefix(user_id: int, run_id: str) -> None:
