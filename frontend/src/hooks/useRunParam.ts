@@ -4,6 +4,10 @@
  * the page makes puts its ID in the address, so a reload, a link and the Back button all show
  * it. Coming back to the page in the same session reopens the run that was open (runsStore).
  *
+ * A run opens with its follow-ups: the newest of each kind goes back in its view. A follow-up's
+ * own ID opens the run it follows with that follow-up's view shown, and the address then names
+ * the run.
+ *
  * An ID that can't be opened (expired, deleted, someone else's) is reported as `gone`, which the
  * page shows as RunGone in place of its results.
  */
@@ -11,7 +15,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import type { ApiError } from '../api/client'
-import { forgetRun, openRun, readRun, runPath, type RunLoaders, type RunPage, type ShownRun } from '../lib/runs'
+import { forgetRun, openRun, readTree, runPath, type RunLoaders, type RunPage, type ShownRun } from '../lib/runs'
 import { useAuthStore } from '../stores/authStore'
 import { useRunsStore } from '../stores/runsStore'
 import type { RunGoneInfo, StoredRun } from '../types/runs'
@@ -77,24 +81,31 @@ export function useRunParam(page: RunPage, shown: ShownRun | null, loaders: RunL
     const mine = ++request.current
     setOpening(true)
     setGone(null)
-    readRun(urlId)
-      .then((read) => {
+    readTree(urlId)
+      .then(({ root, followUps, focus }) => {
         if (mine !== request.current) return
-        if (read.run.page !== page) {
+        if (root.run.page !== page) {
           // Another page's run: it opens there
-          const path = runPath(read.run)
+          const path = runPath(focus?.run ?? root.run)
           if (path) navigate(path, { replace: true })
           else setGone({ id: urlId, code: 'missing', message: 'This run can’t be opened here', run: null })
           return
         }
         // Before the loaders run: the result they show is this run, not a new one
-        applied.current = urlId
-        if (!openRun(read, latest.current)) {
+        const id = root.run.id
+        applied.current = id
+        // A follow-up that follows nothing is the run itself, and its view is the one to show
+        if (!openRun(root, latest.current, true)) {
           applied.current = null
           setGone({ id: urlId, code: 'missing', message: 'This run can’t be opened here', run: null })
           return
         }
-        useRunsStore.getState().setOpen(page, urlId)
+        // Its follow-ups back in their views, oldest first: what the newest one selected is what stays
+        // selected, and the one the address named comes last, with its view shown
+        followUps.filter((child) => child !== focus).reverse().forEach((child) => openRun(child, latest.current, false, root))
+        if (focus) openRun(focus, latest.current, true, root)
+        useRunsStore.getState().setOpen(page, id)
+        if (id !== urlId) setRunParam(id)
       })
       .catch((err: ApiError) => {
         if (mine !== request.current) return

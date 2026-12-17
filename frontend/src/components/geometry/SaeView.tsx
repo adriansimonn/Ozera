@@ -21,6 +21,7 @@ import { formatWidth, refKey, saeBrowserUrl } from '../lab/saeLinks'
 import { atLayer, figureName, supportFigure, tuningFigure } from './geometryFigures'
 import { READ_LABELS, closedPath, exampleText, formatPercent, formatValue, layerName, linePath, sameValues, sequentialColor } from './geometryUtils'
 import { useAssistantPage } from '../../hooks/useAssistantPage'
+import { storedId } from '../../lib/runs'
 import { saePart } from '../assistant/pages/geometry'
 
 const VERDICTS: Record<SaeVerdict, { label: string; title: string; level: Finding['level'] }> = {
@@ -227,7 +228,11 @@ function SaeBody({
   const request = useMemo(
     (): GeometrySaeRequest | null =>
       sae
-        ? { model: run.model, concept: runConceptSpec(run.concept), read: run.read, chat_template: run.chat_template, sae: sae.ref, seed: run.seed }
+        ? {
+            model: run.model, concept: runConceptSpec(run.concept), read: run.read, chat_template: run.chat_template, sae: sae.ref, seed: run.seed,
+            // Kept with the stored run it reads
+            parent_run_id: storedId(run),
+          }
         : null,
     [run, sae],
   )

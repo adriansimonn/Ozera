@@ -21,9 +21,19 @@ import type {
 import { READ_LABELS, bestPosition, defaultDims } from '../components/geometry/geometryUtils'
 import type { GeometryViewId } from '../components/geometry/GeometryViews'
 import { geometryBridge } from '../components/assistant/pages/geometry'
-import { shownRun } from '../lib/runs'
+import { decodeTensorData, type ReadRun } from '../api/client'
+import { refKey } from '../components/lab/saeLinks'
+import { followUpResult, requestOf, shownRun } from '../lib/runs'
+import { deliverRun } from '../stores/assistantStore'
+import type { SaeRef } from '../types/probes'
 import { useAssistantPage } from './useAssistantPage'
 import { useRunParam } from './useRunParam'
+
+// The view each kind of follow-up belongs to, and the tool whose result its view opens
+const FOLLOW_UPS: Record<string, { view: GeometryViewId; tool: string }> = {
+  geometry_steer: { view: 'steer', tool: 'steer_geometry' },
+  geometry_sae: { view: 'sae', tool: 'geometry_sae' },
+}
 
 export type ConceptSource = 'builtin' | 'custom'
 
@@ -228,6 +238,33 @@ export function useGeometryLab(onShowPurchaseCredits?: () => void) {
     return id
   }
 
+  /** A stored run held for the Compare view without being shown; returns its ID among the page's runs. */
+  const holdRun = (result: GeometryRun): number => {
+    const held = result.run_id ? runs.find((r) => r.run.run_id === result.run_id) : undefined
+    if (held) return held.id
+    const id = nextId
+    setNextId(id + 1)
+    const label = `${result.concept.name} · ${modelName(result.model)} · ${READ_LABELS[result.read].toLowerCase()}`
+    // After the run on screen, which stays the newest
+    setRuns((current) => [...current.slice(0, MAX_RUNS - 1), { id, run: result, label }])
+    return id
+  }
+
+  // A stored steering or SAE run, back in its view under the run it follows (its view is per run)
+  const followUp = (read: ReadRun, focus: boolean, root: ReadRun | null) => {
+    const kind = FOLLOW_UPS[read.run.kind]
+    if (!kind || !root) return false
+    const request = requestOf(read)
+    const response = decodeTensorData(followUpResult(read)) as { position?: number }
+    if (focus) {
+      setView(kind.view)
+      if (typeof response.position === 'number') setPosition(response.position)
+    }
+    deliverRun('geometry', kind.tool, read.run.id, {
+      stored: true, run_id: root.run.id, sae: request.sae ? refKey(request.sae as SaeRef) : null, response,
+    })
+  }
+
   // An assistant run: its settings and result, as if the Run button had run it
   const loadRun = (result: GeometryRun) => {
     setModelIdState(result.model)
@@ -342,7 +379,7 @@ export function useGeometryLab(onShowPurchaseCredits?: () => void) {
   }, [run, position])
 
   // The run on screen and the address (?run=) follow each other; a stored run opens through loadRun
-  const stored = useRunParam('geometry', shownRun(run), { geometry: loadRun })
+  const stored = useRunParam('geometry', shownRun(run), { geometry: loadRun, followUp })
 
   const lab = {
     isAuthenticated,
@@ -384,6 +421,7 @@ export function useGeometryLab(onShowPurchaseCredits?: () => void) {
     runId,
     selectRun,
     loadRun,
+    holdRun,
     stored,
     error,
     setError,

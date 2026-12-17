@@ -4,10 +4,14 @@
  * storage limit); an expired one stays listed as a record.
  */
 
-/** What a run's response says about its storing */
+/**
+ * What a run's response says about its storing. A follow-up of a saved run is saved with it
+ * (`saved`), unless the storage limit is full (`note`): it is then kept unsaved for its own 30 days.
+ * One that follows a run that couldn't be kept isn't kept either (`parent`).
+ */
 export type Stored =
-  | { kept: true; run_id: string; bytes: number; expires_at: string }
-  | { kept: false; reason: 'error' | 'too_large' }
+  | { kept: true; run_id: string; bytes: number; expires_at: string | null; saved?: boolean; note?: 'storage_full' }
+  | { kept: false; reason: 'error' | 'too_large' | 'parent' }
 
 export interface RunModel {
   role: string
@@ -21,6 +25,8 @@ export interface RunModel {
 export interface StoredRun {
   /** The run's ID: what its response called run_id */
   id: string
+  /** For a follow-up (a verify of a sweep), the ID of the run it follows: kept, saved and deleted with it */
+  parent?: string | null
   kind: string
   view: string | null
   /** The app page it belongs to */
@@ -60,6 +66,8 @@ export interface RunPart {
 export interface RunDetail extends StoredRun {
   inputs: unknown
   parts: RunPart[]
+  /** Its follow-ups that still have their result, newest first */
+  follow_ups?: StoredRun[]
 }
 
 /** Something besides runs that counts against the storage limit */

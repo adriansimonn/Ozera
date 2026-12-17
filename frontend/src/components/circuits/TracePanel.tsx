@@ -136,12 +136,16 @@ function when(iso: string): string {
   return date.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
 }
 
+/**
+ * Graphs that aren't runs in the account yet: jobs being built, and built ones still to be moved
+ * there (they open all the same). A built graph is a stored run, in the Runs list below.
+ */
 export function GraphList({ lab }: { lab: CircuitLab }) {
-  if (!lab.isAuthenticated) return <div className="pl-hint">Sign in to keep graphs</div>
-  if (lab.jobs.length === 0) return <div className="pl-hint">None yet</div>
+  const jobs = lab.jobs.filter((job) => job.status === 'queued' || job.status === 'running' || (job.status === 'completed' && job.graph === 'volume'))
+  if (!lab.isAuthenticated || jobs.length === 0) return null
   return (
-    <div className="ct-jobs" data-assist="circuits.graph">
-      {lab.jobs.map((job) => {
+    <div className="ct-jobs">
+      {jobs.map((job) => {
         const open = lab.graph?.job_id === job.job_id
         const done = job.status === 'completed'
         return (

@@ -2,17 +2,20 @@
  * A page's stored runs, newest first, ten at a time: each opens on the page by its address
  * (`?run=`), and can be saved (kept until deleted, within the storage limit), renamed,
  * downloaded and deleted. Unsaved runs say when they expire; expired ones stay as records.
+ * The run that is open lists its follow-ups under it (a steer of a sweep, an intervention on a
+ * graph): each opens in its view, and goes with its run when that is saved or deleted.
  */
 
 import { useEffect, useState, type FormEvent } from 'react'
 import { MoreHorizontal } from 'lucide-react'
 import { useNavigate } from 'react-router-dom'
-import { errorCode } from '../../api/client'
+import { errorCode, runsClient } from '../../api/client'
 import { usePurchaseCredits } from '../../contexts/PurchaseCreditsContext'
 import type { RunParam } from '../../hooks/useRunParam'
 import { useRuns } from '../../hooks/useRuns'
-import { downloadRun, runExpiry, runLine, type RunPage } from '../../lib/runs'
+import { downloadRun, forgetRun, opensOnPage, runExpiry, runLine, type RunPage } from '../../lib/runs'
 import { useAuthStore } from '../../stores/authStore'
+import { useRunsStore } from '../../stores/runsStore'
 import type { StoredRun } from '../../types/runs'
 import { Spinner } from '../common/Spinner'
 
@@ -39,6 +42,25 @@ export function RunList({ page, param, assist }: Props) {
   const [confirming, setConfirming] = useState<string | null>(null)
   const [busy, setBusy] = useState<{ id: string; action: Action } | null>(null)
   const [failed, setFailed] = useState<{ id: string; message: string; full: boolean } | null>(null)
+  // The open run's follow-ups, newest first
+  const [followUps, setFollowUps] = useState<{ of: string; runs: StoredRun[] } | null>(null)
+  const changed = useRunsStore((s) => s.changed)
+  const openId = param.openId
+
+  useEffect(() => {
+    if (!isAuthenticated || !openId) {
+      setFollowUps(null)
+      return
+    }
+    let cancelled = false
+    runsClient
+      .list({ parent: openId, limit: 50 })
+      .then((response) => !cancelled && setFollowUps({ of: openId, runs: response.runs }))
+      .catch(() => !cancelled && setFollowUps(null))
+    return () => {
+      cancelled = true
+    }
+  }, [isAuthenticated, openId, changed])
 
   // A Delete that isn't confirmed goes back to Delete
   useEffect(() => {
@@ -57,7 +79,12 @@ export function RunList({ page, param, assist }: Props) {
       if (action === 'save' || action === 'unsave') await save(run, action === 'save')
       else if (action === 'rename') await rename(run, title ?? run.title)
       else if (action === 'download') await downloadRun(run)
-      else {
+      else if (run.parent) {
+        // A follow-up goes alone: the run it follows stays open
+        await runsClient.delete(run.id)
+        forgetRun(run.id)
+        useRunsStore.getState().touch()
+      } else {
         await remove(run)
         param.forget(run.id)
       }
@@ -99,13 +126,16 @@ export function RunList({ page, param, assist }: Props) {
       )}
       {loaded && runs.length === 0 && !error && !param.notKept && <div className="rl-note">None yet</div>}
 
-      {runs.map((run) => {
+      {runs.flatMap((root) => [root, ...(followUps?.of === root.id ? followUps.runs : [])]).map((run) => {
         const stored = run.status === 'stored'
-        const open = param.openId === run.id
+        const child = !!run.parent
+        const open = !child && param.openId === run.id
         const working = busy?.id === run.id ? busy.action : null
-        const expiry = run.saved ? null : runExpiry(run)
+        // A follow-up is saved, and expires, with the run it follows: only one left unsaved under a saved run says so
+        const expiry = run.saved || (child && !runs.find((r) => r.id === run.parent)?.saved) ? null : runExpiry(run)
+        const opens = stored ? opensOnPage(run) : !child
         return (
-          <div key={run.id} className={`rl-row${open ? ' is-active' : ''}${stored ? '' : ' is-gone'}`}>
+          <div key={run.id} className={`rl-row${open ? ' is-active' : ''}${stored ? '' : ' is-gone'}${child ? ' is-child' : ''}`}>
             {renaming?.id === run.id ? (
               <form className="rl-rename" onSubmit={(e) => submitName(e, run)}>
                 <input
@@ -126,7 +156,14 @@ export function RunList({ page, param, assist }: Props) {
                 </button>
               </form>
             ) : (
-              <button type="button" className="rl-pick" onClick={() => param.open(run.id)} aria-pressed={open} title={run.title}>
+              <button
+                type="button"
+                className="rl-pick"
+                onClick={() => opens && param.open(run.id)}
+                disabled={!opens}
+                aria-pressed={open}
+                title={opens ? run.title : `${run.title} (download to read it)`}
+              >
                 <span className="rl-title">{run.title}</span>
                 <span className="rl-meta">
                   {open && param.opening ? 'Opening…' : runLine(run)}
@@ -136,7 +173,7 @@ export function RunList({ page, param, assist }: Props) {
 
             <div className="rl-foot">
               <span className="rl-state">
-                {run.saved && <span className="oz-tag">Saved</span>}
+                {run.saved && !child && <span className="oz-tag">Saved</span>}
                 {run.model_changed && (
                   <span className="oz-tag" title="Its custom model was retrained, replaced or deleted since">
                     Model changed
@@ -145,7 +182,7 @@ export function RunList({ page, param, assist }: Props) {
                 {expiry && <span>{expiry}</span>}
               </span>
               <span className="rl-tools">
-                {stored && !run.saved && (
+                {stored && !run.saved && !child && (
                   <button type="button" className="oz-link" disabled={busy !== null} onClick={() => act(run, 'save')} title="Keep until deleted">
                     {working === 'save' ? 'Saving' : 'Save'}
                   </button>
@@ -167,7 +204,7 @@ export function RunList({ page, param, assist }: Props) {
 
             {menu === run.id && (
               <div className="rl-menu" role="group" aria-label="Run actions">
-                {stored && run.saved && (
+                {stored && run.saved && !child && (
                   <button type="button" className="oz-link" disabled={busy !== null} onClick={() => act(run, 'unsave')}>
                     {working === 'unsave' ? 'Unsaving' : 'Unsave'}
                   </button>
@@ -246,6 +283,12 @@ export function RunList({ page, param, assist }: Props) {
         .oz-runs .rl-title { font-size: 0.9rem; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
         .oz-runs .rl-meta { color: var(--oz-fg-dim); font-size: 0.78rem; font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
         .oz-runs .rl-row.is-gone .rl-pick, .oz-runs .rl-row.is-gone .rl-pick:hover { color: var(--oz-fg-faint); }
+        .oz-runs .rl-pick:disabled { cursor: default; }
+        /* A follow-up, under the run it follows */
+        .oz-runs .rl-row.is-child { margin-left: 0.9rem; padding: 0.45rem 0 0.45rem 0.7rem; border-top: none; border-left: 1px solid var(--oz-rule-strong); }
+        .oz-runs .rl-row.is-child:last-of-type { border-bottom: none; }
+        .oz-runs .rl-row.is-child .rl-title { font-size: 0.84rem; }
+        .oz-runs .rl-row.is-child .rl-foot { margin-top: 0.1rem; }
         .oz-runs .rl-foot { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; min-height: 1.6rem; margin-top: 0.3rem; }
         .oz-runs .rl-state { display: flex; flex-wrap: wrap; align-items: center; gap: 0.35rem 0.5rem; min-width: 0; color: var(--oz-fg-dim); font-size: 0.78rem; font-variant-numeric: tabular-nums; }
         .oz-runs .rl-tools { display: flex; align-items: center; gap: 0.75rem; flex: none; font-size: 0.8rem; }

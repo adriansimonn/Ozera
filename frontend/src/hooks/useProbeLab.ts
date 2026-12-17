@@ -23,9 +23,23 @@ import { bestPosition, type EvalSet, type SweepMetric } from '../components/prob
 import type { HeatmapSource } from '../components/probes/TokenHeatmap'
 import type { ProbeViewId } from '../components/probes/ProbeViews'
 import { probeBridge } from '../components/assistant/pages/probes'
-import { shownRun } from '../lib/runs'
+import { refKey } from '../components/lab/saeLinks'
+import { METHOD_SHORT, POOLING_LABELS } from '../components/probes/probeUtils'
+import { followUpResult, requestOf, shownRun, storedId } from '../lib/runs'
+import type { ReadRun } from '../api/client'
+import { deliverRun } from '../stores/assistantStore'
+import type { InlineProbe, SaeRef } from '../types/probes'
 import { useAssistantPage } from './useAssistantPage'
 import { useRunParam } from './useRunParam'
+
+// The view each kind of follow-up belongs to, and the tool whose result its view opens
+const FOLLOW_UPS: Record<string, { view: ProbeViewId; tool: string }> = {
+  probe_score: { view: 'score', tool: 'score_probe' },
+  probe_steer: { view: 'steer', tool: 'steer_probe' },
+  probe_ablate: { view: 'ablate', tool: 'ablate_probe' },
+  probe_sae: { view: 'sae', tool: 'compare_probe_sae' },
+  probe_generalize: { view: 'generalize', tool: 'generalize_probes' },
+}
 
 export type DatasetSource = 'builtin' | 'upload'
 
@@ -311,9 +325,62 @@ export function useProbeLab(onShowPurchaseCredits?: () => void) {
     }
   }
 
+  // A stored run of one of the other views, back in its view with its settings. One made from a
+  // sweep's probe selects that probe again (so its result reads as this probe's); `root` is the
+  // sweep it follows, when it opens with it.
+  const followUp = (read: ReadRun, focus: boolean, root: ReadRun | null) => {
+    const kind = FOLLOW_UPS[read.run.kind]
+    if (!kind) return
+    const request = requestOf(read)
+    const probe = (request.probe ?? null) as InlineProbe | null
+    const probeId = typeof request.probe_id === 'number' ? request.probe_id : null
+    const sweep = root?.run.kind === 'sweep' ? (root.result as ProbeRunResult) : null
+    const position = probe ? probe.layer + 1 : null
+    let key = probeId != null ? `saved:${probeId}` : `run:${read.run.id}`
+    if (probe && sweep && position != null) {
+      key = `sweep:${sweep.model}:${sweep.seed}:${sweep.total_tokens}:${probe.pooling}:${probe.method ?? 'logreg'}:${position}`
+      setPooling(probe.pooling)
+      setPosition(position)
+      if (read.run.kind === 'probe_score') {
+        setMethod(probe.method ?? 'logreg')
+        setHeatmapSource('sweep')
+      } else {
+        setCausalMethod(probe.method ?? 'logreg')
+        setCausalSource('sweep')
+      }
+    } else if (probeId != null) {
+      if (read.run.kind === 'probe_score') setHeatmapSource(`saved:${probeId}`)
+      else setCausalSource(`saved:${probeId}`)
+      if (!savedProbes.some((p) => p.id === probeId)) refreshSaved()
+    }
+    if (focus) setView(kind.view)
+    const saved = savedProbes.find((p) => p.id === probeId) ?? null
+    const std = probe && sweep && position != null ? sweep.poolings[probe.pooling]?.methods[probe.method ?? 'logreg']?.metrics.score_std?.[position] : saved?.normalization.score_std
+    const names = sweep?.dataset.label_names ?? (saved?.dataset.label_names as [string, string] | undefined)
+    deliverRun('probes', kind.tool, read.run.id, {
+      stored: true,
+      key,
+      probe_id: probeId,
+      request,
+      response: followUpResult(read),
+      // The score view's own
+      texts: request.texts ?? [],
+      labels: Array.isArray(names) && names.length === 2 ? names : ['Negative', 'Positive'],
+      scale: std != null ? 2 * std : null,
+      description: probe
+        ? `${read.run.model ?? ''}, layer ${probe.layer}, ${POOLING_LABELS[probe.pooling].toLowerCase()} pooling, ${METHOD_SHORT[probe.method ?? 'logreg']}`
+        : saved
+          ? `${saved.name} (${saved.model_id}, layer ${saved.layer})`
+          : read.run.title,
+      // The SAE view's own
+      sae: request.sae ? refKey(request.sae as SaeRef) : null,
+    })
+  }
+
   // The sweep on screen and the address (?run=) follow each other; a stored sweep opens through loadRun
   const stored = useRunParam('probes', shownRun(run), {
     sweep: (result, request) => loadRun(result, request.testFraction, request.upload, request),
+    followUp,
   })
 
   const lab = {
@@ -365,6 +432,8 @@ export function useProbeLab(onShowPurchaseCredits?: () => void) {
     run,
     loadRun,
     stored,
+    /** The stored sweep on screen, which the other views' runs are kept with (null when it wasn't kept) */
+    parentRunId: storedId(run),
     runTestFraction,
     error,
     setError,

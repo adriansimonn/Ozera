@@ -232,6 +232,8 @@ export function geometryBridge(lab: GeometryLab): BridgeParts {
       // Another view's run: show its run, layer and view (the view's part opens the result)
       const view = VIEW_TOOLS[tool]
       if (!view) return
+      // A stored run put back by the lab itself, which has already chosen the view
+      if (d.stored) return
       lab.setView(view)
       if (tool === 'build_atlas') {
         const model = typeof d.model === 'string' ? d.model : null

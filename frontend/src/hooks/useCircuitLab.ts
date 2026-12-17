@@ -19,7 +19,10 @@ import type {
 } from '../types/circuits'
 import { MAX_INTERVENE_NODES, rankedFeatures, supportingFeatures } from '../components/circuits/circuitUtils'
 import { circuitsBridge } from '../components/assistant/pages/circuits'
+import type { ReadRun } from '../api/client'
+import { followUpResult } from '../lib/runs'
 import { useAssistantPage } from './useAssistantPage'
+import { useRunParam } from './useRunParam'
 
 export type CircuitViewId = 'graph' | 'intervene'
 
@@ -45,6 +48,8 @@ export function useCircuitLab(onShowPurchaseCredits?: () => void) {
   // Graph jobs, and the graph on screen
   const [jobs, setJobs] = useState<CircuitJob[]>([])
   const [graph, setGraph] = useState<CircuitGraph | null>(null)
+  // The graph on screen as a stored run: its job's ID once it is in the account (null: not kept, or not moved there yet)
+  const [graphRun, setGraphRun] = useState<string | null>(null)
   const [loadingGraph, setLoadingGraph] = useState<string | null>(null)
   // The job whose graph opens when it's built (the one just started here)
   const awaited = useRef<string | null>(null)
@@ -106,20 +111,25 @@ export function useCircuitLab(onShowPurchaseCredits?: () => void) {
     return () => clearTimeout(timer)
   }, [isAuthenticated, request])
 
-  const showGraph = useCallback((loaded: CircuitGraph) => {
+  const showGraph = useCallback((loaded: CircuitGraph, storedAs: string | null) => {
     setGraph(loaded)
+    setGraphRun(storedAs)
     setSelected(null)
     setPinned([])
     setIntervention(null)
   }, [])
 
+  /** A built job's graph on screen. `stored`: whether it is a stored run yet (asked of the job when not given). */
   const openJob = useCallback(
-    async (jobId: string): Promise<CircuitGraph | null> => {
+    async (jobId: string, stored?: boolean): Promise<CircuitGraph | null> => {
       setLoadingGraph(jobId)
       setError(null)
       try {
-        const loaded = await apiClient.getCircuitGraph(jobId)
-        showGraph(loaded)
+        const [loaded, job] = await Promise.all([
+          apiClient.getCircuitGraph(jobId),
+          stored == null ? apiClient.getCircuitJob(jobId).catch(() => null) : null,
+        ])
+        showGraph(loaded, stored ?? job?.graph === 'stored' ? jobId : null)
         return loaded
       } catch (err) {
         setError(err instanceof Error ? err.message : 'Failed to load the graph')
@@ -162,7 +172,7 @@ export function useCircuitLab(onShowPurchaseCredits?: () => void) {
             awaited.current = null
             if (updated.status === 'completed') {
               setView('graph')
-              openJob(updated.job_id)
+              openJob(updated.job_id, updated.graph === 'stored')
             } else {
               setError(updated.error ?? 'The graph couldn’t be built')
               useAuthStore.getState().refreshUser().catch(() => {})
@@ -185,7 +195,7 @@ export function useCircuitLab(onShowPurchaseCredits?: () => void) {
   // A job started elsewhere (the assistant's): listed, and opened once it's built
   const watchJob = (job: CircuitJob) => {
     setJobs((list) => [job, ...list.filter((j) => j.job_id !== job.job_id)])
-    if (job.status === 'completed') openJob(job.job_id)
+    if (job.status === 'completed') openJob(job.job_id, job.graph === 'stored')
     else if (isActive(job)) awaited.current = job.job_id
   }
 
@@ -259,8 +269,32 @@ export function useCircuitLab(onShowPurchaseCredits?: () => void) {
     setView('intervene')
   }
 
+  // The graph on screen and the address (?run=) follow each other. A stored graph opens with what
+  // its job was asked back in the form, and its newest intervention back in its view.
+  const stored = useRunParam('circuits', graph ? { key: graph, id: graphRun } : null, {
+    circuit: (loaded, request) => {
+      setModelId(loaded.model)
+      setSetId(loaded.transcoders.id)
+      setPrompt(loaded.prompt)
+      setTarget(typeof request.target === 'string' ? request.target : '')
+      setError(null)
+      setView('graph')
+      showGraph(loaded, loaded.job_id)
+    },
+    followUp: (read: ReadRun, focus: boolean, root: ReadRun | null) => {
+      // An intervention is read against its graph
+      if (read.run.kind !== 'circuit_intervene' || !root) return false
+      const response = followUpResult<InterveneResponse>(read)
+      setPinned(response.nodes.map((n) => n.id))
+      setScale(response.scale)
+      setIntervention(response)
+      if (focus) setView('intervene')
+    },
+  })
+
   const lab = {
     isAuthenticated,
+    stored,
     // models
     models,
     model,

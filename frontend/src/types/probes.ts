@@ -178,6 +178,8 @@ export interface ScoreProbeRequest {
   texts: string[]
   probe_id?: number
   probe?: InlineProbe
+  /** The stored sweep it follows: kept with it */
+  parent_run_id?: string | null
 }
 
 export interface TextScores {
@@ -190,6 +192,9 @@ export interface TextScores {
 }
 
 export interface ScoreProbeResponse {
+  /** Its ID in the account's stored runs, and whether it was kept */
+  run_id?: string | null
+  stored?: Stored | null
   model: string
   layer: number
   pooling: Pooling
@@ -242,6 +247,8 @@ export interface SavedProbe {
 // Causal validation: steering and directional ablation
 
 export interface SteerProbeRequest {
+  /** The stored sweep it follows: kept with it */
+  parent_run_id?: string | null
   model?: string
   probe_id?: number
   probe?: InlineProbe
@@ -272,6 +279,9 @@ export interface SteeredGeneration {
 }
 
 export interface SteerProbeResponse {
+  /** Its ID in the account's stored runs, and whether it was kept */
+  run_id?: string | null
+  stored?: Stored | null
   model: string
   layer: number
   pooling: Pooling
@@ -307,6 +317,8 @@ export interface SteeringEstimate {
 }
 
 export interface AblateProbeRequest {
+  /** The stored sweep it follows: kept with it */
+  parent_run_id?: string | null
   model?: string
   probe_id?: number
   probe?: InlineProbe
@@ -328,6 +340,9 @@ export interface AblationBehaviour {
 }
 
 export interface AblateProbeResponse {
+  /** Its ID in the account's stored runs, and whether it was kept */
+  run_id?: string | null
+  stored?: Stored | null
   model: string
   num_layers: number
   hidden_dim: number
@@ -376,6 +391,8 @@ export interface MatrixDatasetSpec {
 }
 
 export interface GeneralizeRequest {
+  /** The stored sweep it follows: kept with it */
+  parent_run_id?: string | null
   model: string
   transfer_model?: string | null
   datasets: MatrixDatasetSpec[]
@@ -406,6 +423,9 @@ export type ConditionMatrix = (number | null)[][][]
  * every condition's test split.
  */
 export interface GeneralizeResponse {
+  /** Its ID in the account's stored runs, and whether it was kept */
+  run_id?: string | null
+  stored?: Stored | null
   model: string
   transfer_model: string | null
   models: string[]
@@ -444,6 +464,8 @@ export interface ProbeSaeInfo {
 }
 
 export interface SaeProbeRequest {
+  /** The stored sweep it follows: kept with it */
+  parent_run_id?: string | null
   model?: string
   probe_id?: number
   probe?: InlineProbe
@@ -471,6 +493,9 @@ export interface SaeFeature {
 }
 
 export interface SaeProbeResponse {
+  /** Its ID in the account's stored runs, and whether it was kept */
+  run_id?: string | null
+  stored?: Stored | null
   model: string
   layer: number
   pooling: Pooling

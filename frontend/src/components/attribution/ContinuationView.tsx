@@ -10,7 +10,8 @@ import { useNavigate } from 'react-router-dom'
 import { PatchConfigPanel } from '../patching/PatchConfigPanel'
 import { PatchSelector } from '../patching/PatchSelector'
 import { PromptComparer } from '../patching/PromptComparer'
-import { ExperimentsList } from '../patching/ExperimentsList'
+import { LocalExperiments } from '../patching/ExperimentsList'
+import { RunList } from '../runs/RunList'
 import { apiClient } from '../../api/client'
 import type { PatchSpec, PatchingResult, ModelLayerInfo, PatchingExperiment } from '../../types/patching'
 import { AlertCircle } from 'lucide-react'
@@ -19,11 +20,15 @@ import { Spinner } from '../common/Spinner'
 import { ModelPicker, type ModelChoice } from '../lab/ModelPicker'
 import { useAuthStore } from '../../stores/authStore'
 import { useAssistantPage } from '../../hooks/useAssistantPage'
+import type { RunParam } from '../../hooks/useRunParam'
 import { continuationPart } from '../assistant/pages/attribution'
 
 interface ContinuationViewProps {
-  /** The page's models and the one chosen (shared with its other views) */
-  lab: ModelChoice
+  /**
+   * The page's models and the one chosen (shared with its other views), its stored runs' address
+   * (the Runs list opens one), and where a result shown here is reported, so the address follows it
+   */
+  lab: ModelChoice & { stored: RunParam; noteContinuation: (result: PatchingResult | null) => void }
   /** The page's view tabs, shown at the top of the first column */
   tabs: ReactNode
   hidden: boolean
@@ -52,7 +57,12 @@ export function ContinuationView({ lab, tabs, hidden, show, onShowPurchaseCredit
   const [temperature, setTemperature] = useState(0)
 
   // Results
-  const [result, setResult] = useState<PatchingResult | null>(null)
+  const [result, setResultState] = useState<PatchingResult | null>(null)
+  // A result on screen is the page's run: its address follows (a stored one opens here too)
+  const setResult = (shown: PatchingResult | null) => {
+    setResultState(shown)
+    lab.noteContinuation(shown)
+  }
 
   // Loading/error states
   const [running, setRunning] = useState(false)
@@ -355,19 +365,11 @@ export function ContinuationView({ lab, tabs, hidden, show, onShowPurchaseCredit
               )}
             </div>
 
-            {/* Saved Experiments */}
+            {/* The account's runs of this page, then what this browser saved before runs were kept */}
             <div className="oz-section dp-saved">
-              <ExperimentsList
-                currentExperiment={{
-                  sourcePrompt,
-                  targetPrompt,
-                  modelId: selectedModel,
-                  patches,
-                  result: result || undefined,
-                }}
-                onLoadExperiment={handleLoadExperiment}
-                disabled={running}
-              />
+              <h2 className="dp-heading">Runs</h2>
+              <RunList page="attribution" param={lab.stored} />
+              <LocalExperiments onLoad={handleLoadExperiment} disabled={running} />
             </div>
           </div>
         </div>

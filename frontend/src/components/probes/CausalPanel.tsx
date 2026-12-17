@@ -34,7 +34,7 @@ export interface CausalProbe {
   /** The dataset the probe was trained on */
   datasetName: string | null
   /** How requests name the probe */
-  ref: { probe_id: number } | { model: string; probe: InlineProbe }
+  ref: { probe_id: number } | { model: string; probe: InlineProbe; parent_run_id?: string | null }
 }
 
 function labelNamesOf(dataset: Record<string, unknown>): [string, string] {
@@ -61,7 +61,8 @@ function chosenProbe(lab: ProbeLab): CausalProbe | null {
       actNorm: run.poolings[pooling].act_norms[position] ?? null,
       classGap: probe.class_gap ?? null,
       datasetName: run.dataset.name,
-      ref: { model: run.model, probe },
+      // Kept with the stored sweep the probe comes from
+      ref: { model: run.model, probe, parent_run_id: lab.parentRunId },
     }
   }
   const id = Number(causalSource.slice(6))

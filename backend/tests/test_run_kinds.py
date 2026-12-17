@@ -982,3 +982,22 @@ def test_an_assistant_follow_up_is_kept_with_its_run_and_named_on_its_chip(labs)
     assert kept_run({"page": "circuits", "data": {"job": {"job_id": "circuit_1", "graph": "stored"}}}) == {"id": "circuit_1", "page": "circuits"}
     assert kept_run({"page": "circuits", "data": {"job": {"job_id": "circuit_1", "graph": "volume"}}}) is None
     assert kept_run({"page": None, "labels": "ozera:nano:2", "data": None}) is None and kept_run(None) is None
+
+
+def test_every_kind_opens_on_its_page():
+    """The frontend's lib/runs.ts has an opener for every kind the store holds (and each of its views), and a path for its page."""
+    from services.runs import kinds
+
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "frontend", "src", "lib", "runs.ts")
+    if not os.path.exists(path):
+        pytest.skip("needs the frontend next to the backend")
+    with open(path) as f:
+        source = f.read()
+    openers = source[source.index("export const OPENERS"):]
+    openers = openers[: openers.index("\n}\n")]
+    assert set(re.findall(r"^  ([a-z_]+): \(read, loaders(?:, focus(?:, root)?)?\) =>", openers, re.M)) == set(kinds.KINDS)
+    for kind in kinds.KINDS.values():
+        for view in kind.views:
+            assert f"read.run.view === '{view}'" in openers, f"no opener for a {kind.id} run's {view} view"
+    pages = source[source.index("export const RUN_PAGES"):]
+    assert set(re.findall(r"^  ([a-z]+): \{ path: '/", pages[: pages.index("\n}\n")], re.M)) == {k.page for k in kinds.KINDS.values()}

@@ -23,6 +23,7 @@ import type {
 } from '../types/attribution'
 import { ABLATION_METHODS } from '../types/attribution'
 import {
+  componentName,
   defaultScope,
   headCells,
   headName,
@@ -33,7 +34,10 @@ import {
   topPositions,
 } from '../components/attribution/attributionUtils'
 import { attributionBridge } from '../components/assistant/pages/attribution'
-import { shownRun } from '../lib/runs'
+import type { ReadRun } from '../api/client'
+import { followUpResult, shownRun, storedId } from '../lib/runs'
+import { deliverRun } from '../stores/assistantStore'
+import type { PatchingResult } from '../types/patching'
 import { useAssistantPage } from './useAssistantPage'
 import { useRunParam } from './useRunParam'
 
@@ -105,6 +109,9 @@ export function useAttributionLab(onShowPurchaseCredits?: () => void) {
   const [ablating, setAblating] = useState(false)
   const [ablateEstimate, setAblateEstimate] = useState<AttributionEstimate | null>(null)
   const [ablated, setAblated] = useState<{ runId: string | null; response: AblateResponse } | null>(null)
+  // The continuation view's result (it holds the rest of its state), and which of the two the page showed last
+  const [continuation, setContinuation] = useState<PatchingResult | null>(null)
+  const [lastShown, setLastShown] = useState<'sweep' | 'continuation'>('sweep')
 
   const model = models.find((m) => m.model_id === modelId) ?? null
   const task = tasks.find((t) => t.id === taskId) ?? null
@@ -172,6 +179,7 @@ export function useAttributionLab(onShowPurchaseCredits?: () => void) {
   }, [isAuthenticated, modelId, pairSpec])
 
   const showRun = (result: AttributionRun, pairs: PairSpec) => {
+    setLastShown('sweep')
     setRun(result)
     setRunPairs(pairs)
     setScope(defaultScope(result))
@@ -222,8 +230,40 @@ export function useAttributionLab(onShowPurchaseCredits?: () => void) {
     showRun(result, pairs)
   }
 
-  // The sweep on screen and the address (?run=) follow each other; a stored sweep opens through loadRun
-  const stored = useRunParam('attribution', shownRun(run), { attribution: loadRun })
+  // A stored verify or ablation, back in its view (`root`: the sweep it follows, when it opens with it)
+  const followUp = (read: ReadRun, focus: boolean, root: ReadRun | null) => {
+    const runId = root?.run.id ?? null
+    if (read.run.kind === 'attribution_verify') {
+      const response = followUpResult<VerifyResponse>(read)
+      const cells = response.cells
+      // What was patched says which of the view's modes it was
+      const pair = cells.length > 0 && cells.every((c) => c.kind === 'resid' && c.pair != null) ? cells[0].pair ?? null : null
+      const mode: VerifyMode =
+        pair != null ? 'resid'
+        : cells.length === response.num_layers * response.num_heads && cells.every((c) => c.kind === 'head' && c.position == null) ? 'heads'
+        : cells.some((c) => c.position != null) ? 'positions'
+        : 'top'
+      setVerified({ mode, runId, pair, response })
+      noteHeads(response)
+      if (focus) setView('verify')
+    } else if (read.run.kind === 'attribution_ablate') {
+      const response = followUpResult<AblateResponse>(read)
+      setAblated({ runId, response })
+      setComponentsText(response.components.map(componentName).join(', '))
+      if (focus) setView('ablate')
+    } else {
+      return false
+    }
+  }
+
+  // The run on screen and the address (?run=) follow each other: the sweep, or the continuation
+  // view's result, whichever was shown last. A stored one opens through its loader.
+  const stored = useRunParam('attribution', shownRun(lastShown === 'continuation' ? continuation : run), {
+    attribution: loadRun,
+    followUp,
+    // The continuation view holds its own prompts, patches and result: it opens one as it opens the assistant's
+    continuation: (result, request) => deliverRun('attribution', 'run_patching', result.run_id ?? 'continuation', { request, result }),
+  })
 
   // Verify: the cells the chosen mode patches
   const scopeInfo = useMemo(() => (run ? readScope(run, scope) : null), [run, scope])
@@ -276,6 +316,8 @@ export function useAttributionLab(onShowPurchaseCredits?: () => void) {
         metric: run.metric,
         cells: verifyCells,
         pairs_key: run.pairs_key,
+        // Kept with the stored sweep it verifies
+        parent_run_id: storedId(run),
       })
       setVerified({ mode: verifyMode, runId: run.run_id, pair: verifyMode === 'resid' ? residPair : null, response })
       noteHeads(response)
@@ -323,6 +365,7 @@ export function useAttributionLab(onShowPurchaseCredits?: () => void) {
         methods,
         seed,
         pairs_key: run.pairs_key,
+        parent_run_id: storedId(run),
       })
       setAblated({ runId: run.run_id, response })
     } catch (err) {
@@ -407,6 +450,11 @@ export function useAttributionLab(onShowPurchaseCredits?: () => void) {
     ablate,
     ablated,
     showAblated: setAblated,
+    /** The continuation view showed a result (its own run's, a stored one's or the assistant's): the address follows */
+    noteContinuation: (result: PatchingResult | null) => {
+      setContinuation(result)
+      if (result) setLastShown('continuation')
+    },
   }
   // The assistant reads the lab and fills its settings
   useAssistantPage('attribution', attributionBridge(lab))

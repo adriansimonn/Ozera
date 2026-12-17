@@ -448,6 +448,18 @@ export const useAssistantStore = create<AssistantState>()((set, get) => ({
   },
 }))
 
+/**
+ * Put a stored run's result back in its view on a page that is on screen: offered to the page's
+ * parts as a tool's result is (each view opens its own tool's results), and kept for a part
+ * that hasn't mounted yet. Nothing navigates.
+ */
+export function deliverRun(page: string, tool: string, id: string, data: unknown): void {
+  const { getState: get, setState: set } = useAssistantStore
+  const result: RunResult = { id, tool, page, data }
+  if (deliver(get().bridges.filter((b) => b.page === page), result)) return
+  set((s) => ({ queued: [...s.queued.filter((r) => r.id !== id), { ...result, at: Date.now() }] }))
+}
+
 /** A result offered to a page's parts: whether a part that opens its tool took it. */
 function deliver(bridges: PageBridge[], result: RunResult): boolean {
   let taken = false

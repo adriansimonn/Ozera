@@ -7,9 +7,12 @@
  */
 
 import { useEffect, useMemo, useState, type PointerEvent } from 'react'
-import { apiClient } from '../../api/client'
 import type { GeometryLab, StoredRun } from '../../hooks/useGeometryLab'
 import type { CompareResult, GeometryRun } from '../../types/geometry'
+import type { StoredRun as StoredRunInfo } from '../../types/runs'
+import { apiClient, decodeTensorData, runsClient } from '../../api/client'
+import { readRun, runDate, runDay } from '../../lib/runs'
+import { useRunsStore } from '../../stores/runsStore'
 import { Dropdown } from '../common/Dropdown'
 import { Spinner } from '../common/Spinner'
 import { FigureExport } from '../export/FigureExport'
@@ -129,7 +132,52 @@ function CompareBody({ lab, run, runId }: { lab: GeometryLab; run: GeometryRun; 
     setOtherId(runId)
     await lab.rerunOn(sibling)
   }
-  const runOptions = candidates.map((r) => ({ value: String(r.id), label: r.id === runId ? `${r.label} (this run)` : r.label }))
+  // The account's stored runs of the same concept, besides the ones the page already holds: read when picked
+  const [kept, setKept] = useState<StoredRunInfo[]>([])
+  const [reading, setReading] = useState(false)
+  const changed = useRunsStore((s) => s.changed)
+  const conceptName = run.concept.name
+  const numValues = run.concept.values.length
+  useEffect(() => {
+    if (!lab.isAuthenticated) {
+      setKept([])
+      return
+    }
+    let cancelled = false
+    runsClient
+      .list({ page: 'geometry', limit: 100 })
+      .then(({ runs }) => {
+        if (cancelled) return
+        setKept(runs.filter((r) => r.kind === 'geometry' && r.status === 'stored' && r.summary.concept === conceptName && r.summary.values === numValues))
+      })
+      .catch(() => !cancelled && setKept([]))
+    return () => {
+      cancelled = true
+    }
+  }, [lab.isAuthenticated, conceptName, numValues, changed])
+  const pickOther = async (value: string) => {
+    if (!value.startsWith('stored:')) {
+      setOtherId(Number(value))
+      return
+    }
+    setReading(true)
+    setError(null)
+    try {
+      const read = await readRun(value.slice(7))
+      const stored = { ...(decodeTensorData(read.result) as GeometryRun), run_id: read.run.id }
+      if (!sameValues(stored.concept.values, run.concept.values)) setError('That run reads other values')
+      else setOtherId(lab.holdRun(stored))
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Couldn’t read that run')
+    } finally {
+      setReading(false)
+    }
+  }
+  const heldIds = new Set(lab.runs.map((r) => r.run.run_id).filter(Boolean))
+  const runOptions = [
+    ...candidates.map((r) => ({ value: String(r.id), label: r.id === runId ? `${r.label} (this run)` : r.label })),
+    ...kept.filter((r) => !heldIds.has(r.id)).map((r) => ({ value: `stored:${r.id}`, label: `${r.title} · ${runDay(runDate(r.created_at))}` })),
+  ]
   const model = lab.modelName(run.model)
   const otherModel = lab.modelName(other.run.model)
   const versus = other.run.model !== run.model ? ['vs', other.run.model] : []
@@ -145,7 +193,7 @@ function CompareBody({ lab, run, runId }: { lab: GeometryLab; run: GeometryRun; 
             <div className="pl-control-label" title="Runs of the same values, in the same order">
               Compare with
             </div>
-            <Dropdown value={String(other.id)} onChange={(v) => setOtherId(Number(v))} options={runOptions} />
+            <Dropdown value={String(other.id)} onChange={pickOther} options={runOptions} disabled={reading} />
           </div>
           <div className="gl-slider">
             <div className="pl-control-label">This run: {layerName(position)}</div>

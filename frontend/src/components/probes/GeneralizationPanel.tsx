@@ -713,6 +713,8 @@ export function ProbeGeneralization({ lab, onShowPurchaseCredits }: { lab: Probe
         read_span: lab.readSpan,
         test_fraction: testFraction,
         seed: lab.seed,
+        // Kept with the stored sweep on screen, when it is on this model
+        parent_run_id: lab.run?.model === lab.modelId ? lab.parentRunId : null,
       })
       setResult(response)
       setPosition(defaultPosition(response, method, lab))

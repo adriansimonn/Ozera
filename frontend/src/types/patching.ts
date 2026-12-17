@@ -2,6 +2,8 @@
  * Type definitions for activation patching API.
  */
 
+import type { Stored } from './runs'
+
 /**
  * Types of activation patches supported.
  */
@@ -78,6 +80,9 @@ export interface PatchingResult {
   source_activation_id: string | null
   patches_applied: PatchSpec[]
   effect_summary: EffectSummary
+  /** Its ID in the account's stored runs, and whether it was kept */
+  run_id?: string | null
+  stored?: Stored | null
 }
 
 /**

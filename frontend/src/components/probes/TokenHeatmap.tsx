@@ -7,6 +7,7 @@ import { useState } from 'react'
 import type { DataFigureRequest } from '../../types/export'
 import type { Pooling, ProbeMethod, ProbeRunResult, SavedProbe } from '../../types/probes'
 import { apiClient } from '../../api/client'
+import { storedId } from '../../lib/runs'
 import { Dropdown } from '../common/Dropdown'
 import { FigureExport } from '../export/FigureExport'
 import { Placeholder, RunBar } from '../lab/chartKit'
@@ -92,6 +93,8 @@ export function TokenHeatmap({
           model: run.model,
           texts: [text],
           probe: inlineProbe(run, pooling, method, position),
+          // Kept with the stored sweep the probe comes from
+          parent_run_id: storedId(run),
         })
         setView({
           response,

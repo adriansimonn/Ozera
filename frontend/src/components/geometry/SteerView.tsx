@@ -19,6 +19,7 @@ import { pointerIn, useElementWidth, useLabColors } from '../lab/labTheme'
 import { atLayer, figureName, pathFigure, probFigure, stepFigure } from './geometryFigures'
 import { READ_LABELS, formatPercent, formatValue, layerName, linePath, sequentialColor, valueColors } from './geometryUtils'
 import { useAssistantPage } from '../../hooks/useAssistantPage'
+import { storedId } from '../../lib/runs'
 import { steerPart } from '../assistant/pages/geometry'
 
 const METHODS: { id: SteerMethodId; label: string; title: string }[] = [
@@ -259,6 +260,8 @@ function SteerBody({ lab, run, result, onResult }: { lab: GeometryLab; run: Geom
       target,
       steps,
       eval_template: evalTemplate.trim(),
+      // Kept with the stored run it walks
+      parent_run_id: storedId(run),
     }),
     [run, position, dims, source, target, steps, evalTemplate],
   )

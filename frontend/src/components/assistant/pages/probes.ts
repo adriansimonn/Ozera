@@ -240,6 +240,8 @@ export function probeBridge(lab: ProbeLab): BridgeParts {
       // A view's run: show the view and its probe (the view's part opens the result)
       const view = VIEW_TOOLS[tool]
       if (!view) return
+      // A stored run put back by the lab itself, which has already chosen the view and the probe
+      if (d.stored) return
       lab.setView(view)
       const probeId = typeof d.probe_id === 'number' ? d.probe_id : null
       if (probeId == null) return
@@ -356,14 +358,15 @@ export function steerPart(a: {
     },
     load: (tool, data) => {
       if (tool !== 'steer_probe') return
-      const { probe_id, request, response } = data as { probe_id: number; request: SteerProbeRequest; response: SteerProbeResponse }
+      // key: a stored run names the probe it ran with (a sweep's selection, or a saved probe)
+      const { probe_id, request, response, key } = data as { probe_id: number; request: SteerProbeRequest; response: SteerProbeResponse; key?: string }
       a.setPrompt(request.prompt)
       a.setAlphaText(request.alphas.filter((x) => x !== 0).join(', '))
       a.setMaxTokens(request.max_tokens ?? 40)
       a.setTemperature(request.temperature ?? 0)
       a.setGeneratedOnly(!!request.generated_only)
       a.setAblate(!!request.ablate)
-      a.setResult({ key: `saved:${probe_id}`, response })
+      a.setResult({ key: key ?? `saved:${probe_id}`, response })
     },
   }
 }
@@ -402,8 +405,8 @@ export function ablatePart(a: {
     apply: () => {},
     load: (tool, data) => {
       if (tool !== 'ablate_probe') return
-      const { probe_id, response } = data as { probe_id: number; response: AblateProbeResponse }
-      a.setResult({ key: `saved:${probe_id}`, response })
+      const { probe_id, response, key } = data as { probe_id: number; response: AblateProbeResponse; key?: string }
+      a.setResult({ key: key ?? `saved:${probe_id}`, response })
     },
   }
 }
@@ -445,9 +448,9 @@ export function saePart(a: {
     },
     load: (tool, data) => {
       if (tool !== 'compare_probe_sae') return
-      const { probe_id, sae, response } = data as { probe_id: number; sae: string; response: SaeProbeResponse }
+      const { probe_id, sae, response, key } = data as { probe_id: number; sae: string; response: SaeProbeResponse; key?: string }
       a.setChoice(sae)
-      a.setResult({ key: `saved:${probe_id}|${sae}`, response })
+      a.setResult({ key: `${key ?? `saved:${probe_id}`}|${sae}`, response })
     },
   }
 }

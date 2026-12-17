@@ -148,6 +148,7 @@ import type {
 } from '../types/export'
 
 import type { RunDetail, RunListResponse, RunPart, RunSort, RunUsage, Stored, StoredRun } from '../types/runs'
+import { useRunsStore } from '../stores/runsStore'
 
 const API_BASE_URL = import.meta.env.VITE_API_URL || (import.meta.env.VITE_APP_ENV === 'production' ? 'https://api.ozera.app' : 'http://localhost:8000')
 
@@ -168,6 +169,8 @@ function getAuthHeaders(): Record<string, string> {
  */
 function notifyCreditsChanged() {
   useAuthStore.getState().refreshUser().catch(() => {})
+  // A charge is a run that was just kept (or one that was saved or deleted): the pages' Runs lists read again
+  useRunsStore.getState().touch()
 }
 
 /**
@@ -1608,6 +1611,8 @@ class OzeraAPIClient {
     metric?: MetricName | null
     cells: Cell[]
     pairs_key?: string
+    /** The stored sweep it follows: kept with it */
+    parent_run_id?: string | null
   }): Promise<VerifyResponse> {
     const response = await fetchWithTimeout(`${this.baseUrl}/attribution/verify`, {
       method: 'POST',
@@ -1630,6 +1635,8 @@ class OzeraAPIClient {
     methods: AblationMethod[]
     seed?: number
     pairs_key?: string
+    /** The stored sweep it follows: kept with it */
+    parent_run_id?: string | null
   }): Promise<AblateResponse> {
     const response = await fetchWithTimeout(`${this.baseUrl}/attribution/ablate`, {
       method: 'POST',
@@ -1772,7 +1779,7 @@ class OzeraAPIClient {
     return response.json()
   }
 
-  /** The user's graphs, newest first. */
+  /** The user's newest graph jobs (a built graph is a stored run under its job's ID: the page lists those as runs). */
   async listCircuitJobs(): Promise<CircuitJob[]> {
     const response = await fetchWithTimeout(`${this.baseUrl}/circuits/jobs`, { headers: getAuthHeaders() }, ATLAS_READ_TIMEOUT_MS)
     if (!response.ok) throw await responseError(response, 'Failed to load your graphs')
@@ -1787,7 +1794,7 @@ class OzeraAPIClient {
     return response.json()
   }
 
-  /** A completed job's graph (read from the SAE volume through the backend). */
+  /** A completed job's graph (its stored run's, read through the backend; no GPU, no charge). */
   async getCircuitGraph(jobId: string): Promise<CircuitGraph> {
     const response = await fetchWithTimeout(
       `${this.baseUrl}/circuits/jobs/${encodeURIComponent(jobId)}/graph`,
@@ -3328,10 +3335,14 @@ class RunsAPIClient {
   }
 
   /** A page of the user's runs: every page's, or one app page's. */
-  async list(options: { page?: string; saved?: boolean; sort?: RunSort; limit?: number; offset?: number } = {}): Promise<RunListResponse> {
+  async list(
+    options: { page?: string; saved?: boolean; sort?: RunSort; limit?: number; offset?: number; parent?: string } = {},
+  ): Promise<RunListResponse> {
     const params = new URLSearchParams({ sort: options.sort ?? 'newest', limit: String(options.limit ?? 50), offset: String(options.offset ?? 0) })
     if (options.page) params.set('page', options.page)
     if (options.saved != null) params.set('saved', String(options.saved))
+    // A run's follow-ups, instead of the runs nothing precedes
+    if (options.parent) params.set('parent', options.parent)
     const response = await fetchWithTimeout(`${this.baseUrl}/runs?${params}`, { headers: getAuthHeaders() }, RUN_READ_TIMEOUT_MS)
     if (!response.ok) throw await responseError(response, 'Failed to load your runs')
     return response.json()

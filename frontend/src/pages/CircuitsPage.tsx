@@ -4,6 +4,8 @@ import { CircuitViewTabs, CircuitViews } from '../components/circuits/CircuitVie
 import { CircuitModelPicker, GraphList, PromptPanel, TraceSettings } from '../components/circuits/TracePanel'
 import { LabKitStyles } from '../components/lab/chartKit'
 import { LabPageStyles } from '../components/lab/LabPageStyles'
+import { RunStage } from '../components/runs/RunGone'
+import { RunList } from '../components/runs/RunList'
 import { useCircuitLab } from '../hooks/useCircuitLab'
 
 interface CircuitsPageProps {
@@ -53,13 +55,16 @@ export default function CircuitsPage({ onShowPurchaseCredits }: CircuitsPageProp
             <section className="oz-section">
               <h2 className="oz-title">Graphs</h2>
               <GraphList lab={lab} />
+              <RunList page="circuits" param={lab.stored} assist="circuits.graph" />
             </section>
           </div>
         </div>
 
         <div className="oz-main">
           <div className="oz-scroll">
-            <CircuitViews lab={lab} />
+            <RunStage param={lab.stored}>
+              <CircuitViews lab={lab} />
+            </RunStage>
           </div>
         </div>
       </div>

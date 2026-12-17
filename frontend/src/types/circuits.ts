@@ -3,6 +3,8 @@
  * transcoders (backend/core/circuits), and interventions on their feature nodes.
  */
 
+import type { Stored } from './runs'
+
 export interface TranscoderSetInfo {
   id: string
   name: string
@@ -77,6 +79,11 @@ export type CircuitJobStatus = 'queued' | 'running' | 'completed' | 'failed'
 
 export interface CircuitJob {
   job_id: string
+  /**
+   * Where a completed job's graph is: a stored run under the job's ID, still to be moved there,
+   * expired (kept 30 days unless saved) or deleted
+   */
+  graph?: 'stored' | 'volume' | 'expired' | 'deleted' | null
   model: string
   transcoders: string
   transcoders_name: string
@@ -200,6 +207,9 @@ export interface InterveneEstimate {
 }
 
 export interface InterveneResponse {
+  /** Its ID in the account's stored runs, and whether it was kept */
+  run_id?: string | null
+  stored?: Stored | null
   job_id: string
   model: string
   target: { token: string; token_id: number }

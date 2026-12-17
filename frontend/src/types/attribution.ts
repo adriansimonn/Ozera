@@ -162,6 +162,9 @@ export interface VerifiedCell extends Required<Cell> {
 }
 
 export interface VerifyResponse {
+  /** Its ID in the account's stored runs, and whether it was kept */
+  run_id?: string | null
+  stored?: Stored | null
   model: string
   metric: MetricName
   normalized: boolean
@@ -184,6 +187,9 @@ export interface Component {
 }
 
 export interface AblateResponse {
+  /** Its ID in the account's stored runs, and whether it was kept */
+  run_id?: string | null
+  stored?: Stored | null
   model: string
   metric: MetricName
   normalized: boolean

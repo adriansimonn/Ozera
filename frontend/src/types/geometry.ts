@@ -176,6 +176,8 @@ export interface CompareResult {
 export type SteerMethodId = 'manifold' | 'linear'
 
 export interface SteerRequest {
+  /** The stored run it follows: kept with it */
+  parent_run_id?: string | null
   model: string
   concept: ConceptSpec
   read: GeometryRead
@@ -219,6 +221,9 @@ export interface SteerMethodResult {
 }
 
 export interface SteerResult {
+  /** Its ID in the account's stored runs, and whether it was kept */
+  run_id?: string | null
+  stored?: Stored | null
   model: string
   num_layers: number
   read: GeometryRead
@@ -271,6 +276,8 @@ export interface SteerResult {
 export type SaeVerdict = 'capture' | 'shatter' | 'dilute' | 'missed'
 
 export interface GeometrySaeRequest {
+  /** The stored run it follows: kept with it */
+  parent_run_id?: string | null
   model: string
   concept: ConceptSpec
   read: GeometryRead
@@ -331,6 +338,9 @@ export interface SaeShapeFit {
 }
 
 export interface GeometrySaeResult {
+  /** Its ID in the account's stored runs, and whether it was kept */
+  run_id?: string | null
+  stored?: Stored | null
   model: string
   num_layers: number
   hidden_dim: number
