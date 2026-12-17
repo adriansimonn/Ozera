@@ -15,6 +15,11 @@ refuses or loses a graph the account already had.
 
 circuit_jobs stays as the job and its billing. A graph is read from the store, or from the
 volume while it hasn't been moved.
+
+Only a backend whose store is the database's own moves a graph (blobstore.authoritative():
+production, or a stack told so outright). Any other, such as a development backend pointed at
+the production database with a local folder for a store, moves nothing: the graph stays on the
+volume, where it is still read from, until production's reconciler moves it.
 """
 
 import json
@@ -25,7 +30,7 @@ from sqlalchemy.orm import Session
 
 from core.circuits.store import graph_directory, graph_path
 from models.database import CircuitJob, Run
-from services import atlas_store
+from services import atlas_store, blobstore
 from services.custom_models import ModelRef
 from services.runs import kinds, store
 
@@ -37,7 +42,10 @@ MOVED_PER_PASS = 50
 
 
 class GraphGone(Exception):
-    """A completed job's graph can't be read: it expired ("expired"), was deleted ("deleted"), or is missing ("missing")."""
+    """
+    A completed job's graph can't be read: it expired ("expired"), was deleted ("deleted"), is
+    missing ("missing"), or is in a store this backend doesn't read ("unavailable").
+    """
 
     def __init__(self, code: str, detail: str):
         super().__init__(detail)
@@ -95,6 +103,11 @@ async def move(db: Session, job_id: str) -> Optional[str]:
             return None
         if job.graph_moved:
             return where(db, job)
+        if not blobstore.authoritative():
+            # Not this backend's to move: its store isn't the one the database's runs are in
+            located = where(db, job)
+            db.rollback()
+            return located
         user_id, saved = job.user_id, bool(job.predates_runs)
 
         if run_status(db, job) is None:
@@ -138,7 +151,12 @@ async def move(db: Session, job_id: str) -> Optional[str]:
 
 
 async def move_pending(db: Session, limit: int = MOVED_PER_PASS) -> int:
-    """Move the graphs of completed jobs that are still on the volume (oldest first). Returns how many are now runs."""
+    """
+    Move the graphs of completed jobs that are still on the volume (oldest first). Returns how
+    many are now runs: none on a backend whose store isn't the database's own.
+    """
+    if not blobstore.authoritative():
+        return 0
     job_ids = [
         job_id
         for (job_id,) in db.query(CircuitJob.job_id)
@@ -170,6 +188,9 @@ async def read(db: Session, job: CircuitJob) -> dict:
         raise GraphGone("missing", "This graph's file is missing") from None
     except store.RunNotFound:
         pass
+    except RuntimeError:
+        # Its run is in another store than this backend reads (production's, seen from a development backend)
+        raise GraphGone("unavailable", "This graph is kept in a store this backend doesn't read") from None
     if job.graph_moved:
         raise GraphGone("deleted", "This graph was deleted")
     try:

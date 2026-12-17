@@ -7,11 +7,18 @@ repeat (its steps are conditional updates), so a lease that runs out mid-task co
 | Task | Every | Does |
 | recover | 60 s | Settles (and keeps) or refunds generations whose process died; frees assistant turns whose process died |
 | finish | 5 min | Finishes expiries and deletions left marked |
-| expire | 10 min | Expires runs and captures' attention, purges old records, settles jobs whose worker never reported back, and moves circuit graphs into the run store |
+| expire | 10 min | Expires runs and captures' attention, and purges old records |
+| jobs | 10 min | Settles training, atlas, autointerp and circuit jobs whose worker never reported back (the circuit one also moves graphs into the run store) |
 | recount | daily | Sets each user's storage counters from their rows |
 | audit | weekly | Compares the blob store's objects with the rows |
 
-It replaces the training job reconciler's own loop: the four job reconcilers run in `expire`.
+Every task but `jobs` is storage work: it settles, removes or judges what the database's runs
+hold in the blob store, so only a backend whose store is that database's own runs it
+(blobstore.authoritative(): production, or a stack told so with RUNS_MAINTENANCE=on). A
+development backend pointed at the production database has another store: it would refund
+streams production would have settled (their parts aren't in its store), finish expiries
+without deleting the real objects, and mark runs lost. There it runs `jobs` only, as every
+backend ran the job reconcilers before there were stored runs, and moves no graph.
 """
 
 import asyncio
@@ -29,6 +36,7 @@ from sqlalchemy.exc import IntegrityError
 from db import SessionLocal
 from models.database import MaintenanceTask, Run, RunBlob, StorageUsage, TransactionType
 from core.runs import codec
+from services import blobstore
 from services.blobstore import get_blobstore
 from services.runs import outcomes, store, usage
 
@@ -43,6 +51,10 @@ POLL_SECONDS = 3600
 AUDIT_MIN_AGE = timedelta(days=1)
 # The audit refuses to delete when this share of the store's objects look like orphans: that is a bug, not garbage
 AUDIT_MAX_ORPHAN_SHARE = 0.5
+# And marks no run lost when this share of the stored runs it judges (and at least this many)
+# have parts missing: that is the wrong bucket or prefix, not runs whose objects went missing
+AUDIT_MAX_LOST_SHARE = 0.5
+AUDIT_LOST_FLOOR = 10
 AUDIT_KEYS_REMEMBERED = 5000
 # A dead stream whose worker's outcome can't be read (Modal or the store unreachable) is left
 # for the next pass this long, then refunded like one that left none
@@ -56,6 +68,8 @@ class Task:
     lease: float  # Seconds a replica holds it for
     delay: float  # Seconds after startup before its first run
     run: Callable[[], Awaitable[object]]
+    # Storage work: only for a backend whose store is the database's own (blobstore.authoritative())
+    storage: bool = True
 
 
 # Leases
@@ -104,7 +118,12 @@ def _release(task: Task, ok: bool) -> None:
 
 
 async def run_task(task: Task) -> bool:
-    """Run a task if it is due and this process gets its lease. True when it ran and finished."""
+    """
+    Run a task if it is due and this process gets its lease. True when it ran and finished.
+    Storage work is left alone, lease and all, by a backend whose store isn't the database's own.
+    """
+    if task.storage and not blobstore.authoritative():
+        return False
     if not _acquire(task):
         return False
     ok = False
@@ -290,11 +309,7 @@ async def reconcile_jobs() -> None:
 
 
 async def expire() -> None:
-    try:
-        await expire_runs()
-    except Exception:
-        logger.exception("Expiring runs failed")
-    await reconcile_jobs()
+    await expire_runs()
 
 
 async def recount() -> int:
@@ -360,9 +375,20 @@ async def audit(now: Optional[datetime] = None) -> dict:
             logger.warning("The audit found %d objects under no row (deleted next time if still so): %s", len(orphans), orphans[:20])
 
         lost = 0
-        for run_id, parts, user_id in stored:
-            missing = [part["key"] for part in store._part_entries(parts).values() if part.get("key") and part["key"] not in present]
-            if missing and store._mark(db, run_id, "lost", ("stored",)):
+        gone = [
+            (run_id, user_id, missing)
+            for run_id, parts, user_id in stored
+            for missing in [[part["key"] for part in store._part_entries(parts).values() if part.get("key") and part["key"] not in present]]
+            if missing
+        ]
+        if len(gone) >= AUDIT_LOST_FLOOR and len(gone) > AUDIT_MAX_LOST_SHARE * len(stored):
+            logger.error(
+                "The audit found %d of %d stored runs with parts missing and marked none lost: is this the store the runs are in?",
+                len(gone), len(stored),
+            )
+            gone = []
+        for run_id, user_id, missing in gone:
+            if store._mark(db, run_id, "lost", ("stored",)):
                 lost += 1
                 logger.error("Run %s of user %s is stored but %s is missing: marked lost", run_id, user_id, missing[0])
                 # Its references went with the mark: the inputs only it used go too
@@ -381,6 +407,7 @@ TASKS = (
     Task("recover", every=60, lease=120, delay=5, run=recover),
     Task("finish", every=300, lease=600, delay=30, run=finish_removals),
     Task("expire", every=600, lease=1200, delay=60, run=expire),
+    Task("jobs", every=600, lease=1200, delay=60, run=reconcile_jobs, storage=False),
     Task("recount", every=86400, lease=3600, delay=180, run=recount),
     Task("audit", every=7 * 86400, lease=3600, delay=600, run=audit),
 )
@@ -398,4 +425,9 @@ async def _loop(task: Task) -> None:
 
 async def run_maintenance() -> None:
     """Run every task on its schedule until cancelled (the app's lifespan)."""
+    if not blobstore.authoritative():
+        logger.info(
+            "This backend's store isn't the database's own (not production; RUNS_MAINTENANCE=on says otherwise): "
+            "it settles jobs, and leaves stored runs, streams and circuit graphs to the backend whose store it is"
+        )
     await asyncio.gather(*(_loop(task) for task in TASKS))

@@ -16,6 +16,9 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 # deployed workers, and load_dotenv leaves alone what is already set. A test that reaches the
 # real SessionLocal by mistake then finds an empty SQLite file, not production.
 os.environ.update(
+    # The tests' database, blob store and SAE volume are all their own, so this backend may do
+    # the work that removes and settles stored things (services.blobstore.authoritative)
+    RUNS_MAINTENANCE="on",
     BLOB_STORE="memory",
     DATABASE_URL=f"sqlite:///{os.path.join(tempfile.mkdtemp(prefix='ozera-tests-'), 'unused.db')}",
     DATABASE_USER="",

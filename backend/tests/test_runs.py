@@ -579,7 +579,8 @@ def test_a_task_runs_under_one_lease_at_a_time(app):
     failing = maintenance.Task("failing", every=600, lease=120, delay=0, run=broken)
     assert asyncio.run(maintenance.run_task(failing)) is False
     assert app.db.get(MaintenanceTask, "failing").last_ok_at is None and maintenance._acquire(failing), "a failed run is due at once"
-    assert {t.name for t in maintenance.TASKS} == {"recover", "finish", "expire", "recount", "audit"}
+    assert {t.name for t in maintenance.TASKS} == {"recover", "finish", "expire", "jobs", "recount", "audit"}
+    assert [t.name for t in maintenance.TASKS if not t.storage] == ["jobs"]
 
 
 def dataclass_replace(task, **changes):

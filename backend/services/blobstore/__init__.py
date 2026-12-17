@@ -9,6 +9,11 @@ writes to the production bucket just because its credentials are in .env.
 
 Objects are immutable: a key is written once and never changed. Calls are async and never block
 the event loop (the S3 client runs in threads).
+
+A database's runs are in one store. A backend connected to that database with another store (a
+development backend whose .env names the production database: a local folder, or a test prefix
+of the bucket) can keep and read runs of its own, but must not do the work that removes,
+settles or moves what the database's own store holds: see authoritative().
 """
 
 import os
@@ -81,6 +86,31 @@ def get_blobstore() -> BlobStore:
         else:
             raise RuntimeError(f"Unknown BLOB_STORE {name!r}: it is s3, local or memory")
     return _store
+
+
+def authoritative() -> bool:
+    """
+    Whether this backend's store is the one its database's runs are kept in, so that it may do
+    the work that removes, settles or moves stored things: the periodic storage tasks
+    (services/maintenance.py) and moving circuit graphs off the SAE volume
+    (services/circuit_graphs.py).
+
+    True in production (APP_ENV=production, where the bucket must be configured), and where it
+    is said outright with RUNS_MAINTENANCE=on: a stack whose database, store and SAE volume are
+    all its own (the tests, a local check). RUNS_MAINTENANCE=off turns it off anywhere.
+
+    False otherwise, whatever BLOB_STORE says. A development backend can be pointed at the
+    production database and the real volumes while its store is a local folder or a test prefix:
+    it would move production's graphs into a store production can't read and remove them from
+    the volume, refund streams production would have settled (it doesn't find their parts),
+    finish expiries without deleting the real objects, and mark runs lost in an audit.
+    """
+    switch = os.getenv("RUNS_MAINTENANCE", "").strip().lower()
+    if switch in ("on", "1", "true", "yes"):
+        return True
+    if switch in ("off", "0", "false", "no"):
+        return False
+    return os.getenv("APP_ENV", "development") == "production"
 
 
 def set_blobstore(store: Optional[BlobStore]) -> None:

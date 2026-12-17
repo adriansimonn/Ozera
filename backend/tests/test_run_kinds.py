@@ -1003,3 +1003,127 @@ def test_every_kind_opens_on_its_page():
             assert f"read.run.view === '{view}'" in openers, f"no opener for a {kind.id} run's {view} view"
     pages = source[source.index("export const RUN_PAGES"):]
     assert set(re.findall(r"^  ([a-z]+): \{ path: '/", pages[: pages.index("\n}\n")], re.M)) == {k.page for k in kinds.KINDS.values()}
+
+
+# Whose store it is: a backend with another store than the database's runs are in removes, settles and moves nothing
+
+def _as_development(app) -> None:
+    """A backend that isn't production and wasn't told its store is the database's own (backend/.env as it is)."""
+    app.monkeypatch.delenv("RUNS_MAINTENANCE", raising=False)
+    app.monkeypatch.setenv("APP_ENV", "development")
+
+
+def test_only_the_backend_whose_store_is_the_databases_is_authoritative(app):
+    from services import blobstore
+
+    assert blobstore.authoritative(), "the tests say so outright: their database, store and volume are their own"
+    _as_development(app)
+    # Whatever store a development backend has: the default local folder, or a test prefix of the bucket
+    for store_env in ({}, {"BLOB_STORE": "local"}, {"BLOB_STORE": "s3", "BLOB_S3_PREFIX": "phase4-test/ui"}):
+        for key, value in store_env.items():
+            app.monkeypatch.setenv(key, value)
+        assert blobstore.authoritative() is False, store_env
+    app.monkeypatch.setenv("RUNS_MAINTENANCE", "on")
+    assert blobstore.authoritative() is True, "said outright"
+    app.monkeypatch.delenv("RUNS_MAINTENANCE")
+    app.monkeypatch.setenv("APP_ENV", "production")
+    assert blobstore.authoritative() is True
+    app.monkeypatch.setenv("RUNS_MAINTENANCE", "off")
+    assert blobstore.authoritative() is False, "and turned off anywhere"
+
+
+def test_a_development_backend_moves_no_graph_off_the_volume(labs):
+    from models.database import Run
+    from services import circuit_graphs, circuit_jobs
+
+    app = labs
+    _as_development(app)
+    old = "circuit_20261120120000_0000000a"
+    graph = _old_job(app, old, "A graph from before is")
+    made = _post(app, "/circuits/jobs", {"model": "gemma-3-270m", "prompt": "The capital of France is"})["job_id"]
+
+    # Both paths: a job settling through its route, and the reconciler
+    settled = app.client.get(f"/circuits/jobs/{made}").json()
+    assert (settled["status"], settled["graph"]) == ("completed", "volume")
+    asyncio.run(circuit_jobs.reconcile_circuit_jobs())
+    assert asyncio.run(circuit_graphs.move(app.db, old)) == "volume" and asyncio.run(circuit_graphs.move_pending(app.db)) == 0
+
+    assert app.volume.removed == [] and {_graph_file(old), _graph_file(made)} <= set(app.volume.files), "nothing left the volume"
+    assert app.db.query(Run).count() == 0 and not app.blobs.objects, "no run row, nothing written to this backend's store"
+    assert not _job(app, old).graph_moved and not _job(app, made).graph_moved
+    # The graphs still open, read from the volume
+    assert app.client.get(f"/circuits/jobs/{old}/graph").json() == graph
+    assert app.client.get(f"/circuits/jobs/{made}/graph").status_code == 200
+    assert {j["job_id"]: j["graph"] for j in app.client.get("/circuits/jobs").json()["jobs"]} == {made: "volume", old: "volume"}
+
+    # On the backend whose store it is: moved, as before
+    app.monkeypatch.setenv("RUNS_MAINTENANCE", "on")
+    asyncio.run(circuit_jobs.reconcile_circuit_jobs())
+    assert not app.volume.files and len(app.volume.removed) == 2
+    assert _row(app, old).pinned and not _row(app, made).pinned and _job(app, old).graph_moved and _job(app, made).graph_moved
+    assert app.client.get(f"/circuits/jobs/{old}/graph").json() == graph
+
+
+def test_a_development_backend_leaves_storage_maintenance_alone(app):
+    import dataclasses
+
+    import api.streaming as streaming
+    from models.database import MaintenanceTask, Run
+    from services import maintenance
+    from services.runs import store
+
+    user_id = app.users[0]
+    app.monkeypatch.setattr(store, "INLINE_MAX_BYTES", 0)
+    # What production holds: a run past its time, a deletion that was marked, and a stream whose backend died
+    _, due = _run(app, "diff-patch")
+    _, doomed = _run(app, "diff-patch")
+    app.db.query(Run).filter(Run.public_id == due["run_id"]).update({"expires_at": datetime.utcnow() - timedelta(minutes=5)})
+    app.db.commit()
+    assert store._mark(app.db, _row(app, doomed["run_id"]).id, "deleting", store.REMOVABLE)
+    charged, hold_id = streaming.charge_up_front(app.db, user_id, "nano", "Once upon a time", 2000)
+    app.db.query(Run).filter(Run.id == hold_id).update({"expires_at": datetime.utcnow() - timedelta(minutes=5)})
+    app.db.commit()
+    balance, objects = _balance(app), dict(app.blobs.objects)
+    assert len(objects) == 2
+
+    ran = []
+
+    async def reconcile():
+        ran.append("jobs")
+
+    def due_now(task):
+        # Due at once; the job reconcilers stood in for (they reach Modal)
+        return dataclasses.replace(task, every=0, **({"run": reconcile} if task.name == "jobs" else {}))
+
+    _as_development(app)
+    results = {task.name: asyncio.run(maintenance.run_task(due_now(task))) for task in maintenance.TASKS}
+    assert results == {"recover": False, "finish": False, "expire": False, "jobs": True, "recount": False, "audit": False}
+    assert ran == ["jobs"], "jobs are settled by every backend, as before there were stored runs"
+    app.db.expire_all()
+    assert {t.name for t in app.db.query(MaintenanceTask)} == {"jobs"}, "it takes no lease on storage work either"
+    assert _balance(app) == balance and _row(app, hold_id).status == "pending", "the stream is production's to settle"
+    assert _row(app, due["run_id"]).status == "stored" and _row(app, doomed["run_id"]).status == "deleting"
+    assert app.blobs.objects == objects
+
+    # The backend whose store it is does all of it
+    app.monkeypatch.setenv("RUNS_MAINTENANCE", "on")
+    results = {task.name: asyncio.run(maintenance.run_task(due_now(task))) for task in maintenance.TASKS}
+    assert all(results.values()), results
+    assert _balance(app) == balance + Decimal(str(charged)) and _row(app, hold_id).status == "failed", "no outcome was recorded: refunded"
+    assert _row(app, due["run_id"]).status == "expired" and _row(app, doomed["run_id"]) is None and not app.blobs.objects
+
+
+def test_the_audit_marks_nothing_lost_when_most_runs_look_lost(app):
+    from services import maintenance
+    from services.runs import store
+
+    app.monkeypatch.setattr(store, "INLINE_MAX_BYTES", 0)
+    runs = [_run(app, "diff-patch")[1]["run_id"] for _ in range(12)]
+    tomorrow = datetime.utcnow() + timedelta(days=1, minutes=1)
+    # One run's object is gone: that run is lost
+    del app.blobs.objects[_row(app, runs[0]).parts["result"]["key"]]
+    assert asyncio.run(maintenance.audit(tomorrow))["lost"] == 1 and _row(app, runs[0]).status == "lost"
+    # Every run's object is gone: this backend is reading another bucket or prefix than the runs are in
+    app.blobs.objects.clear()
+    assert asyncio.run(maintenance.audit(tomorrow))["lost"] == 0
+    assert all(_row(app, run_id).status == "stored" for run_id in runs[1:]), "none is marked: a person looks first"

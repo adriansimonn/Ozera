@@ -263,7 +263,7 @@ async def graph_for(db: Session, current_user: User, job_id: str) -> dict:
     try:
         return await circuit_graphs.read(db, job)
     except circuit_graphs.GraphGone as e:
-        raise HTTPException(status_code=410 if e.code == "expired" else 404, detail=e.detail)
+        raise HTTPException(status_code={"expired": 410, "unavailable": 503}.get(e.code, 404), detail=e.detail)
 
 
 @router.get("/jobs/{job_id}/graph")
