@@ -14,6 +14,8 @@ import { Caret } from '../common/Caret'
 import { describeTool } from './toolWords'
 
 function charge(value: number): string {
+  // A run that costs nothing (saving a probe or a run) says so
+  if (value === 0) return 'free'
   return value < 0.01 ? `$${value.toFixed(4)}` : `$${value.toFixed(3)}`
 }
 
