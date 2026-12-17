@@ -92,7 +92,12 @@ export function RunList({ page, param, assist }: Props) {
           <Spinner label="Loading runs" />
         </div>
       )}
-      {loaded && runs.length === 0 && !error && <div className="rl-note">None yet</div>}
+      {param.notKept && (
+        <div className="rl-note rl-note--warn" role="status">
+          {param.notKept === 'too_large' ? 'This run is too large to keep' : 'This run couldn’t be kept'}
+        </div>
+      )}
+      {loaded && runs.length === 0 && !error && !param.notKept && <div className="rl-note">None yet</div>}
 
       {runs.map((run) => {
         const stored = run.status === 'stored'
@@ -229,6 +234,7 @@ export function RunList({ page, param, assist }: Props) {
         /* A ruled list, the run on screen marked */
         .oz-runs { display: flex; flex-direction: column; }
         .oz-runs--note, .oz-runs .rl-note { color: var(--oz-fg-dim); font-size: 0.85rem; line-height: 1.45; }
+        .oz-runs .rl-note--warn { padding-bottom: 0.6rem; color: var(--oz-warn); }
         .oz-runs .rl-row { position: relative; padding: 0.6rem 0 0.65rem; border-top: 1px solid var(--oz-rule); }
         .oz-runs .rl-row:last-of-type { border-bottom: 1px solid var(--oz-rule); }
         .oz-runs .rl-row.is-active::after { content: ''; position: absolute; left: 0; bottom: -1px; width: 100%; height: 1px; background: var(--oz-mark); }

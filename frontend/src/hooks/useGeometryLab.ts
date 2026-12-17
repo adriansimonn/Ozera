@@ -21,7 +21,7 @@ import type {
 import { READ_LABELS, bestPosition, defaultDims } from '../components/geometry/geometryUtils'
 import type { GeometryViewId } from '../components/geometry/GeometryViews'
 import { geometryBridge } from '../components/assistant/pages/geometry'
-import { storedId } from '../lib/runs'
+import { shownRun } from '../lib/runs'
 import { useAssistantPage } from './useAssistantPage'
 import { useRunParam } from './useRunParam'
 
@@ -342,7 +342,7 @@ export function useGeometryLab(onShowPurchaseCredits?: () => void) {
   }, [run, position])
 
   // The run on screen and the address (?run=) follow each other; a stored run opens through loadRun
-  const stored = useRunParam('geometry', run ? { key: run, id: storedId(run) } : null, { geometry: loadRun })
+  const stored = useRunParam('geometry', shownRun(run), { geometry: loadRun })
 
   const lab = {
     isAuthenticated,

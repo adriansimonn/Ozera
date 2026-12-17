@@ -33,7 +33,7 @@ import {
   topPositions,
 } from '../components/attribution/attributionUtils'
 import { attributionBridge } from '../components/assistant/pages/attribution'
-import { storedId } from '../lib/runs'
+import { shownRun } from '../lib/runs'
 import { useAssistantPage } from './useAssistantPage'
 import { useRunParam } from './useRunParam'
 
@@ -223,7 +223,7 @@ export function useAttributionLab(onShowPurchaseCredits?: () => void) {
   }
 
   // The sweep on screen and the address (?run=) follow each other; a stored sweep opens through loadRun
-  const stored = useRunParam('attribution', run ? { key: run, id: storedId(run) } : null, { attribution: loadRun })
+  const stored = useRunParam('attribution', shownRun(run), { attribution: loadRun })
 
   // Verify: the cells the chosen mode patches
   const scopeInfo = useMemo(() => (run ? readScope(run, scope) : null), [run, scope])

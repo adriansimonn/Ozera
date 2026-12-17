@@ -39,6 +39,19 @@ export function storedId(run: { run_id?: string | null; stored?: Stored | null }
   return run.stored && !run.stored.kept ? null : run.run_id
 }
 
+/** A run on screen for a page's address: its ID in the account, or why it has none. */
+export function shownRun(run: { run_id?: string | null; stored?: Stored | null } | null | undefined): ShownRun | null {
+  if (!run) return null
+  return { key: run, id: storedId(run), notKept: run.stored && !run.stored.kept ? run.stored.reason : null }
+}
+
+/** The run a page shows: `key` changes with every new result, `id` is its ID in the account (null when it wasn't kept, with why) */
+export interface ShownRun {
+  key: unknown
+  id: string | null
+  notKept?: 'error' | 'too_large' | null
+}
+
 // Results don't change once kept, so the last few read are held for the session: going back to
 // a page reads its run's row again (which may have been renamed, saved or expired), not its parts
 const HELD = 4

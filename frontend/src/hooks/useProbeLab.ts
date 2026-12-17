@@ -23,7 +23,7 @@ import { bestPosition, type EvalSet, type SweepMetric } from '../components/prob
 import type { HeatmapSource } from '../components/probes/TokenHeatmap'
 import type { ProbeViewId } from '../components/probes/ProbeViews'
 import { probeBridge } from '../components/assistant/pages/probes'
-import { storedId } from '../lib/runs'
+import { shownRun } from '../lib/runs'
 import { useAssistantPage } from './useAssistantPage'
 import { useRunParam } from './useRunParam'
 
@@ -312,7 +312,7 @@ export function useProbeLab(onShowPurchaseCredits?: () => void) {
   }
 
   // The sweep on screen and the address (?run=) follow each other; a stored sweep opens through loadRun
-  const stored = useRunParam('probes', run ? { key: run, id: storedId(run) } : null, {
+  const stored = useRunParam('probes', shownRun(run), {
     sweep: (result, request) => loadRun(result, request.testFraction, request.upload, request),
   })
 

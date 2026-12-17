@@ -898,6 +898,33 @@ def test_every_kind_is_described():
     assert kinds.record_inputs("sweep", {"$blob": "abc"}) is None
 
 
+def test_every_kind_with_a_stored_result_opens_on_its_page():
+    """The frontend's lib/runs.ts has an opener for each kind whose result is stored (and each of its views), and a path for its page."""
+    import re
+
+    from services.runs import kinds
+
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "frontend", "src", "lib", "runs.ts")
+    if not os.path.exists(path):
+        pytest.skip("needs the frontend next to the backend")
+    with open(path) as f:
+        source = f.read()
+    openers = source[source.index("export const OPENERS"):]
+    openers = openers[: openers.index("\n}\n")]
+    stored = set()
+    for kind in kinds.KINDS.values():
+        try:
+            kinds._response_model(kind.id, kind.views[0] if kind.views else None)
+        except ValueError:
+            continue
+        stored.add(kind.id)
+        for view in kind.views:
+            assert f"read.run.view === '{view}'" in openers, f"no opener for a {kind.id} run's {view} view"
+    assert set(re.findall(r"^  ([a-z_]+): \(read, loaders\) =>", openers, re.M)) == stored
+    pages = source[source.index("export const RUN_PAGES"):]
+    assert set(re.findall(r"^  ([a-z]+): \{ path: '/", pages[: pages.index("\n}\n")], re.M)) == {kinds.KINDS[k].page for k in stored}
+
+
 def test_the_storage_constants_keep_every_class_inside_the_margin():
     from services import credit_service as c
 

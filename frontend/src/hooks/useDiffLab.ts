@@ -20,7 +20,7 @@ import type {
   TextSpec,
 } from '../types/diff'
 import { diffBridge } from '../components/assistant/pages/diff'
-import { storedId } from '../lib/runs'
+import { shownRun } from '../lib/runs'
 import { useAssistantPage } from './useAssistantPage'
 import { useRunParam } from './useRunParam'
 
@@ -326,7 +326,7 @@ export function useDiffLab(onShowPurchaseCredits?: () => void) {
   }
 
   // The result shown last and the address (?run=) follow each other; a stored run opens in its view
-  const stored = useRunParam('diff', shown ? { key: shown, id: storedId(shown) } : null, {
+  const stored = useRunParam('diff', shownRun(shown), {
     diffLayers: loadRun,
     diffDirections: showDirections,
     diffPatch: showPatched,

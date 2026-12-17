@@ -11,16 +11,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import type { ApiError } from '../api/client'
-import { forgetRun, openRun, readRun, runPath, type RunLoaders, type RunPage } from '../lib/runs'
+import { forgetRun, openRun, readRun, runPath, type RunLoaders, type RunPage, type ShownRun } from '../lib/runs'
 import { useAuthStore } from '../stores/authStore'
 import { useRunsStore } from '../stores/runsStore'
 import type { RunGoneInfo, StoredRun } from '../types/runs'
-
-/** The run a page shows: `key` changes with every new result, `id` is its ID in the account (null when it wasn't kept) */
-export interface ShownRun {
-  key: unknown
-  id: string | null
-}
 
 export function useRunParam(page: RunPage, shown: ShownRun | null, loaders: RunLoaders) {
   const [params, setParams] = useSearchParams()
@@ -125,6 +119,8 @@ export function useRunParam(page: RunPage, shown: ShownRun | null, loaders: RunL
   return {
     /** The stored run on screen (or being opened), by its ID */
     openId: gone ? null : urlId,
+    /** Why the run on screen isn't in the account, when it was made and couldn't be kept */
+    notKept: shown?.notKept ?? null,
     opening,
     gone,
     /** Open a run of this page by its ID */
