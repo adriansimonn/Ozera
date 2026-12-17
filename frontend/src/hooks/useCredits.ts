@@ -47,6 +47,18 @@ export interface PricingResponse {
   gpu_pricing: GPUPricing[];
   min_purchase: number;
   max_purchase: number;
+  /** The fee on a custom model's upload: per GB (10^9 bytes), up to the cent, at least the minimum */
+  upload_price_per_gb?: number;
+  upload_min_fee?: number;
+  /** What uploading an SAE costs */
+  sae_upload_charge?: number;
+}
+
+/** What uploading a custom model's file of this size costs, as the backend charges it (null until the prices are known). */
+export function uploadFee(bytes: number, pricing: PricingResponse | null): number | null {
+  if (pricing?.upload_price_per_gb == null || pricing.upload_min_fee == null) return null;
+  const cents = Math.ceil(Number(((bytes / 1e9) * pricing.upload_price_per_gb * 100).toFixed(6)));
+  return Math.max(pricing.upload_min_fee, cents / 100);
 }
 
 export interface PaymentIntentResponse {

@@ -1265,10 +1265,11 @@ class OzeraAPIClient {
     }, UPLOAD_TIMEOUT_MS)
 
     if (!response.ok) {
-      const error = await response.json()
-      throw new Error(error.detail || `Failed to upload model: ${response.statusText}`)
+      throw await responseError(response, 'Failed to upload model')
     }
 
+    // The upload fee was charged
+    notifyCreditsChanged()
     return response.json()
   }
 

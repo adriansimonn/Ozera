@@ -5,6 +5,7 @@
 
 import { useState, useCallback, useEffect } from 'react'
 import { useAssistantPage } from '../../hooks/useAssistantPage'
+import { usePricing } from '../../hooks/useCredits'
 import { saeLoadPart } from '../assistant/pages/sae'
 import {
   
@@ -80,6 +81,9 @@ export function ExternalSAELoader({
   const [uploadError, setUploadError] = useState<string | null>(null)
   const [existingUpload, setExistingUpload] = useState<{ name: string; sae_id: string } | null>(null)
   const [showReplaceWarning, setShowReplaceWarning] = useState(false)
+  // What an upload costs, shown on its button
+  const { pricing } = usePricing()
+  const uploadPrice = pricing?.sae_upload_charge != null ? ` · $${pricing.sae_upload_charge.toFixed(2)}` : ''
 
   // Delete state
   const [deletingId, setDeletingId] = useState<string | null>(null)
@@ -469,9 +473,9 @@ export function ExternalSAELoader({
                   Uploading...
                 </>
               ) : existingUpload ? (
-                'Replace & Upload SAE'
+                `Replace & Upload SAE${uploadPrice}`
               ) : (
-                'Upload SAE'
+                `Upload SAE${uploadPrice}`
               )}
             </button>
           )}

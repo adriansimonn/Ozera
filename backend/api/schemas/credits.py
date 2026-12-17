@@ -84,3 +84,6 @@ class PricingResponse(BaseModel):
     model_multipliers: dict[str, float] = Field(..., description="Pricing multipliers per model based on size and the GPU serving it")
     min_purchase: float = Field(..., description="Minimum credit purchase amount in USD")
     max_purchase: float = Field(..., description="Maximum credit purchase amount in USD")
+    upload_price_per_gb: float = Field(..., description="The fee on a custom model's upload, per GB (10^9 bytes), rounded up to the cent")
+    upload_min_fee: float = Field(..., description="The least a custom model's upload costs")
+    sae_upload_charge: float = Field(..., description="What uploading an SAE costs")

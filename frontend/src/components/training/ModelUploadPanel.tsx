@@ -4,6 +4,7 @@
 
 import React, { useState, useCallback, useRef } from 'react'
 import {  X,  Check, AlertCircle,  Info } from 'lucide-react'
+import { uploadFee, usePricing } from '../../hooks/useCredits'
 import { useModelUpload, useCustomModelCount } from '../../hooks/useTraining'
 import { useAuthStore } from '../../stores/authStore'
 import { MODEL_NAME_MAX_LENGTH, isReservedModelName, sanitizeModelName } from '../../data/defaultModels'
@@ -29,6 +30,9 @@ export const ModelUploadPanel: React.FC<ModelUploadPanelProps> = ({
   const fileInputRef = useRef<HTMLInputElement>(null)
 
   const { uploading, progress, error: uploadError, uploadedModel, uploadModel, reset } = useModelUpload()
+  // The upload fee, shown on the button before anything is charged
+  const { pricing } = usePricing()
+  const fee = selectedFile ? uploadFee(selectedFile.size, pricing) : null
   const { count, fetchCount } = useCustomModelCount()
 
   const hasExistingModel = !!(count && count.total_count > 0)
@@ -157,7 +161,8 @@ export const ModelUploadPanel: React.FC<ModelUploadPanelProps> = ({
     return `${(params / 1000000000).toFixed(2)}B`
   }
 
-  const error = localError || uploadError
+  // A balance that doesn't cover the upload fee, in words
+  const error = localError || (uploadError === 'INSUFFICIENT_CREDITS' ? 'Not enough credits for the upload fee' : uploadError)
 
   return (
     <div className="model-upload oz-section">
@@ -269,7 +274,7 @@ export const ModelUploadPanel: React.FC<ModelUploadPanelProps> = ({
                   Uploading... {progress}%
                 </>
               ) : (
-                'Upload Model'
+                `Upload Model${fee != null ? ` · $${fee.toFixed(2)}` : ''}`
               )}
             </button>
           )}

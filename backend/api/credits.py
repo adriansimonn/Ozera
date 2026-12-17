@@ -19,6 +19,9 @@ from services.credit_service import (
     get_inference_multiplier,
     MIN_CREDIT_PURCHASE,
     MAX_CREDIT_PURCHASE,
+    SAE_UPLOAD_CHARGE,
+    UPLOAD_MIN_FEE,
+    UPLOAD_PRICE_PER_GB,
 )
 from api.schemas.credits import (
     CreditBalanceResponse,
@@ -124,4 +127,7 @@ async def get_pricing():
         model_multipliers={model_id: get_inference_multiplier(model_id) for model_id in MODEL_SIZE_MULTIPLIERS},
         min_purchase=MIN_CREDIT_PURCHASE,
         max_purchase=MAX_CREDIT_PURCHASE,
+        upload_price_per_gb=UPLOAD_PRICE_PER_GB,
+        upload_min_fee=UPLOAD_MIN_FEE,
+        sae_upload_charge=SAE_UPLOAD_CHARGE,
     )
