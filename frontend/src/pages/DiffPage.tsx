@@ -4,6 +4,8 @@ import { DiffViewTabs, DiffViews } from '../components/diff/DiffViews'
 import { AlsoLinks, CompareSettings, PairPicker, TextsPanel } from '../components/diff/SetupPanel'
 import { LabKitStyles } from '../components/lab/chartKit'
 import { LabPageStyles } from '../components/lab/LabPageStyles'
+import { RunStage } from '../components/runs/RunGone'
+import { RunList } from '../components/runs/RunList'
 import { useDiffLab } from '../hooks/useDiffLab'
 
 interface DiffPageProps {
@@ -52,6 +54,10 @@ export default function DiffPage({ onShowPurchaseCredits }: DiffPageProps) {
               <CompareSettings lab={lab} />
             </section>
             <section className="oz-section">
+              <h2 className="oz-title">Runs</h2>
+              <RunList page="diff" param={lab.stored} />
+            </section>
+            <section className="oz-section">
               <h2 className="oz-title">Also</h2>
               <AlsoLinks />
             </section>
@@ -60,7 +66,9 @@ export default function DiffPage({ onShowPurchaseCredits }: DiffPageProps) {
 
         <div className="oz-main">
           <div className="oz-scroll">
-            <DiffViews lab={lab} />
+            <RunStage param={lab.stored}>
+              <DiffViews lab={lab} />
+            </RunStage>
           </div>
         </div>
       </div>

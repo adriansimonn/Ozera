@@ -198,6 +198,8 @@ export interface ScoreProbeResponse {
 }
 
 export interface SaveProbeRequest {
+  /** The stored sweep it is saved from (the sweep's run_id) */
+  source_run_id?: string | null
   name: string
   model: string
   layer: number

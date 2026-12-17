@@ -1,6 +1,7 @@
 /**
  * Stored runs (backend/api/runs.py): every charged lab run is kept in the user's account when it
- * finishes, for 30 days; an expired one stays listed as a record.
+ * finishes, for 30 days, or until it is deleted once saved (saved runs count against the
+ * storage limit); an expired one stays listed as a record.
  */
 
 /** What a run's response says about its storing */
@@ -33,6 +34,8 @@ export interface StoredRun {
   summary: { line?: string } & Record<string, unknown>
   status: 'stored' | 'expired' | 'lost'
   saved: boolean
+  /** A custom model it was made on has since been retrained, replaced or deleted */
+  model_changed?: boolean
   bytes: number
   cost: number | null
   /** UTC */
@@ -53,12 +56,42 @@ export interface RunDetail extends StoredRun {
   parts: RunPart[]
 }
 
+/** Something besides runs that counts against the storage limit */
+export interface StorageLine {
+  id: 'chats' | 'probes' | 'model' | 'dataset' | 'sae'
+  label: string
+  /** Its real size */
+  bytes: number
+  /** What it counts for against the limit (bytes in the database count 12.5 times) */
+  counted_bytes: number
+}
+
 export interface RunUsage {
+  /** Stored runs, saved or not, and their size */
   runs: number
   bytes: number
+  /** Unsaved runs' bytes: kept 30 days, outside the limit */
   recent_bytes: number
+  /** What saved runs count for */
   saved_bytes: number
+  saved_runs?: number
+  /** Everything counted against the limit */
+  used_bytes?: number
   limit_bytes: number
+  lines?: StorageLine[]
+  /** What each purchased dollar adds to the limit, and how many days an unsaved run is kept */
+  bytes_per_usd?: number
+  recent_days?: number
+}
+
+/** A run that can't be opened: expired (its record is left), missing, or unreadable right now */
+export interface RunGoneInfo {
+  id: string
+  code: 'expired' | 'lost' | 'missing' | 'error'
+  /** The server's line: "Expired 12 Nov" */
+  message: string
+  /** What is left of it: its record, with the settings that weren't the user's text */
+  run: (StoredRun & { inputs?: unknown }) | null
 }
 
 export interface RunListResponse {

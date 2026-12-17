@@ -1,6 +1,5 @@
 /**
- * Where a run reads each example, its cost estimate and the button that starts it, and the
- * runs made so far (kept for comparing).
+ * Where a run reads each example, its cost estimate and the button that starts it.
  */
 
 import type { GeometryLab } from '../../hooks/useGeometryLab'
@@ -79,27 +78,6 @@ export function GeometryRunSettings({ lab }: { lab: GeometryLab }) {
         )}
       </button>
 
-      {lab.runs.length > 0 && (
-        <div className="gl-runs" data-assist="geometry.run">
-          <div className="pl-control-label">Runs</div>
-          {lab.runs.map((r) => {
-            const active = r.id === lab.runId
-            return (
-              <button
-                key={r.id}
-                type="button"
-                className={`gl-run${active ? ' is-active' : ''}`}
-                aria-pressed={active}
-                onClick={() => lab.selectRun(r.id)}
-              >
-                <span>{r.label}</span>
-                <span className="pl-hint">${r.run.cost.toFixed(2)}</span>
-              </button>
-            )
-          })}
-        </div>
-      )}
-
       <style>{`
         .geometry-lab .gl-setting { margin-bottom: 1rem; }
         .geometry-lab .gl-setting-row { display: flex; gap: 1.25rem; flex-wrap: wrap; align-items: flex-end; }
@@ -108,26 +86,6 @@ export function GeometryRunSettings({ lab }: { lab: GeometryLab }) {
           border-top: 1px solid var(--oz-rule); color: var(--oz-fg-dim); font-size: 0.85rem;
         }
         .geometry-lab .gl-estimate span:last-child { color: var(--oz-fg); text-align: right; font-variant-numeric: tabular-nums; }
-        /* Runs so far: a ruled list, the one on screen marked */
-        .geometry-lab .gl-runs { margin-top: 1.5rem; display: flex; flex-direction: column; }
-        .geometry-lab .gl-run {
-          position: relative;
-          display: flex;
-          justify-content: space-between;
-          align-items: baseline;
-          gap: 0.5rem;
-          padding: 0.6rem 0;
-          border-top: 1px solid var(--oz-rule);
-          color: var(--oz-fg-dim);
-          font-size: 0.875rem;
-          font-weight: 500;
-          cursor: pointer;
-          text-align: left;
-          transition: color 0.2s ease;
-        }
-        .geometry-lab .gl-run:last-child { border-bottom: 1px solid var(--oz-rule); }
-        .geometry-lab .gl-run:hover, .geometry-lab .gl-run.is-active { color: var(--oz-fg); }
-        .geometry-lab .gl-run.is-active::after { content: ''; position: absolute; left: 0; bottom: -1px; width: 100%; height: 1px; background: var(--oz-mark); }
       `}</style>
     </div>
   )

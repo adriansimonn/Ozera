@@ -6,6 +6,8 @@ import { DatasetPanel } from '../components/probes/DatasetPanel'
 import { ProbeViewTabs, ProbeViews } from '../components/probes/ProbeViews'
 import { ModelPicker } from '../components/lab/ModelPicker'
 import { RunSettings } from '../components/probes/RunSettings'
+import { RunStage } from '../components/runs/RunGone'
+import { RunList } from '../components/runs/RunList'
 import { useProbeLab } from '../hooks/useProbeLab'
 
 interface ProbesPageProps {
@@ -47,12 +49,18 @@ export default function DefaultProbesPage({ onShowPurchaseCredits }: ProbesPageP
               <h2 className="oz-title">Training</h2>
               <RunSettings lab={lab} />
             </section>
+            <section className="oz-section">
+              <h2 className="oz-title">Runs</h2>
+              <RunList page="probes" param={lab.stored} />
+            </section>
           </div>
         </div>
 
         <div className="oz-main">
           <div className="oz-scroll">
-            <ProbeViews lab={lab} onShowPurchaseCredits={onShowPurchaseCredits} />
+            <RunStage param={lab.stored}>
+              <ProbeViews lab={lab} onShowPurchaseCredits={onShowPurchaseCredits} />
+            </RunStage>
           </div>
         </div>
       </div>

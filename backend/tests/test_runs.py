@@ -300,7 +300,8 @@ def test_another_users_run_is_not_found(app):
     listed = app.client.get("/runs").json()
     assert (listed["runs"], listed["total"]) == ([], 0)
     assert {k: v for k, v in listed["usage"].items() if k != "lines"} == {
-        "runs": 0, "bytes": 0, "recent_bytes": 0, "saved_bytes": 0, "saved_runs": 0, "used_bytes": 0, "limit_bytes": 100_000_000}
+        "runs": 0, "bytes": 0, "recent_bytes": 0, "saved_bytes": 0, "saved_runs": 0, "used_bytes": 0, "limit_bytes": 100_000_000,
+        "bytes_per_usd": 50_000_000, "recent_days": 30}
     # And the assistant's tools, as the other user
     from services.assistant_tools import ToolContext, execute
 

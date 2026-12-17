@@ -6,6 +6,8 @@ import { SweepSettings, TaskPanel } from '../components/attribution/TaskPanel'
 import { LabKitStyles } from '../components/lab/chartKit'
 import { LabPageStyles } from '../components/lab/LabPageStyles'
 import { ModelPicker } from '../components/lab/ModelPicker'
+import { RunStage } from '../components/runs/RunGone'
+import { RunList } from '../components/runs/RunList'
 import { useAttributionLab } from '../hooks/useAttributionLab'
 
 interface AttributionPageProps {
@@ -54,12 +56,18 @@ export default function AttributionPage({ onShowPurchaseCredits }: AttributionPa
               <h2 className="oz-title">Sweep</h2>
               <SweepSettings lab={lab} />
             </section>
+            <section className="oz-section">
+              <h2 className="oz-title">Runs</h2>
+              <RunList page="attribution" param={lab.stored} />
+            </section>
           </div>
         </div>
 
         <div className="oz-main">
           <div className="oz-scroll">
-            <AttributionViews lab={lab} />
+            <RunStage param={lab.stored}>
+              <AttributionViews lab={lab} />
+            </RunStage>
           </div>
         </div>
       </div>

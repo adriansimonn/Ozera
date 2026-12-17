@@ -6,6 +6,8 @@ import { GeometryRunSettings } from '../components/geometry/RunSettings'
 import { LabKitStyles } from '../components/lab/chartKit'
 import { LabPageStyles } from '../components/lab/LabPageStyles'
 import { ModelPicker } from '../components/lab/ModelPicker'
+import { RunStage } from '../components/runs/RunGone'
+import { RunList } from '../components/runs/RunList'
 import { useGeometryLab } from '../hooks/useGeometryLab'
 
 interface GeometryPageProps {
@@ -47,12 +49,18 @@ export default function DefaultGeometryPage({ onShowPurchaseCredits }: GeometryP
               <h2 className="oz-title">Run</h2>
               <GeometryRunSettings lab={lab} />
             </section>
+            <section className="oz-section">
+              <h2 className="oz-title">Runs</h2>
+              <RunList page="geometry" param={lab.stored} assist="geometry.run" />
+            </section>
           </div>
         </div>
 
         <div className="oz-main">
           <div className="oz-scroll">
-            <GeometryViews lab={lab} />
+            <RunStage param={lab.stored}>
+              <GeometryViews lab={lab} />
+            </RunStage>
           </div>
         </div>
       </div>

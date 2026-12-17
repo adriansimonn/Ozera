@@ -155,7 +155,7 @@ import type {
   BatchExportRequest,
 } from '../types/export'
 
-import type { RunDetail, RunListResponse, RunPart, RunSort } from '../types/runs'
+import type { RunDetail, RunListResponse, RunPart, RunSort, RunUsage, StoredRun } from '../types/runs'
 
 const API_BASE_URL = import.meta.env.VITE_API_URL || (import.meta.env.VITE_APP_ENV === 'production' ? 'https://api.ozera.app' : 'http://localhost:8000')
 
@@ -233,7 +233,7 @@ export function decodeLayersRun(raw: unknown): LayersRun {
  * Recursively decode any base64-encoded TensorData objects in an activation response.
  * Converts `{ values: "<base64>", encoding: "base64_float32", shape: [...] }` to nested arrays.
  */
-function decodeTensorData(obj: any): any {
+export function decodeTensorData(obj: any): any {
   if (obj == null || typeof obj !== 'object') return obj
 
   // Check if this is a base64-encoded TensorData
@@ -551,20 +551,37 @@ async function fetchWithTimeout(
 }
 
 /**
- * A failed response's message: FastAPI's detail (a string, or a list of validation errors).
+ * A failed response as an Error. Its message is FastAPI's detail (a string, or a list of
+ * validation errors); `code` is the response's own, when it has one beside its detail
+ * (STORAGE_FULL, expired, lost, read_limit), `status` the HTTP status, and `run` an expired
+ * run's record.
  */
-async function responseError(response: Response, fallback: string): Promise<Error> {
+export type ApiError = Error & { code?: string; status?: number; run?: unknown }
+
+/** The code a failed request answered with (STORAGE_FULL when a save doesn't fit the storage limit). */
+export function errorCode(err: unknown): string | undefined {
+  return err instanceof Error ? (err as ApiError).code : undefined
+}
+
+async function responseError(response: Response, fallback: string): Promise<ApiError> {
   const body = await response.json().catch(() => ({}))
   const detail = body?.detail
+  const withCode = (message: string): ApiError => {
+    const error: ApiError = new Error(message)
+    error.status = response.status
+    if (typeof body?.code === 'string') error.code = body.code
+    if (body?.run && typeof body.run === 'object') error.run = body.run
+    return error
+  }
   // A 402 is a short balance, except an assistant chat's budget (BUDGET_REACHED, OVER_BUDGET)
-  if (response.status === 402) return new Error(detail === 'BUDGET_REACHED' || detail === 'OVER_BUDGET' ? detail : 'INSUFFICIENT_CREDITS')
-  if (typeof detail === 'string') return new Error(detail)
+  if (response.status === 402) return withCode(detail === 'BUDGET_REACHED' || detail === 'OVER_BUDGET' ? detail : 'INSUFFICIENT_CREDITS')
+  if (typeof detail === 'string') return withCode(detail)
   if (Array.isArray(detail) && detail.length > 0) {
     const first = detail[0]
     const field = Array.isArray(first?.loc) ? first.loc.filter((part: unknown) => part !== 'body').join('.') : ''
-    return new Error(field ? `${field}: ${first?.msg ?? fallback}` : first?.msg ?? fallback)
+    return withCode(field ? `${field}: ${first?.msg ?? fallback}` : first?.msg ?? fallback)
   }
-  return new Error(`${fallback}: ${response.statusText}`)
+  return withCode(`${fallback}: ${response.statusText}`)
 }
 
 class OzeraAPIClient {
@@ -3477,18 +3494,14 @@ class AssistantAPIClient {
 
 export const assistantClient = new AssistantAPIClient()
 
-/**
- * A failed runs response as an Error that also carries the response's `code` (expired, lost,
- * read_limit) next to its message.
- */
-async function runsError(response: Response, fallback: string): Promise<Error & { code?: string }> {
-  const body = await response.clone().json().catch(() => ({}))
-  const error: Error & { code?: string } = await responseError(response, fallback)
-  if (typeof body?.code === 'string') error.code = body.code
-  return error
+/** A stored run as it was read: what lists show of it, its request with uploaded inputs put back, and its result. */
+export interface ReadRun {
+  run: Omit<RunDetail, 'parts' | 'inputs'>
+  inputs: unknown
+  result: unknown
 }
 
-/** Stored runs (backend/api/runs.py): listed, read and deleted. None of it starts a GPU or charges. */
+/** Stored runs (backend/api/runs.py): listed, read, saved, renamed and deleted. None of it starts a GPU or charges. */
 class RunsAPIClient {
   private baseUrl: string
 
@@ -3497,18 +3510,19 @@ class RunsAPIClient {
   }
 
   /** A page of the user's runs: every page's, or one app page's. */
-  async list(options: { page?: string; sort?: RunSort; limit?: number; offset?: number } = {}): Promise<RunListResponse> {
+  async list(options: { page?: string; saved?: boolean; sort?: RunSort; limit?: number; offset?: number } = {}): Promise<RunListResponse> {
     const params = new URLSearchParams({ sort: options.sort ?? 'newest', limit: String(options.limit ?? 50), offset: String(options.offset ?? 0) })
     if (options.page) params.set('page', options.page)
+    if (options.saved != null) params.set('saved', String(options.saved))
     const response = await fetchWithTimeout(`${this.baseUrl}/runs?${params}`, { headers: getAuthHeaders() }, RUN_READ_TIMEOUT_MS)
-    if (!response.ok) throw await runsError(response, 'Failed to load your runs')
+    if (!response.ok) throw await responseError(response, 'Failed to load your runs')
     return response.json()
   }
 
   /** A run with its request and its parts (410, code "expired", once its result is gone). */
   async get(id: string): Promise<RunDetail> {
     const response = await fetchWithTimeout(`${this.baseUrl}/runs/${encodeURIComponent(id)}`, { headers: getAuthHeaders() }, RUN_READ_TIMEOUT_MS)
-    if (!response.ok) throw await runsError(response, 'Failed to load the run')
+    if (!response.ok) throw await responseError(response, 'Failed to load the run')
     return response.json()
   }
 
@@ -3525,12 +3539,36 @@ class RunsAPIClient {
           { headers: getAuthHeaders() },
           RUN_READ_TIMEOUT_MS,
         )
-    if (!response.ok) throw part.url ? new Error('Failed to read the run') : await runsError(response, 'Failed to read the run')
+    if (!response.ok) throw part.url ? new Error('Failed to read the run') : await responseError(response, 'Failed to read the run')
+    return response.json()
+  }
+
+  /** What the account stores: used of the limit, the runs, and the lines for chats, saved probes, the custom model, dataset and uploaded SAE. */
+  async usage(): Promise<RunUsage> {
+    const response = await fetchWithTimeout(`${this.baseUrl}/runs/usage`, { headers: getAuthHeaders() }, RUN_READ_TIMEOUT_MS)
+    if (!response.ok) throw await responseError(response, 'Failed to load your storage')
+    return response.json()
+  }
+
+  /**
+   * Rename a run, save it (it is then kept until deleted and counts against the storage limit)
+   * or stop saving it. A Save that doesn't fit fails with code STORAGE_FULL and a message that
+   * says what is used and the two ways out.
+   */
+  async update(id: string, change: { title?: string; saved?: boolean }): Promise<StoredRun> {
+    const response = await fetchWithTimeout(
+      `${this.baseUrl}/runs/${encodeURIComponent(id)}`,
+      { method: 'PATCH', headers: { 'Content-Type': 'application/json', ...getAuthHeaders() }, body: JSON.stringify(change) },
+      RUN_READ_TIMEOUT_MS,
+    )
+    if (!response.ok) throw await responseError(response, 'Failed to update the run')
+    // What the account stores changed: the menu's storage line follows
+    if (change.saved != null) notifyCreditsChanged()
     return response.json()
   }
 
   /** A run whole: what the list shows of it, its request with uploaded inputs put back, and its result. */
-  async download(id: string): Promise<{ run: Omit<RunDetail, 'parts' | 'inputs'>; inputs: unknown; result: unknown }> {
+  async download(id: string): Promise<ReadRun> {
     const { parts, inputs, ...run } = await this.get(id)
     const read: Record<string, unknown> = {}
     for (const part of parts) read[part.name] = await this.part(id, part)
@@ -3549,7 +3587,8 @@ class RunsAPIClient {
   /** Delete a run: its result, the inputs no other run uses, and its row. */
   async delete(id: string): Promise<void> {
     const response = await fetchWithTimeout(`${this.baseUrl}/runs/${encodeURIComponent(id)}`, { method: 'DELETE', headers: getAuthHeaders() }, RUN_READ_TIMEOUT_MS)
-    if (!response.ok) throw await runsError(response, 'Failed to delete the run')
+    if (!response.ok) throw await responseError(response, 'Failed to delete the run')
+    notifyCreditsChanged()
   }
 }
 

@@ -20,7 +20,9 @@ import type {
   TextSpec,
 } from '../types/diff'
 import { diffBridge } from '../components/assistant/pages/diff'
+import { storedId } from '../lib/runs'
 import { useAssistantPage } from './useAssistantPage'
+import { useRunParam } from './useRunParam'
 
 export type DiffViewId = 'layers' | 'directions' | 'patch'
 export type TextSource = 'builtin' | 'own'
@@ -85,6 +87,9 @@ export function useDiffLab(onShowPurchaseCredits?: () => void) {
   const [patchEstimate, setPatchEstimate] = useState<DiffEstimate | null>(null)
   const [patching, setPatching] = useState(false)
   const [patched, setPatched] = useState<PatchRun | null>(null)
+
+  // The result shown last (a layers, directions or patch run): the one the address names
+  const [shown, setShown] = useState<LayersRun | DirectionsRun | PatchRun | null>(null)
 
   const pair = pairs.find((p) => pairKey(p) === pairId) ?? null
   const shownPair = useRef(pairId)
@@ -222,7 +227,9 @@ export function useDiffLab(onShowPurchaseCredits?: () => void) {
     setError(null)
     setView('layers')
     try {
-      setRun(await apiClient.runDiffLayers({ ...models, texts }))
+      const result = await apiClient.runDiffLayers({ ...models, texts })
+      setRun(result)
+      setShown(result)
     } catch (err) {
       failed(err, 'The comparison failed')
     } finally {
@@ -244,7 +251,9 @@ export function useDiffLab(onShowPurchaseCredits?: () => void) {
     setFinding(true)
     setError(null)
     try {
-      setDirections(await apiClient.runDiffDirections({ ...models, texts, layer: position, seed }))
+      const result = await apiClient.runDiffDirections({ ...models, texts, layer: position, seed })
+      setDirections(result)
+      setShown(result)
       setComponent(1)
     } catch (err) {
       failed(err, 'Finding directions failed')
@@ -263,7 +272,9 @@ export function useDiffLab(onShowPurchaseCredits?: () => void) {
     setPatching(true)
     setError(null)
     try {
-      setPatched(await apiClient.runDiffPatch({ ...models, prompt, donor, kind }))
+      const result = await apiClient.runDiffPatch({ ...models, prompt, donor, kind })
+      setPatched(result)
+      setShown(result)
     } catch (err) {
       failed(err, 'Patching failed')
     } finally {
@@ -288,6 +299,38 @@ export function useDiffLab(onShowPurchaseCredits?: () => void) {
     }
     setError(null)
   }
+
+  // An assistant run, or a stored one: its settings and result, as if the page's button had run it
+  const loadRun = (result: LayersRun, texts?: TextSpec) => {
+    adopt(result, texts)
+    setRun(result)
+    setShown(result)
+    setView('layers')
+  }
+  const showDirections = (result: DirectionsRun, texts?: TextSpec) => {
+    adopt(result, texts)
+    setDirections(result)
+    setShown(result)
+    chooseLayer(result.layer)
+    setComponent(1)
+    setView('directions')
+  }
+  const showPatched = (result: PatchRun) => {
+    adopt(result)
+    setPatched(result)
+    setShown(result)
+    setPrompt(result.prompt)
+    setDonor(result.donor)
+    setKind(result.kind)
+    setView('patch')
+  }
+
+  // The result shown last and the address (?run=) follow each other; a stored run opens in its view
+  const stored = useRunParam('diff', shown ? { key: shown, id: storedId(shown) } : null, {
+    diffLayers: loadRun,
+    diffDirections: showDirections,
+    diffPatch: showPatched,
+  })
 
   const lab = {
     isAuthenticated,
@@ -320,11 +363,8 @@ export function useDiffLab(onShowPurchaseCredits?: () => void) {
     running,
     runLayers,
     run,
-    loadRun: (result: LayersRun, texts?: TextSpec) => {
-      adopt(result, texts)
-      setRun(result)
-      setView('layers')
-    },
+    loadRun,
+    stored,
     error,
     setError,
     // views
@@ -342,13 +382,7 @@ export function useDiffLab(onShowPurchaseCredits?: () => void) {
     finding,
     findDirections,
     directions,
-    showDirections: (result: DirectionsRun, texts?: TextSpec) => {
-      adopt(result, texts)
-      setDirections(result)
-      chooseLayer(result.layer)
-      setComponent(1)
-      setView('directions')
-    },
+    showDirections,
     component,
     setComponent,
     // patch
@@ -362,14 +396,7 @@ export function useDiffLab(onShowPurchaseCredits?: () => void) {
     patching,
     runPatch,
     patched,
-    showPatched: (result: PatchRun) => {
-      adopt(result)
-      setPatched(result)
-      setPrompt(result.prompt)
-      setDonor(result.donor)
-      setKind(result.kind)
-      setView('patch')
-    },
+    showPatched,
   }
   // The assistant reads the lab and fills its settings
   useAssistantPage('diff', diffBridge(lab))

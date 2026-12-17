@@ -168,6 +168,8 @@ export function saveRequest(
   const at = (key: MetricName) => result.metrics[key]?.[position] ?? null
   const probe = inlineProbe(run, pooling, method, position)
   return {
+    // The stored sweep it comes from, when the sweep was kept
+    source_run_id: run.stored && !run.stored.kept ? null : run.run_id ?? null,
     layer: probe.layer,
     pooling,
     weights: probe.weights,

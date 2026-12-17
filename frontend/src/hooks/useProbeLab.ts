@@ -23,7 +23,9 @@ import { bestPosition, type EvalSet, type SweepMetric } from '../components/prob
 import type { HeatmapSource } from '../components/probes/TokenHeatmap'
 import type { ProbeViewId } from '../components/probes/ProbeViews'
 import { probeBridge } from '../components/assistant/pages/probes'
+import { storedId } from '../lib/runs'
 import { useAssistantPage } from './useAssistantPage'
+import { useRunParam } from './useRunParam'
 
 export type DatasetSource = 'builtin' | 'upload'
 
@@ -249,8 +251,14 @@ export function useProbeLab(onShowPurchaseCredits?: () => void) {
     setCausalSource('sweep')
   }
 
-  // An assistant run: its settings and result, as if the Train button had run it (its rows as the upload)
-  const loadRun = (result: ProbeRunResult, fraction: number, rows?: ParsedProbeDataset | null) => {
+  // An assistant run, or a stored one: its settings and result, as if the Train button had run it
+  // (its rows as the upload). A stored run also gives the rest of its request (`request`).
+  const loadRun = (
+    result: ProbeRunResult,
+    fraction: number,
+    rows?: ParsedProbeDataset | null,
+    request?: { ood: ParsedProbeDataset | null; readSpan: ReadSpan | null; useBuiltinOod: boolean | null },
+  ) => {
     setModelIdState(result.model)
     setChatTemplate(result.chat_template)
     if (result.dataset.builtin_id) {
@@ -259,6 +267,11 @@ export function useProbeLab(onShowPurchaseCredits?: () => void) {
     } else if (rows) {
       setUpload(rows)
       setSource('upload')
+    }
+    if (request) {
+      setOodUpload(request.ood)
+      if (request.readSpan) setReadSpan(request.readSpan)
+      if (request.useBuiltinOod != null) setUseBuiltinOod(request.useBuiltinOod)
     }
     setTestFraction(fraction)
     setSeed(result.seed)
@@ -297,6 +310,11 @@ export function useProbeLab(onShowPurchaseCredits?: () => void) {
       setTraining(false)
     }
   }
+
+  // The sweep on screen and the address (?run=) follow each other; a stored sweep opens through loadRun
+  const stored = useRunParam('probes', run ? { key: run, id: storedId(run) } : null, {
+    sweep: (result, request) => loadRun(result, request.testFraction, request.upload, request),
+  })
 
   const lab = {
     isAuthenticated,
@@ -346,6 +364,7 @@ export function useProbeLab(onShowPurchaseCredits?: () => void) {
     train,
     run,
     loadRun,
+    stored,
     runTestFraction,
     error,
     setError,

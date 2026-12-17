@@ -21,11 +21,13 @@ import type {
 import { READ_LABELS, bestPosition, defaultDims } from '../components/geometry/geometryUtils'
 import type { GeometryViewId } from '../components/geometry/GeometryViews'
 import { geometryBridge } from '../components/assistant/pages/geometry'
+import { storedId } from '../lib/runs'
 import { useAssistantPage } from './useAssistantPage'
+import { useRunParam } from './useRunParam'
 
 export type ConceptSource = 'builtin' | 'custom'
 
-// Runs kept for comparing (each holds every layer's coordinates)
+// Runs held in the page for comparing (each holds every layer's coordinates)
 const MAX_RUNS = 6
 
 export interface StoredRun {
@@ -207,12 +209,16 @@ export function useGeometryLab(onShowPurchaseCredits?: () => void) {
     setRunId(id)
   }, [])
 
-  // A finished run on screen: the Run button's, or an assistant run's
+  // A finished run on screen: the Run button's, an assistant run's, or a stored one opened again
   const addRun = (result: GeometryRun) => {
-    const id = nextId
-    setNextId(id + 1)
-    const label = `${result.concept.name} · ${modelName(result.model)} · ${READ_LABELS[result.read].toLowerCase()}`
-    setRuns((current) => [{ id, run: result, label }, ...current].slice(0, MAX_RUNS))
+    // A stored run the page already holds is shown, not held twice
+    const held = result.run_id ? runs.find((r) => r.run.run_id === result.run_id) : undefined
+    const id = held?.id ?? nextId
+    if (!held) {
+      setNextId(id + 1)
+      const label = `${result.concept.name} · ${modelName(result.model)} · ${READ_LABELS[result.read].toLowerCase()}`
+      setRuns((current) => [{ id, run: result, label }, ...current].slice(0, MAX_RUNS))
+    }
     setRunId(id)
     const tested = result.shapes?.dims ?? []
     const m = tested.includes(dims) ? dims : defaultDims(tested)
@@ -335,6 +341,9 @@ export function useGeometryLab(onShowPurchaseCredits?: () => void) {
     if (run && position > run.num_layers) setPosition(run.num_layers)
   }, [run, position])
 
+  // The run on screen and the address (?run=) follow each other; a stored run opens through loadRun
+  const stored = useRunParam('geometry', run ? { key: run, id: storedId(run) } : null, { geometry: loadRun })
+
   const lab = {
     isAuthenticated,
     showPurchaseCredits: onShowPurchaseCredits,
@@ -375,6 +384,7 @@ export function useGeometryLab(onShowPurchaseCredits?: () => void) {
     runId,
     selectRun,
     loadRun,
+    stored,
     error,
     setError,
     // views

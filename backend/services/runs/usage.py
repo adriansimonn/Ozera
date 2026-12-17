@@ -46,6 +46,7 @@ from services.credit_service import (
     CHAT_COUNTED_MAX,
     FREE_ACCOUNT_BYTES,
     MAX_SAVED_RUNS,
+    RECENT_DAYS,
     SAVED_BYTES_MAX,
     SAVED_BYTES_PER_USD,
     STORAGE_WEIGHT,
@@ -387,6 +388,9 @@ def summary(db: Session, user_id: int) -> dict:
         "used_bytes": used,
         "limit_bytes": column("limit_bytes") if row is not None else limit_for(0),
         "lines": lines,
+        # What the limit is made of, and how long an unsaved run is kept: the page prints them
+        "bytes_per_usd": SAVED_BYTES_PER_USD,
+        "recent_days": RECENT_DAYS,
     }
 
 
