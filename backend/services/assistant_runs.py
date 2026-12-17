@@ -3296,13 +3296,18 @@ def storage_mb(used: int, limit: int) -> dict:
     return {"used_mb": round(used / MB, 2), "limit_mb": round(limit / MB, 2)}
 
 
+def _size(n: int) -> str:
+    """A run's size as the Storage tab prints one (a small run is kilobytes, not 0.0 MB)."""
+    return f"{max(1, round(n / 1000)):,} KB" if n < 1_000_000 else f"{n / 1_000_000:,.1f} MB"
+
+
 def _storage_full(db: Session, user: User, needs: Optional[int] = None) -> ToolOutcome:
     """Why a save didn't happen, with what the account uses, its limit and both ways out (nothing fails, nothing is deleted)."""
     from services.credit_service import MB, SAVED_BYTES_PER_USD
     from services.runs import usage
 
     used, limit = usage.used_and_limit(db, user.id)
-    needed = f", and this run takes {usage._mb(needs)}" if needs else ""
+    needed = f", and this run takes {_size(needs)}" if needs else ""
     return ToolOutcome({
         "saved": False,
         "error": f"Not saved: the user's storage is full ({usage._mb(used)} of {usage._mb(limit)} used{needed}). Nothing was changed or "
@@ -3364,7 +3369,7 @@ async def quote_save_run(db: Session, user: User, ctx: ToolContext, args: dict) 
     if name and name != given["title"]:
         details.append(["Name", name])
     if plan["unsaved"]:
-        details.append(["Storage", f"{usage._mb(plan['counted'])} of your limit"])
+        details.append(["Storage", f"{_size(plan['counted'])} of your limit"])
         return RunQuote("Save a run", details, 0.0, note="Free; kept until you delete it", chip=f"Save run · {_short(name or root['title'])}")
     return RunQuote("Rename a saved run", details, 0.0, note="Free", chip=f"Rename run · {_short(name)}")
 

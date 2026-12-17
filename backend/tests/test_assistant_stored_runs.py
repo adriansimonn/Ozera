@@ -251,7 +251,8 @@ def test_save_run_saves_and_renames_through_the_store(labs):
     assert isinstance(quoted, RunQuote) and quoted.estimate == 0.0 and quoted.title == "Save a run" and quoted.chip == "Save run · baseline"
     details = dict(quoted.details)
     assert details["Run"] == "Bridges · nano · Probe Lab" and details["With"] == "its 1 follow-up" and details["Name"] == "baseline"
-    assert details["Storage"].endswith("MB of your limit") and _row(app, run_id).pinned is False, "pricing saves nothing"
+    assert details["Storage"] == f"{round(_counted(app, run_id) / 1000 + _counted(app, steer['run_id']) / 1000):,} KB of your limit"
+    assert _row(app, run_id).pinned is False, "pricing saves nothing"
 
     saved = _save(app, {"run_id": run_id, "name": "  baseline  "})
     assert not saved.error and saved.chip == "Saved run · baseline", saved.content
@@ -307,7 +308,7 @@ def test_save_run_at_a_full_limit_says_what_is_used_and_how_to_make_room(labs):
                                        "this_run_mb": round(_counted(app, run_id) / 1e6, 2)}
     message = full.content["error"]
     assert "storage is full" in message and "delete saved runs" in message and "buy credits" in message and "50 MB" in message
-    assert f"{used / 1e6:,.1f} MB of {(used + 10) / 1e6:,.1f} MB used" in message
+    assert f"{used / 1e6:,.1f} MB of {(used + 10) / 1e6:,.1f} MB used, and this run takes {round(_counted(app, run_id) / 1000):,} KB" in message
 
     # The limit filled between the card and Allow: the same answer, and nothing changed (the name neither)
     _set_limit(app, 200_000_000)
