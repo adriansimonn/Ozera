@@ -613,6 +613,14 @@ html.oz-home-active body {
   line-height: 1.2;
 }
 
+/* One line under the features: what happens to a run */
+.ozh-kept {
+  margin-top: clamp(28px, 3.4vw, 48px);
+  color: var(--fg-dim);
+  font-size: 1rem;
+  line-height: 1.55;
+}
+
 .ozh-extra p {
   max-width: 30ch;
   margin-top: 12px;

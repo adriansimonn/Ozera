@@ -244,6 +244,10 @@ const HOME: PageContent = {
           h3: 'Priced up front',
           body: ['Pay with credits, only for what you run. Every run shows its price before it starts, and longer jobs show an estimate first.'],
         },
+        {
+          h3: 'Runs kept',
+          body: ['Every run is kept in your account for 30 days. Save the ones you need.'],
+        },
       ],
     },
     {
@@ -333,7 +337,7 @@ const GENERATE: PageContent = {
       h2: 'How it works',
       body: [
         'Choose a model, write a prompt, and set the number of tokens (1 to 300, or until the model ends the text, up to 1,000), the temperature (0 to 2) and top-k (1 to 100). The completion streams as it is generated and can be stopped. In Visualize mode the run also captures the model’s activations and opens them in four views; in Tokens mode it generates text only.',
-        'A captured generation is kept under an ID for a while and can be reopened from it without running the model again.',
+        'Every generation is kept in your account for 30 days, or until you delete it once you save it, and can be reopened from its address without running the model again.',
       ],
     },
     {
@@ -516,7 +520,7 @@ const CIRCUITS: PageContent = {
   h1: 'Circuit Tracing: attribution graphs of transcoder features',
   lead: [
     'Circuit Tracing in Ozera shows how a language model arrives at one next word as an attribution graph built from transcoder features, then tests the graph by scaling or ablating its feature nodes in the real model against control features.',
-    'Graphs are built with the open-source circuit-tracer library on Gemma 3 270M and Gemma 3 1B, using Gemma Scope 2’s public transcoders, and kept in your account to reopen.',
+    'Graphs are built with the open-source circuit-tracer library on Gemma 3 270M and Gemma 3 1B, using Gemma Scope 2’s public transcoders, and kept in your account for 30 days unless saved.',
   ],
   sections: [
     {
@@ -1023,7 +1027,7 @@ const SETTINGS: PageContent = {
   name: 'Settings',
   h1: 'Settings',
   lead: [
-    'Settings holds your Ozera account (display name and password), your credit balance with a button to buy credits and a low-balance alert, and the interface preferences: a dark, light or system theme and the page the app opens on.',
+    'Settings holds your Ozera account (display name and password), your credit balance with a button to buy credits and a low-balance alert, every transaction, your storage (what is used of the storage limit, and every stored run to open, save, download or delete), and the interface preferences: a dark, light or system theme and the page the app opens on.',
   ],
   sections: [],
   faq: [],

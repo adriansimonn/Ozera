@@ -60,6 +60,10 @@ Nothing to install. Runs go to serverless NVIDIA GPUs that start when you do: L4
 
 Pay with credits, only for what you run. Every run shows its price before it starts, and longer jobs show an estimate first.
 
+#### Runs kept
+
+Every run is kept in your account for 30 days. Save the ones you need.
+
 ### Supported models
 
 | Model | Developer | Parameters | Layers | Attention heads | Width |
@@ -101,7 +105,7 @@ You type a prompt, pick a model and read its internals in the browser, without w
 
 Choose a model, write a prompt, and set the number of tokens (1 to 300, or until the model ends the text, up to 1,000), the temperature (0 to 2) and top-k (1 to 100). The completion streams as it is generated and can be stopped. In Visualize mode the run also captures the model’s activations and opens them in four views; in Tokens mode it generates text only.
 
-A captured generation is kept under an ID for a while and can be reopened from it without running the model again.
+Every generation is kept in your account for 30 days, or until you delete it once you save it, and can be reopened from its address without running the model again.
 
 ### Views
 
@@ -200,7 +204,7 @@ URL: https://www.ozera.app/circuits
 
 Circuit Tracing in Ozera shows how a language model arrives at one next word as an attribution graph built from transcoder features, then tests the graph by scaling or ablating its feature nodes in the real model against control features.
 
-Graphs are built with the open-source circuit-tracer library on Gemma 3 270M and Gemma 3 1B, using Gemma Scope 2’s public transcoders, and kept in your account to reopen.
+Graphs are built with the open-source circuit-tracer library on Gemma 3 270M and Gemma 3 1B, using Gemma Scope 2’s public transcoders, and kept in your account for 30 days unless saved.
 
 ### What is an attribution graph?
 
@@ -499,7 +503,7 @@ A graph of the direct effects between a prompt's tokens, the transcoder features
 - Replacement score: the share of the target's attribution that starts at tokens rather than error nodes (the error share is the rest). Completeness: the share of nodes' inputs that isn't from error nodes.
 - Limits: up to 7,500 features traced, the most influential first; the graph is pruned to the nodes holding 80% of the influence and the edges holding 98%, capped at 600 nodes and 12,000 edges. A prompt is at most 600 characters and 64 tokens; an instruct model's prompt goes through its chat template. The target is the next word given (by its first token, at most 40 characters) or the model's top prediction, read at the last position.
 - Transcoder sets: Gemma Scope 2 (Google DeepMind) for Gemma 3 270M and 1B, base and instruct, each model read through the set trained on it, as republished in circuit-tracer's format. Two sets per model, 16,384 features per layer: low L0 (sparser, the default, quicker to trace) and high L0 (denser, leaves less to error nodes). Variants with a skip connection and the 262k-wide sets are not offered.
-- Graphs are built as a job on a GPU and kept for their user. Transcoder features have no explanations, atlas or feature page.
+- Graphs are built as a job on a GPU and kept in the account for 30 days unless saved. Transcoder features have no explanations, atlas or feature page.
 
 ### Circuit intervention (Circuit Tracing, Intervene view)
 Multiplies pinned feature nodes' activations by a factor from −4 to 8 (0 ablates) in the real model with nothing frozen, up to 64 nodes, and reads the target's logit and probability again. Controls: five sets each of two kinds, of as many other active features changed the same way: activation (nearest in activation, anywhere in the prompt) and site (at the nodes' own layers and positions, the stricter control). Nodes matter only when their change moves the target more than the controls'. Because nothing is frozen, an intervention's size needn't match the graph's edge weights.
@@ -585,10 +589,11 @@ Charts export from the backend, drawn with matplotlib, as PNG, PDF, SVG (text ke
 - No single-neuron view; logit attribution gives what each layer's MLP wrote towards a token.
 - Figure export: tokens in scripts the bundled fonts lack (Chinese, Japanese, Korean, Devanagari, Thai) come out blank, right-to-left scripts aren't shaped, and tables and lists don't export.
 - Atlas and autointerp jobs can't be cancelled; a training job can.
+- A run is kept for 30 days unless it is saved. Saved runs, saved probes, chats, the custom model, the dataset and an uploaded SAE share the account's storage: 50 MB for every $1 of credits bought, 100 MB before a first purchase, 50 GB at most. A full limit refuses a new save and deletes nothing. A comparison of two SAEs is kept and downloads, but doesn't reopen in its page.
 
 ## Data and sharing
 
-Prompts and texts a user runs go to Ozera's backend and its GPU provider. Assistant chats, and the feature contexts autointerp shows Claude, go to Anthropic's API. Private to the account: chats, saved probes, runs, hypotheses and generation tests, custom models, uploaded datasets and uploaded SAEs. Probe sweeps, geometry runs, attribution sweeps and model diffs are kept in the account for 30 days with their inputs (uploaded rows, texts and prompts included), and can be downloaded or deleted under Settings, Storage. Shared with every user who has the same SAE: its atlases, feature explanations and community names. Atlases read only the built-in corpora, so a user's own text never enters an atlas or an explanation.
+Prompts and texts a user runs go to Ozera's backend and its GPU provider. Assistant chats, and the feature contexts autointerp shows Claude, go to Anthropic's API. Private to the account: chats, saved probes, runs, hypotheses and generation tests, custom models, uploaded datasets and uploaded SAEs. Every charged run on the instrument pages (generations, sweeps and the runs made from them, continuations, circuit graphs and interventions, SAE analyses and comparisons) is kept in the account for 30 days, or until deleted once saved, with its inputs (uploaded rows, texts and prompts included), and can be reopened on its page, downloaded or deleted under Settings, Storage. Shared with every user who has the same SAE: its atlases, feature explanations and community names. Atlases read only the built-in corpora, so a user's own text never enters an atlas or an explanation.
 
 ## Pricing in detail
 
@@ -600,7 +605,8 @@ Prompts and texts a user runs go to Ozera's backend and its GPU provider. Assist
 - Training: $0.98 per hour on an NVIDIA T4, $1.64 on an A10G, $3.25 on an A100; the estimate is reserved and the job is charged what it used.
 - Jobs: an atlas and a circuit graph are charged their estimate when they start, and a failed one is refunded all but the GPU time it used; an autointerp job holds an upper bound and is charged its usage.
 - The assistant is charged per message for its Claude tokens; ten messages a day on Claude Haiku 5.5 are free. Its runs cost what the same runs cost from the pages, and a chat can have a hard budget.
-- Free: reading stored results (atlases, explanations, saved probes, stored generations and graphs, transactions), the logit lens and logit attribution of a generation, comparing two geometry runs, saving a probe, and figure export.
+- Storage has no fee: a run is kept 30 days at no charge, and saving one costs nothing. Uploading a custom model costs $0.07 per GB (at least $0.01) and uploading an SAE $0.10.
+- Free: reading stored results (atlases, explanations, saved probes, stored runs of every kind, transactions), the logit lens and logit attribution of a generation, comparing two geometry runs, saving a probe, and figure export.
 - Every page shows a run's price beside its button before anything is charged.
 
 ## Frequently asked questions

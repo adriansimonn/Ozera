@@ -295,6 +295,9 @@ export default function HomePage() {
             </li>
           ))}
         </ul>
+        <p className="ozh-kept" data-reveal>
+          Every run is kept in your account for 30 days. Save the ones you need.
+        </p>
       </section>
 
       <section className="ozh-models">

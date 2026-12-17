@@ -27,6 +27,7 @@ Ozera lets you run interpretability experiments on a language model from the bro
 - **Autointerp:** Claude writes an explanation for an SAE feature from its activating contexts, and a second model scores that explanation on held-out contexts against baselines. Run it on one feature or a whole SAE, or test your own hypotheses.
 - **Figure export:** Publication-ready figures (PNG, PDF, SVG) with presets for NeurIPS, ICLR, ICML and Nature, one at a time or as a batch ZIP.
 - **Credits:** Stripe-powered prepaid credits. You pay only for what you run, and longer jobs show an estimate first.
+- **Runs kept:** Every run is kept in your account for 30 days and reopens on its page at no charge. Save the ones you need: saved runs share a storage limit that grows with the credits you buy.
 
 ## Models
 
@@ -100,6 +101,6 @@ ozera/
 - **Backend**: Railway (Dockerized FastAPI)
 - **Database**: Supabase (PostgreSQL + auth)
 - **GPU Compute**: Modal (serverless L4 and A10G workers for inference; T4, A10G or A100 for training)
-- **Storage**: Modal Volumes (model weights, SAEs, transcoders, feature atlases, circuit graphs, datasets)
+- **Storage**: Cloudflare R2 (stored runs), Modal Volumes (model weights, SAEs, transcoders, feature atlases, datasets)
 - **LLM**: Anthropic API (the assistant and autointerp)
 - **Payments**: Stripe
