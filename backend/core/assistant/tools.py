@@ -412,15 +412,14 @@ TOOLS: tuple[Tool, ...] = tuple(sorted((
     ),
     Tool(
         "get_run", READ,
-        "A stored run of the user's read again by its run_id, free: any run the instrument pages keep, as its own run "
-        "tool reports it (a sweep's AUROC at every position, a geometry run's fits, an attribution sweep with every "
-        "head's estimate, a verify, a steer, a graph, an SAE analysis, a generation's text …), with its name, whether "
-        "it's saved or until when it's kept, and the runs made from it. With run_id \"\": the user's newest 20 runs "
-        "instead, on every page or one. Use it for a run on the user's screen (its page state gives the run_id), one "
-        "from earlier in the chat or one the user describes, before any charged rerun.",
+        "A stored run of the user's read again by its run_id, free: a run of any kind the instrument pages keep, as "
+        "its own run tool reports it (a sweep's AUROC at every position, an attribution sweep with every head's "
+        "estimate, a verify, a graph, a generation's text …), with its name, until when it's kept and the runs made "
+        "from it. With run_id \"\": the user's newest 20 runs instead. Use it for a run on the user's screen (its page "
+        "state gives the run_id), one from earlier in the chat or one the user describes, before any charged rerun.",
         {
             "run_id": _string("A run's ID (a generation's is its activation ID, a circuit graph's its graph_id), or \"\" to list the user's runs"),
-            "page": _enum(("",) + RUN_PAGES, "With run_id \"\": only this page's runs, or \"\" for every page's"),
+            "page": _enum(("",) + RUN_PAGES, "With run_id \"\": only this page's runs (\"\" for every page's)"),
         },
         lambda a: f"Run · {a.get('run_id', '')}" if a.get("run_id") else "Your runs",
     ),
@@ -480,9 +479,9 @@ TOOLS: tuple[Tool, ...] = tuple(sorted((
     ),
     Tool(
         "open_run", UI,
-        "Open a stored run on its page in the user's browser, by its run_id: the page reads it from the user's account "
-        "with its inputs back in the form (free; nothing runs). A run made from another opens with that run, in its "
-        "own view. An expired or deleted run isn't opened: the result says so.",
+        "Open a stored run on its page in the user's browser by its run_id: the page reads it from their account, "
+        "with its inputs back in the form (free; nothing runs). A run made from another opens with that run. An "
+        "expired or deleted run isn't opened: the result says so.",
         {"run_id": _string("The run's ID (get_run with \"\" lists the user's runs)")},
         lambda a: f"Open run · {a.get('run_id', '')}",
     ),
@@ -833,11 +832,11 @@ TOOLS: tuple[Tool, ...] = tuple(sorted((
     ),
     Tool(
         "save_run", RUN,
-        "Save a stored run of the user's (free): it's then kept until they delete it, under the name you give, and "
-        "counts against their storage. When the storage is full nothing is saved, and the result says what is used and "
-        "the two ways to make room. A run is saved together with the runs made from it: given a follow-up's run_id, "
-        "it saves the run that one follows and the name goes to the follow-up. On a run that is already saved it only "
-        "renames. Unsaving and deleting are the user's alone." + RUN_NOTE,
+        "Save a stored run of the user's (free): it's kept until they delete it, under the name you give, and counts "
+        "against their storage. If the storage is full nothing is saved and the result says what is used and how to "
+        "make room. A run is saved with the runs made from it: given a follow-up's run_id, the run it follows is "
+        "saved and the name goes to the follow-up. A run that is saved already is only renamed. Unsaving and "
+        "deleting are the user's alone." + RUN_NOTE,
         {
             "run_id": _string("The run's ID"),
             "name": _string("Its new name, or \"\" to keep the name it has"),

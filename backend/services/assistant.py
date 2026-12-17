@@ -654,6 +654,11 @@ class ChatTurn(Turn):
 
         return await execute(name, ToolContext(user_id=self.user_id, page=self.page, snapshot=self.snapshot, filled=self.filled), args)
 
+    async def waiting_label(self, name: str, args: dict) -> Optional[str]:
+        from services.assistant_tools import waiting_label
+
+        return waiting_label(self.user_id, name, args)
+
     async def quote(self, name: str, args: dict) -> "RunQuote | ToolOutcome":
         from services import assistant_runs
         from services.assistant_tools import ToolContext

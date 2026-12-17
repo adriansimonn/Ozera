@@ -381,6 +381,9 @@ def test_a_run_from_yesterday_is_found_opened_and_saved_with_no_gpu(labs):
     )
     app.monkeypatch.setenv("ANTHROPIC_API_KEY", "test")
     app.monkeypatch.setattr(assistant, "_client", client)
+    # What a turn remembers per process (the counted prefix, and that a call wrote it to the cache) stays this test's own
+    app.monkeypatch.setattr(assistant, "_prefix_written", {})
+    app.monkeypatch.setattr("core.assistant.loop._static_tokens", {})
     chat = app.client.post("/assistant/chats", json={"model": "claude-sonnet-5-5"}).json()
     assert chat["mode"] == "manual"
 
@@ -398,6 +401,7 @@ def test_a_run_from_yesterday_is_found_opened_and_saved_with_no_gpu(labs):
     assert listed["now"][:10] == datetime.utcnow().strftime("%Y-%m-%d"), "the list says what day it is"
     card = next(e for e in second if e["type"] == "approval")["runs"]
     assert [(r["name"], r["kind"]) for r in card] == [("open_run", "ui"), ("save_run", "run")]
+    assert card[0]["chip"] == "Open run · Bridges · nano", "the card names the run, not its ID"
     assert card[1]["title"] == "Save a run" and card[1]["estimate"] == 0.0 and ["Name", "baseline"] in card[1]["details"]
     assert _row(app, run_id).pinned is False, "nothing is saved before the card is allowed"
 

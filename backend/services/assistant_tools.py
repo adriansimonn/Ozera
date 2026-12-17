@@ -1670,6 +1670,26 @@ async def highlight(db: Session, user: User, ctx: ToolContext, args: dict) -> To
     )
 
 
+def waiting_label(user_id: int, name: str, args: dict) -> Optional[str]:
+    """
+    A waiting call's chip when its arguments alone don't say what it is about: a stored run's
+    name for its ID, on the card that asks the user to allow reading or opening it (the ID means
+    nothing to them). None: the tool's own chip stands.
+    """
+    if name not in ("get_run", "open_run") or not (args.get("run_id") or "").strip():
+        return None
+    from services.runs import store
+
+    db = SessionLocal()
+    try:
+        title = store.get_info(db, user_id, args["run_id"].strip()).get("title")
+    except store.RunNotFound:
+        return None
+    finally:
+        db.close()
+    return f"{'Open run' if name == 'open_run' else 'Run'} · {_short(title)}" if title else None
+
+
 EXECUTORS: dict[str, Callable[[Session, User, ToolContext, dict], Awaitable[ToolOutcome]]] = {
     "compare_geometry": compare_geometry,
     "count_tokens": count_tokens,

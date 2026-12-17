@@ -200,6 +200,10 @@ class Turn(ABC):
     def pause(self, pending: dict) -> None:
         """Keep a turn waiting for approval (pending: see run_turn)."""
 
+    async def waiting_label(self, name: str, args: dict) -> Optional[str]:
+        """What a read or ui call waiting for approval says it will do, when its arguments alone don't (a run's name for its ID)."""
+        return None
+
     def input_estimate(self, static_tokens: int) -> int:
         """About the next call's input tokens, for the chat's length limit and clearing (holds use input_bound)."""
         return self.input_bound(static_tokens)
@@ -579,6 +583,10 @@ async def _run_tools(turn: Turn, uses: list[dict], emit: Emit, manual: bool = Fa
                 return use_id, None, chip, quoted
             return use_id, _result_block(use_id, quoted), _finish_chip(chip, quoted, emit), None
         if manual:
+            try:
+                chip["chip"] = await turn.waiting_label(spec.name, args) or chip["chip"]
+            except Exception:
+                logger.exception("Couldn't label the waiting call %s", spec.name)
             chip["status"] = "approval"
             emit({"type": "tool", **chip})
             return use_id, None, chip, None
