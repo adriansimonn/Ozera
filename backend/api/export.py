@@ -14,8 +14,6 @@ from pydantic import BaseModel, Field
 from typing import Callable, Optional, Literal
 import math
 import numpy as np
-from io import BytesIO
-import zipfile
 
 import matplotlib
 from matplotlib.figure import Figure
@@ -270,14 +268,6 @@ class DataFigureRequest(BaseModel):
     histograms: Optional[list[FigureHistogram]] = Field(default=None, max_length=6)
     # tokens
     texts: Optional[list[FigureText]] = Field(default=None, max_length=MAX_FIGURE_TEXTS)
-
-
-MAX_BATCH_FIGURES = 64
-
-
-class BatchExportRequest(BaseModel):
-    """Request to export multiple figures as ZIP."""
-    exports: list[dict] = Field(..., max_length=MAX_BATCH_FIGURES, description="List of export requests")
 
 
 class SpanInfo(BaseModel):
@@ -831,55 +821,3 @@ async def export_data_figure(
     draw = _data_figure(request, style)
     data = await _figure_file(request.config, style, draw)
     return _download(data, request.config, f"figure_{request.kind}")
-
-
-@router.post("/batch")
-async def export_batch(
-    request: BatchExportRequest,
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-) -> Response:
-    """
-    Export multiple figures as a ZIP archive.
-
-    Args:
-        request: BatchExportRequest with list of export requests
-
-    Returns:
-        ZIP file containing all exported figures
-    """
-    zip_buffer = BytesIO()
-
-    with zipfile.ZipFile(zip_buffer, 'w', zipfile.ZIP_DEFLATED) as zip_file:
-        for i, export_req in enumerate(request.exports):
-            export_type = export_req.get("type", "attention-heatmap")
-
-            try:
-                if export_type == "attention-heatmap":
-                    req = AttentionHeatmapRequest(**export_req)
-                    style = _style(req.config)
-                    _colormap(req.colormap)
-                    attn_weights, tokens = await get_attention_matrix(db, req.activation_id, req.layer, current_user.id)
-                    matrix = _head(attn_weights, req.head)
-                    image_bytes = await _figure_file(req.config, style, _attention_figure(req, style, matrix, tokens))
-                    filename = f"attention_L{req.layer}_H{req.head}.{req.config.format}"
-
-                else:
-                    continue
-
-                zip_file.writestr(filename, image_bytes)
-
-            except Exception as e:
-                # Skip failed exports but continue
-                print(f"Failed to export item {i}: {e}")
-                continue
-
-    zip_buffer.seek(0)
-
-    return Response(
-        content=zip_buffer.getvalue(),
-        media_type="application/zip",
-        headers={
-            "Content-Disposition": "attachment; filename=figures_export.zip"
-        }
-    )

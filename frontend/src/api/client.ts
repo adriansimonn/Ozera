@@ -144,7 +144,6 @@ import type {
   MultiHeadHeatmapExportRequest,
   LogitAttributionExportRequest,
   LogitLensExportRequest,
-  BatchExportRequest,
 } from '../types/export'
 
 import type { RunDetail, RunListResponse, RunPart, RunSort, RunUsage, Stored, StoredRun } from '../types/runs'
@@ -1941,28 +1940,6 @@ class OzeraAPIClient {
       body: JSON.stringify(request),
     })
     if (!response.ok) throw await responseError(response, 'Failed to export the figure')
-    return response.blob()
-  }
-
-  /**
-   * Export multiple figures as a ZIP archive.
-   * Returns the ZIP file as a Blob for download.
-   */
-  async exportBatch(request: BatchExportRequest): Promise<Blob> {
-    const response = await fetchWithTimeout(`${this.baseUrl}/export/batch`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...getAuthHeaders(),
-      },
-      body: JSON.stringify(request),
-    })
-
-    if (!response.ok) {
-      const error = await response.json()
-      throw new Error(error.detail || `Failed to batch export: ${response.statusText}`)
-    }
-
     return response.blob()
   }
 

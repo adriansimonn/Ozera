@@ -303,26 +303,6 @@ export interface DataFigureRequest {
 }
 
 /**
- * Single export item for batch export.
- */
-export interface BatchExportItem {
-  type: 'attention-heatmap'
-  activation_id: string
-  layer?: number
-  head?: number
-  config?: ExportConfig
-  colormap?: string
-  title?: string
-}
-
-/**
- * Request for batch export.
- */
-export interface BatchExportRequest {
-  exports: BatchExportItem[]
-}
-
-/**
  * Colormap options for heatmaps.
  */
 export const COLORMAP_OPTIONS = [
