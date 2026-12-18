@@ -56,15 +56,17 @@ class User(Base):
     storage_bonus_bytes = Column(BigInteger, nullable=False, default=0, server_default="0")
 
     # Relationships. Runs have none on purpose: a run owns objects outside the database, so its
-    # rows go only through services/runs/store.py, never a cascade
+    # rows go only through services/runs/store.py, never a cascade. The balance and the
+    # transactions don't go with the user either: they are the ledger, and deleting a user who
+    # has them fails (their user_id can't be null, and the database's keys have no ON DELETE)
     credit_balance = relationship(
-        "CreditBalance", back_populates="user", uselist=False, cascade="all, delete-orphan"
+        "CreditBalance", back_populates="user", uselist=False
     )
     training_jobs = relationship(
         "TrainingJob", back_populates="user", cascade="all, delete-orphan"
     )
     transactions = relationship(
-        "Transaction", back_populates="user", cascade="all, delete-orphan"
+        "Transaction", back_populates="user"
     )
     datasets = relationship(
         "Dataset", back_populates="user", cascade="all, delete-orphan"
