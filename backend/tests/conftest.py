@@ -59,6 +59,7 @@ class FakeVolume:
         self.listed: list[str] = []
         self.fail_remove = False
         self.fail_list = False
+        self.fail_upload = False
         self.read_file = SimpleNamespace(aio=self._read)
         self.remove_file = SimpleNamespace(aio=self._remove)
         self.listdir = SimpleNamespace(aio=self._list)
@@ -70,6 +71,32 @@ class FakeVolume:
 
         self.files[path] = data
         self.times[path] = time.time() - age_days * 86400
+
+    def batch_upload(self, force: bool = False):
+        """`async with volume.batch_upload() as batch: batch.put_file(file or path, remote path)`: written when the block ends."""
+        volume = self
+
+        class Batch:
+            async def __aenter__(self):
+                self.pending = {}
+                return self
+
+            def put_file(self, local, remote: str) -> None:
+                if hasattr(local, "read"):
+                    self.pending[remote] = local.read()
+                else:
+                    with open(local, "rb") as f:
+                        self.pending[remote] = f.read()
+
+            async def __aexit__(self, exc_type, exc, traceback):
+                if exc_type is None:
+                    if volume.fail_upload:
+                        raise RuntimeError("the volume can't be reached")
+                    for remote, data in self.pending.items():
+                        volume.put(remote, data)
+                return False
+
+        return Batch()
 
     def _key(self, path: str):
         """The file's key as it was stored: paths are given with or without the leading slash."""
@@ -103,6 +130,8 @@ class FakeVolume:
         if recursive:
             return [entry async for entry in self._iter(path, recursive=True)]
         self.listed.append(path)
+        if self.fail_list:
+            raise RuntimeError("the volume can't be reached")
         prefix = path.rstrip("/") + "/"
         inside = prefix.lstrip("/")
         names = sorted({p.lstrip("/")[len(inside):].split("/")[0] for p in self.files if p.lstrip("/").startswith(inside)})

@@ -47,7 +47,10 @@ async def get_current_dataset(
     """Get the user's currently uploaded dataset, if any."""
     from services.modal_volumes import list_user_datasets
 
-    datasets = list_user_datasets(current_user.id)
+    datasets = await list_user_datasets(current_user.id)
+    if datasets is None:
+        # The volume couldn't be read: say nothing about the slot, rather than count it empty
+        raise HTTPException(status_code=503, detail="Dataset storage isn't reachable right now")
     _sync_dataset_slot(db, current_user.id, int(datasets[-1].get("size_bytes") or 0) if datasets else 0)
     if not datasets:
         return CurrentDatasetResponse(dataset=None)
@@ -79,7 +82,8 @@ async def upload_dataset(
 ):
     """
     Upload a text dataset file directly to Modal volume storage.
-    Overwrites any existing user dataset.
+    Replaces any existing user dataset, once the new one is stored: a failed upload leaves
+    the old one in place.
 
     - Maximum file size: 50MB
     - Minimum file size: 10KB
@@ -152,10 +156,8 @@ async def upload_dataset(
     }
     metadata_json = json.dumps(metadata, indent=2, default=str).encode("utf-8")
 
-    # Delete any existing user datasets before uploading new one
-    await delete_user_datasets(current_user.id)
-
-    # Upload directly to Modal volume (no local storage)
+    # Upload directly to Modal volume (no local storage), into a folder of its own: the
+    # dataset the user has stays where it is until this one is stored
     success = await upload_dataset_to_volume(
         user_id=current_user.id,
         dataset_id=dataset_id,
@@ -163,12 +165,15 @@ async def upload_dataset(
         metadata_json=metadata_json,
     )
     if not success:
-        # The old dataset was deleted first: the slot is empty now
-        _sync_dataset_slot(db, current_user.id, 0)
         raise HTTPException(
             status_code=500,
             detail="Failed to upload dataset to storage"
         )
+
+    # Then the ones it replaces. One that couldn't be removed is no longer the dataset in use
+    # (the newest is), and goes with the next upload
+    if not await delete_user_datasets(current_user.id, keep=dataset_id):
+        logger.error("Couldn't remove the dataset(s) of user %s that %s replaces", current_user.id, dataset_id)
 
     _sync_dataset_slot(db, current_user.id, size_bytes)
     return DatasetMetadata(**metadata)

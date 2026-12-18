@@ -25,6 +25,16 @@ models_volume = modal.Volume.from_name(MODELS_VOLUME_NAME, create_if_missing=Tru
 GENERIC_DATASETS_FOLDER = "generic"
 
 
+def is_missing(error: Exception) -> bool:
+    """
+    Whether a volume call failed because the path isn't there. Listing or reading a missing path
+    raises NotFoundError (FileNotFoundError from some calls); removing one raises InvalidError
+    ("No such file or directory.") on these volumes.
+    """
+    name = type(error).__name__
+    return isinstance(error, FileNotFoundError) or name == "NotFoundError" or (name == "InvalidError" and "No such file" in str(error))
+
+
 def get_dataset_path(user_id: int, dataset_id: str) -> str:
     """
     Get the path for a user-uploaded dataset in the Modal volume.
@@ -106,7 +116,8 @@ async def upload_dataset_to_volume(
     metadata_json: Optional[bytes] = None,
 ) -> bool:
     """
-    Upload dataset content directly to the Modal volume.
+    Upload dataset content directly to the Modal volume, into a folder of its own
+    (/{user_id}/{dataset_id}/): nothing the user already has is touched.
 
     Args:
         user_id: User ID
@@ -117,22 +128,14 @@ async def upload_dataset_to_volume(
     Returns:
         True if successful
     """
-    import tempfile
+    import io
+
     try:
-        remote_dir = f"/{user_id}/{dataset_id}"
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            raw_path = Path(tmpdir) / "raw.txt"
-            raw_path.write_bytes(content)
-
-            with datasets_volume.batch_upload() as batch:
-                batch.put_file(str(raw_path), f"{remote_dir}/raw.txt")
-
-                if metadata_json is not None:
-                    meta_path = Path(tmpdir) / "metadata.json"
-                    meta_path.write_bytes(metadata_json)
-                    batch.put_file(str(meta_path), f"{remote_dir}/metadata.json")
-
+        remote_dir = f"/{int(user_id)}/{dataset_id}"
+        async with datasets_volume.batch_upload() as batch:
+            batch.put_file(io.BytesIO(content), f"{remote_dir}/raw.txt")
+            if metadata_json is not None:
+                batch.put_file(io.BytesIO(metadata_json), f"{remote_dir}/metadata.json")
         return True
     except Exception as e:
         print(f"Error uploading dataset to Modal volume: {e}")
@@ -185,45 +188,58 @@ def read_dataset_metadata_from_volume(user_id: int, dataset_id: str) -> Optional
         return None
 
 
-def list_user_datasets(user_id: int) -> list[dict]:
+async def list_user_datasets(user_id: int) -> Optional[list[dict]]:
     """
-    List all datasets uploaded by a user.
+    Every dataset a user has on the volume: each one's metadata, oldest first, so the last is
+    the one in use (a replaced dataset whose removal failed can still be there beside it).
 
     Returns:
-        List of metadata dicts for each dataset, or empty list.
+        The metadata dicts ([] when the user has none), or None when the volume couldn't be read.
     """
     import json
-    datasets = []
+
     try:
-        for entry in datasets_volume.listdir(f"/{user_id}"):
-            dataset_id = entry.path.strip("/").split("/")[-1]
-            try:
-                meta_content = b""
-                for chunk in datasets_volume.read_file(f"/{user_id}/{dataset_id}/metadata.json"):
-                    meta_content += chunk
-                metadata = json.loads(meta_content.decode("utf-8"))
-                datasets.append(metadata)
-            except Exception:
-                pass
-    except Exception:
-        pass
+        entries = await datasets_volume.listdir.aio(f"/{int(user_id)}")
+    except Exception as e:
+        return [] if is_missing(e) else None
+    datasets = []
+    for entry in entries:
+        dataset_id = entry.path.strip("/").split("/")[-1]
+        try:
+            content = b"".join([chunk async for chunk in datasets_volume.read_file.aio(f"/{int(user_id)}/{dataset_id}/metadata.json")])
+            metadata = json.loads(content.decode("utf-8"))
+        except Exception:
+            continue
+        if isinstance(metadata, dict):
+            datasets.append(metadata)
+    datasets.sort(key=lambda metadata: str(metadata.get("created_at") or ""))
     return datasets
 
 
-async def delete_user_datasets(user_id: int) -> bool:
+async def delete_user_datasets(user_id: int, keep: Optional[str] = None) -> bool:
     """
-    Delete all datasets for a user (to make room for a new upload).
+    Delete a user's datasets from the volume, all but `keep` (the one that replaces them, which
+    is uploaded first).
+
+    Returns:
+        True when none of the others is left
     """
     try:
-        for entry in datasets_volume.listdir(f"/{user_id}"):
-            dataset_id = entry.path.strip("/").split("/")[-1]
-            try:
-                datasets_volume.remove_file(f"/{user_id}/{dataset_id}", recursive=True)
-            except Exception:
-                pass
-        return True
-    except Exception:
-        return False
+        entries = await datasets_volume.listdir.aio(f"/{int(user_id)}")
+    except Exception as e:
+        return is_missing(e)
+    gone = True
+    for entry in entries:
+        dataset_id = entry.path.strip("/").split("/")[-1]
+        if dataset_id == keep:
+            continue
+        try:
+            await datasets_volume.remove_file.aio(f"/{int(user_id)}/{dataset_id}", recursive=True)
+        except Exception as e:
+            if not is_missing(e):
+                print(f"Error deleting dataset {dataset_id} of user {user_id} from Modal volume: {e}")
+                gone = False
+    return gone
 
 
 async def check_dataset_exists(user_id: int, dataset_id: str) -> bool:
@@ -488,9 +504,9 @@ async def delete_model_from_volume(user_id: int, model_name: str) -> bool:
         await models_volume.remove_file.aio(remote_dir, recursive=True)
 
         return True
-    except FileNotFoundError:
-        return True
     except Exception as e:
+        if is_missing(e):
+            return True
         print(f"Error deleting model from Modal volume: {e}")
         return False
 

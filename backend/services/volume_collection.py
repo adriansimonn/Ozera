@@ -245,10 +245,10 @@ async def _relist(volume, path: str) -> Optional[Folder]:
             if int(entry.type) == 1:
                 folder.files += 1
                 folder.bytes += int(entry.size)
-    except FileNotFoundError:
-        return None
     except Exception as e:
-        if type(e).__name__ == "NotFoundError":
+        from services.modal_volumes import is_missing
+
+        if is_missing(e):
             return None
         raise
     return folder
@@ -556,6 +556,12 @@ async def collect(now: Optional[datetime] = None, volumes: Optional[dict] = None
                 continue
             await _remove(volumes[rule.volume], rule, folder.path)
         except Exception as e:
+            from services.modal_volumes import is_missing
+
+            if is_missing(e):
+                # Removed by its owner's own request between the last look and the removal
+                entry["state"], entry["note"] = "removed", "already gone"
+                continue
             logger.exception("Volume collection couldn't remove %s from %s", folder.path, out["volume"])
             entry["note"] = f"couldn't be removed: {type(e).__name__}"
             failed.append(f"Couldn't remove {folder.path} from {out['volume']}: {type(e).__name__}")
