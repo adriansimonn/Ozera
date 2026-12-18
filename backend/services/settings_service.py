@@ -1,9 +1,15 @@
 """
 User settings service with default merging.
+
+Only the keys of the closed schema (api/schemas/settings.py) are read or kept: a row can still
+hold others from when any dict was accepted, until migration 032 strips them.
 """
 import copy
+
+from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
+from api.schemas.settings import SECTIONS
 from models.database import User
 
 DEFAULT_SETTINGS = {
@@ -29,12 +35,35 @@ def deep_merge(defaults: dict, overrides: dict) -> dict:
     return result
 
 
+def known(stored) -> dict:
+    """What is stored, less every key the schema doesn't have and every value it wouldn't accept."""
+    out: dict = {}
+    if not isinstance(stored, dict):
+        return out
+    for section, model in SECTIONS.items():
+        values = stored.get(section)
+        if not isinstance(values, dict):
+            continue
+        kept = {}
+        for key, value in values.items():
+            if key not in model.model_fields:
+                continue
+            try:
+                model.model_validate({key: value})
+            except ValidationError:
+                continue
+            kept[key] = value
+        if kept:
+            out[section] = kept
+    return out
+
+
 def get_user_settings(db: Session, user_id: int) -> dict:
     """Get user settings merged with defaults."""
     user = db.query(User).filter(User.id == user_id).first()
     if not user:
         return copy.deepcopy(DEFAULT_SETTINGS)
-    return deep_merge(DEFAULT_SETTINGS, user.settings or {})
+    return deep_merge(DEFAULT_SETTINGS, known(user.settings))
 
 
 def update_user_settings(db: Session, user_id: int, updates: dict) -> dict:
@@ -43,12 +72,11 @@ def update_user_settings(db: Session, user_id: int, updates: dict) -> dict:
     if not user:
         raise ValueError("User not found")
 
-    current_overrides = user.settings or {}
-    new_overrides = deep_merge(current_overrides, updates)
-    user.settings = new_overrides
+    # `updates` has passed the schema (the route); what the row held outside it isn't written back
+    user.settings = known(deep_merge(known(user.settings), updates))
     db.commit()
     db.refresh(user)
-    return deep_merge(DEFAULT_SETTINGS, user.settings or {})
+    return deep_merge(DEFAULT_SETTINGS, known(user.settings))
 
 
 def reset_user_settings(db: Session, user_id: int) -> dict:

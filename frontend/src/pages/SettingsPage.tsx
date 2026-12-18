@@ -359,7 +359,8 @@ export default function SettingsPage() {
                   step={0.5}
                   value={lowBalanceAlert ?? settings?.credits.low_balance_alert ?? 5}
                   onChange={(e) => {
-                    const val = parseFloat(e.target.value) || 0
+                    // What the backend takes: a number from 0 to a million
+                    const val = Math.min(1_000_000, Math.max(0, parseFloat(e.target.value) || 0))
                     setLowBalanceAlert(val)
                     handleCreditsSetting('low_balance_alert', val, true)
                   }}
