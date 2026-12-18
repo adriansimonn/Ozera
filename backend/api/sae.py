@@ -818,10 +818,10 @@ async def _remove_uploaded_sae(user_id: int, sae_id: str) -> None:
         logger.error("Not removing %r from the SAE volume: it isn't an upload of user %s", sae_id, user_id)
         return
     try:
-        import modal
+        from services import atlas_store
 
-        volume = modal.Volume.from_name("ozera-saes")
-        await volume.remove_file.aio(f"/external/{sae_id}", recursive=True)
+        # The one handle on the SAE volume, which the tests replace with a stand-in
+        await atlas_store._saes_volume().remove_file.aio(f"/external/{sae_id}", recursive=True)
     except Exception:
         logger.exception("Couldn't remove the uploaded SAE %s from the SAE volume", sae_id)
 

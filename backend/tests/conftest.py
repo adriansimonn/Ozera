@@ -1,7 +1,8 @@
 """
 Shared by every test: nothing reaches the production database, the deployed workers, the bucket
-or the SAE volume; stored runs go to a blob store in memory, the SAE volume is a stand-in in
-memory, and no run is left in the process's cache from one test to the next.
+or a Modal volume; stored runs go to a blob store in memory, the SAE, models and datasets
+volumes are stand-ins in memory, and no run is left in the process's cache from one test to the
+next.
 """
 
 import os
@@ -44,43 +45,99 @@ def blobs():
 
 class FakeVolume:
     """
-    The SAE volume as the backend uses it (services/atlas_store.py), in memory: files by their
-    path in the volume. `removed` lists what was removed, in order.
+    A Modal volume as the backend uses one, in memory: files by their path in the volume (no
+    leading slash needed), each with a time it was written (`times`; a file that has none is
+    new). `removed` lists what was removed and `listed` what was listed, in order.
     """
 
     def __init__(self):
         from types import SimpleNamespace
 
         self.files: dict[str, bytes] = {}
+        self.times: dict[str, float] = {}
         self.removed: list[str] = []
+        self.listed: list[str] = []
         self.fail_remove = False
+        self.fail_list = False
         self.read_file = SimpleNamespace(aio=self._read)
         self.remove_file = SimpleNamespace(aio=self._remove)
         self.listdir = SimpleNamespace(aio=self._list)
+        self.iterdir = SimpleNamespace(aio=self._iter)
+
+    def put(self, path: str, data: bytes = b"x", age_days: float = 0.0) -> None:
+        """Write a file, as one written `age_days` ago."""
+        import time
+
+        self.files[path] = data
+        self.times[path] = time.time() - age_days * 86400
+
+    def _key(self, path: str):
+        """The file's key as it was stored: paths are given with or without the leading slash."""
+        for key in (path, "/" + path.lstrip("/"), path.lstrip("/")):
+            if key in self.files:
+                return key
+        return None
 
     async def _read(self, path: str):
-        if path not in self.files:
+        key = self._key(path)
+        if key is None:
             raise FileNotFoundError(path)
-        yield self.files[path]
+        yield self.files[key]
 
     async def _remove(self, path: str, recursive: bool = False):
         if self.fail_remove:
             raise RuntimeError("the volume can't be reached")
-        found = [p for p in self.files if p == path or (recursive and p.startswith(path.rstrip("/") + "/"))]
+        target = path.strip("/")
+        found = [p for p in self.files if p.strip("/") == target or (recursive and p.strip("/").startswith(target + "/"))]
         if not found:
             raise FileNotFoundError(path)
         for p in found:
             del self.files[p]
+            self.times.pop(p, None)
         self.removed.append(path)
 
-    async def _list(self, path: str):
+    async def _list(self, path: str, recursive: bool = False):
+        """The entries of a directory, as the path given spells them (the calls that read one directory)."""
         from types import SimpleNamespace
 
+        if recursive:
+            return [entry async for entry in self._iter(path, recursive=True)]
+        self.listed.append(path)
         prefix = path.rstrip("/") + "/"
-        names = sorted({p[len(prefix):].split("/")[0] for p in self.files if p.startswith(prefix)})
+        inside = prefix.lstrip("/")
+        names = sorted({p.lstrip("/")[len(inside):].split("/")[0] for p in self.files if p.lstrip("/").startswith(inside)})
         if not names:
             raise FileNotFoundError(path)
         return [SimpleNamespace(path=prefix + name) for name in names]
+
+    async def _iter(self, path: str, recursive: bool = False):
+        """
+        Entries under a directory as Modal lists them: paths from the volume's root with no
+        leading slash, directories (type 2) as well as files (type 1), each with mtime and size.
+        """
+        import time
+        from types import SimpleNamespace
+
+        self.listed.append(path)
+        if self.fail_list:
+            raise RuntimeError("the volume can't be reached")
+        inside = path.strip("/")
+        inside = inside + "/" if inside else ""
+        files = {p.lstrip("/"): p for p in self.files if p.lstrip("/").startswith(inside)}
+        if not files and inside:
+            raise FileNotFoundError(path)
+        now = time.time()
+        directories: dict[str, float] = {}
+        for clean, key in files.items():
+            pieces = clean[len(inside):].split("/")
+            for depth in range(1, len(pieces)):
+                directory = inside + "/".join(pieces[:depth])
+                directories[directory] = max(directories.get(directory, 0), self.times.get(key, now))
+        entries = [SimpleNamespace(path=d, type=2, mtime=int(t), size=4096) for d, t in directories.items()]
+        entries += [SimpleNamespace(path=clean, type=1, mtime=int(self.times.get(key, now)), size=len(self.files[key])) for clean, key in files.items()]
+        for entry in sorted(entries, key=lambda e: e.path):
+            if recursive or "/" not in entry.path[len(inside):]:
+                yield entry
 
 
 @pytest.fixture(autouse=True)
@@ -96,6 +153,23 @@ def sae_volume(monkeypatch):
     monkeypatch.setattr(atlas_store, "_cache", type(atlas_store._cache)())
     monkeypatch.setattr(atlas_store, "_cached_bytes", 0)
     yield volume
+
+
+@pytest.fixture(autouse=True)
+def file_volumes(monkeypatch):
+    """
+    Stand-ins for the models and datasets volumes (services/modal_volumes.py), so no test lists
+    or removes a folder of the real ones (the volume collector walks the models volume).
+    Yields a namespace: models, datasets.
+    """
+    from types import SimpleNamespace
+
+    from services import modal_volumes
+
+    volumes = SimpleNamespace(models=FakeVolume(), datasets=FakeVolume())
+    monkeypatch.setattr(modal_volumes, "models_volume", volumes.models)
+    monkeypatch.setattr(modal_volumes, "datasets_volume", volumes.datasets)
+    yield volumes
 
 
 @pytest.fixture(autouse=True)

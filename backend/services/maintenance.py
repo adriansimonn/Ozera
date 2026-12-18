@@ -11,9 +11,10 @@ repeat (its steps are conditional updates), so a lease that runs out mid-task co
 | jobs | 10 min | Settles training, atlas, autointerp and circuit jobs whose worker never reported back (the circuit one also moves graphs into the run store) |
 | recount | daily | Sets each user's storage counters from their rows |
 | audit | weekly | Compares the blob store's objects with the rows |
+| collect | weekly | Reports the volumes' folders that no row refers to, and removes them where told to (services/volume_collection.py) |
 
-Every task but `jobs` is storage work: it settles, removes or judges what the database's runs
-hold in the blob store, so only a backend whose store is that database's own runs it
+Every task but `jobs` is storage work: it settles, removes or judges what the database's rows
+hold in the blob store or on the volumes, so only a backend whose store is that database's own runs it
 (blobstore.authoritative(): production, or a stack told so with RUNS_MAINTENANCE=on). A
 development backend pointed at the production database has another store: it would refund
 streams production would have settled (their parts aren't in its store), finish expiries
@@ -403,6 +404,13 @@ async def audit(now: Optional[datetime] = None) -> dict:
         db.close()
 
 
+async def collect() -> dict:
+    """Report the Modal volumes' folders that no row refers to; remove them only where VOLUME_COLLECT_DELETE says so."""
+    from services import volume_collection
+
+    return await volume_collection.collect()
+
+
 TASKS = (
     Task("recover", every=60, lease=120, delay=5, run=recover),
     Task("finish", every=300, lease=600, delay=30, run=finish_removals),
@@ -410,6 +418,7 @@ TASKS = (
     Task("jobs", every=600, lease=1200, delay=60, run=reconcile_jobs, storage=False),
     Task("recount", every=86400, lease=3600, delay=180, run=recount),
     Task("audit", every=7 * 86400, lease=3600, delay=600, run=audit),
+    Task("collect", every=7 * 86400, lease=3600, delay=900, run=collect),
 )
 
 
