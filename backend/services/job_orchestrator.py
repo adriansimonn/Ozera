@@ -11,7 +11,7 @@ from typing import Optional, Tuple
 
 from sqlalchemy.orm import Session
 
-from models.database import TrainingJob, JobStatus, Dataset
+from models.database import TrainingJob, JobStatus
 from services.credit_service import (
     GPU_PRICING,
     reserve_credits,
@@ -20,7 +20,6 @@ from services.credit_service import (
 )
 from services.custom_models import delete_replaced_models
 from services.modal_volumes import (
-    datasets_volume,
     check_dataset_exists,
     check_generic_dataset_exists,
     is_generic_dataset,

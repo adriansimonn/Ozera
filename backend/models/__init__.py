@@ -4,7 +4,6 @@ Database models package.
 from .database import (
     Base,
     CreditBalance,
-    Dataset,
     JobStatus,
     TrainingJob,
     Transaction,
@@ -21,6 +20,5 @@ __all__ = [
     "TransactionType",
     "TrainingJob",
     "JobStatus",
-    "Dataset",
     "UploadedModel",
 ]

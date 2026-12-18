@@ -272,3 +272,33 @@ def test_deleting_a_user_row_does_not_take_the_ledger(app):
     app.db.commit()
     app.db.delete(bare)
     app.db.commit()
+
+
+# The datasets table is gone: the volume's metadata says whether a user has a dataset
+
+def test_the_assistant_reads_the_users_dataset_from_the_volume(app, file_volumes):
+    import asyncio
+
+    import models.database as models
+    from services import assistant_tools
+    from services.assistant_tools import ToolContext
+
+    assert not hasattr(models, "Dataset") and "datasets" not in models.Base.metadata.tables
+    ctx = ToolContext(app.users[0])
+    fill = {"page": "training", "fields": [{"control": "dataset", "value": "uploaded"}]}
+
+    def note() -> str:
+        outcome = asyncio.run(assistant_tools.execute("set_inputs", ctx, fill))
+        assert not outcome.error, outcome.content
+        return outcome.content.get("dataset_note", "")
+
+    assert "has no uploaded dataset" in note()
+    assert _upload(app).status_code == 200
+    assert note() == "", "the user has one: nothing to say"
+    # Unknown isn't none
+    file_volumes.datasets.fail_list = True
+    assert note() == ""
+    file_volumes.datasets.fail_list = False
+    # Another user's dataset isn't this user's
+    ctx_other = ToolContext(app.users[1])
+    assert "has no uploaded dataset" in asyncio.run(assistant_tools.execute("set_inputs", ctx_other, fill)).content["dataset_note"]

@@ -1647,9 +1647,11 @@ async def set_inputs(db: Session, user: User, ctx: ToolContext, args: dict) -> T
         out["note"] += (". run_price: what the page's own run would cost with these inputs (its button's label, and what was "
                         "priced): give the user that price")
     if page.id == "training" and fields.get("dataset") == "uploaded":
-        from models.database import Dataset
+        from services.modal_volumes import list_user_datasets
 
-        if db.query(Dataset).filter(Dataset.user_id == user.id).first() is None:
+        # An uploaded dataset has no row: the datasets volume's own metadata says whether there is
+        # one. When the volume can't be read (None) nothing is said either way
+        if await list_user_datasets(user.id) == []:
             out["dataset_note"] = ("The user has no uploaded dataset: they need to upload their text file on the page before "
                                    "Start Training can use it (only they can)")
     return ToolOutcome(

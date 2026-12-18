@@ -68,9 +68,6 @@ class User(Base):
     transactions = relationship(
         "Transaction", back_populates="user"
     )
-    datasets = relationship(
-        "Dataset", back_populates="user", cascade="all, delete-orphan"
-    )
     uploaded_models = relationship(
         "UploadedModel", back_populates="user", cascade="all, delete-orphan"
     )
@@ -261,25 +258,6 @@ class TrainingJob(Base):
 
     def __repr__(self):
         return f"<TrainingJob(job_id={self.job_id}, user_id={self.user_id}, status={self.status.value}, gpu={self.gpu_type})>"
-
-
-class Dataset(Base):
-    """User dataset model (for user-scoped datasets)."""
-
-    __tablename__ = "datasets"
-
-    dataset_id = Column(String(100), primary_key=True)
-    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
-    name = Column(String(255), nullable=False)
-    file_size_bytes = Column(Integer, nullable=False)
-    num_tokens = Column(Integer, nullable=False)
-    created_at = Column(DateTime, default=datetime.utcnow, nullable=False, index=True)
-
-    # Relationships
-    user = relationship("User", back_populates="datasets")
-
-    def __repr__(self):
-        return f"<Dataset(dataset_id={self.dataset_id}, user_id={self.user_id}, name={self.name})>"
 
 
 class UploadedModel(Base):
