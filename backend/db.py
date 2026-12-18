@@ -8,8 +8,6 @@ from dotenv import load_dotenv
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 
-from models.database import Base
-
 # Load environment variables
 load_dotenv()
 
@@ -71,22 +69,6 @@ def get_db() -> Generator[Session, None, None]:
         yield db
     finally:
         db.close()
-
-
-def init_db():
-    """
-    Initialize database - create all tables.
-    This should be called on application startup or use Alembic for migrations.
-    """
-    Base.metadata.create_all(bind=engine)
-
-
-def drop_db():
-    """
-    Drop all tables - USE WITH CAUTION!
-    Only for development/testing.
-    """
-    Base.metadata.drop_all(bind=engine)
 
 
 if __name__ == "__main__":

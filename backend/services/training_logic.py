@@ -1,8 +1,8 @@
 """
 Device-agnostic training logic for Modal cloud execution.
 
-This module contains the core training functions extracted from training_worker.py,
-designed to run on any device (CPU/GPU) in the Modal cloud environment.
+The core training functions, designed to run on any device (CPU/GPU) in the Modal cloud
+environment.
 """
 import json
 import time
