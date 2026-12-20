@@ -1,6 +1,6 @@
 /**
- * Choosing the prompt pairs a sweep reads (a built-in task, or an uploaded file of pairs), and
- * the sweep's settings, estimate and button.
+ * Choosing the prompt pairs a sweep reads (a built-in task, a pair set the user saved from a run,
+ * or an uploaded file of pairs), and the sweep's settings, estimate and button.
  */
 
 import { useRef, useState } from 'react'
@@ -10,6 +10,7 @@ import type { PairRow } from '../../types/attribution'
 import { Spinner } from '../common/Spinner'
 import { Segmented } from '../lab/chartKit'
 import { useLabColors } from '../lab/labTheme'
+import { SavedInputs } from '../runs/SavedInputs'
 import { estimateText } from './attributionUtils'
 
 function PairExample({ pair }: { pair: PairRow }) {
@@ -44,6 +45,7 @@ export function TaskPanel({ lab, disabled }: { lab: AttributionLab; disabled?: b
           disabled={disabled}
           options={[
             { value: 'builtin', label: 'Built-in' },
+            { value: 'saved', label: 'Yours', title: 'Pair sets you saved from your runs' },
             { value: 'upload', label: 'Upload' },
           ]}
         />
@@ -108,6 +110,14 @@ export function TaskPanel({ lab, disabled }: { lab: AttributionLab; disabled?: b
             </div>
           </div>
         </>
+      ) : lab.source === 'saved' ? (
+        <SavedInputs
+          list={lab.saved}
+          selected={lab.savedId}
+          onPick={lab.pickSaved}
+          disabled={disabled}
+          detail={(input) => <div className="pl-hint">{input.meta.answers === false ? 'No answers (KL)' : 'With answers'}</div>}
+        />
       ) : (
         <div className="at-upload">
           <div className="pl-hint" style={{ margin: '0.75rem 0 0.5rem' }}>

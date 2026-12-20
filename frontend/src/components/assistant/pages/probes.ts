@@ -25,7 +25,7 @@ import type {
   SteerProbeResponse,
 } from '../../../types/probes'
 import type { ProbeViewId } from '../../probes/ProbeViews'
-import { asBool, asNumber, asString, cut, round, type ControlSpec, type Fields } from './common'
+import { asBool, asNumber, asString, cut, round, savedId, type ControlSpec, type Fields } from './common'
 
 export const PROBE_CONTROLS: ControlSpec[] = [
   { id: 'view' },
@@ -171,7 +171,15 @@ export function probeBridge(lab: ProbeLab): BridgeParts {
       page: 'probes',
       view: lab.view,
       model: lab.modelId || null,
-      dataset: lab.source === 'builtin' ? lab.builtinId : lab.upload ? `upload: ${lab.upload.filename} (${lab.upload.rows.length} rows)` : null,
+      dataset:
+        lab.source === 'builtin'
+          ? lab.builtinId
+          : lab.source === 'saved'
+            ? (lab.savedDataset?.name ?? null)
+            : lab.upload
+              ? `upload: ${lab.upload.filename} (${lab.upload.rows.length} rows)`
+              : null,
+      saved_datasets: lab.saved.inputs.length ? lab.saved.inputs.slice(0, 12).map((input) => cut(input.name, 60)) : undefined,
       chat_template: lab.chatTemplate,
       test_fraction: lab.testFraction,
       seed: lab.seed,
@@ -188,7 +196,9 @@ export function probeBridge(lab: ProbeLab): BridgeParts {
       const model = asString(fields.model)
       if (model) lab.setModelId(model)
       const dataset = asString(fields.dataset)
-      if (dataset) {
+      const savedDataset = savedId(dataset)
+      if (savedDataset != null) lab.pickSavedId(savedDataset)
+      else if (dataset) {
         lab.setSource('builtin')
         lab.setBuiltinId(dataset)
       }

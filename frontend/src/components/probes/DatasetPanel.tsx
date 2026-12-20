@@ -1,14 +1,17 @@
 /**
- * Choosing what to train probes on: a built-in contrastive set or minimal pairs, or an uploaded
- * CSV/JSONL file, plus an optional out-of-distribution (OOD) test set.
+ * Choosing what to train probes on: a built-in contrastive set or minimal pairs, a dataset the
+ * user saved from a run ("Yours": it isn't sent again), or an uploaded CSV/JSONL file, plus an
+ * optional out-of-distribution (OOD) test set.
  */
 
 import { useRef, useState } from 'react'
 import { ArrowLeftRight,  X } from 'lucide-react'
 import type { ParsedProbeDataset, ProbeDatasetSummary } from '../../types/probes'
 import type { ProbeLab } from '../../hooks/useProbeLab'
+import { datasetLabels } from '../../lib/inputs'
 import { Spinner } from '../common/Spinner'
 import { Segmented } from '../lab/chartKit'
+import { SavedInputs } from '../runs/SavedInputs'
 import { useLabColors } from '../lab/labTheme'
 
 const CATEGORY_LABELS: Record<ProbeDatasetSummary['category'], string> = {
@@ -134,6 +137,7 @@ export function DatasetPanel({ lab, disabled }: { lab: ProbeLab; disabled?: bool
         disabled={disabled}
         options={[
           { value: 'builtin', label: 'Built-in' },
+          { value: 'saved', label: 'Yours', title: 'Datasets you saved from your runs' },
           { value: 'upload', label: 'Upload' },
         ]}
       />
@@ -207,6 +211,28 @@ export function DatasetPanel({ lab, disabled }: { lab: ProbeLab; disabled?: bool
             </div>
           ))}
         </div>
+      ) : lab.source === 'saved' ? (
+        <SavedInputs
+          list={lab.saved}
+          selected={lab.savedId}
+          onPick={lab.pickSaved}
+          disabled={disabled}
+          detail={(input) => {
+            const names = datasetLabels(input)
+            const rows = Number(input.meta.rows) || 0
+            const positives = Number(input.meta.positive) || 0
+            return (
+              <div className="pl-parsed-counts">
+                <span>
+                  <span className="pl-legend-dot" style={{ background: colors.classes[0] }} /> {names[0]}: {rows - positives}
+                </span>
+                <span>
+                  <span className="pl-legend-dot" style={{ background: colors.classes[1] }} /> {names[1]}: {positives}
+                </span>
+              </div>
+            )
+          }}
+        />
       ) : (
         <div className="pl-upload" data-assist="probes.rows">
           <div className="pl-hint" style={{ margin: '0.75rem 0 0.5rem' }}>

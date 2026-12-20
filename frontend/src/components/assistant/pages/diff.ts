@@ -11,7 +11,7 @@ import type { DiffLab, DiffViewId } from '../../../hooks/useDiffLab'
 import type { DirectionsRun, LayerMeasure, LayersRun, PatchKind, PatchRun, TextSpec } from '../../../types/diff'
 import { LAYER_MEASURES, PATCH_KINDS } from '../../../types/diff'
 import { halvesGap, mostDivergent, peak } from '../../diff/diffUtils'
-import { asBool, asNumber, asString, cut, round, type ControlSpec, type Fields } from './common'
+import { asBool, asNumber, asString, cut, round, savedId, type ControlSpec, type Fields } from './common'
 
 export const DIFF_CONTROLS: ControlSpec[] = [
   { id: 'view' },
@@ -123,7 +123,15 @@ export function diffBridge(lab: DiffLab): BridgeParts {
       view: lab.view,
       pair: lab.pair ? { base: lab.pair.base, other: lab.pair.other, kind: lab.pair.kind, layers: lab.pair.num_layers, width: lab.pair.hidden_dim } : null,
       pairs: lab.pairs.slice(0, LISTED_PAIRS).map((p) => `${p.base} vs ${p.other}`),
-      texts: lab.source === 'builtin' ? { sample: lab.sampleId, count: lab.count, seed: lab.seed } : { own_texts: lab.ownCount },
+      texts:
+        lab.source === 'builtin'
+          ? { sample: lab.sampleId, count: lab.count, seed: lab.seed }
+          : lab.source === 'saved'
+            ? lab.savedTexts
+              ? { sample: lab.savedTexts.name, saved: true, count: Number(lab.savedTexts.meta.texts) || 0 }
+              : null
+            : { own_texts: lab.ownCount },
+      saved_texts: lab.saved.inputs.length ? lab.saved.inputs.slice(0, 12).map((input) => cut(input.name, 60)) : undefined,
       chat_template: lab.chatTemplate,
       estimate_usd: lab.estimate ? round(lab.estimate.estimated_cost, 4) : null,
       running: lab.running || lab.finding || lab.patching || undefined,
@@ -148,7 +156,9 @@ export function diffBridge(lab: DiffLab): BridgeParts {
       const model = asString(fields.model)
       if (model) lab.setModel(model.trim())
       const sample = asString(fields.sample)
-      if (sample) {
+      const savedTexts = savedId(sample)
+      if (savedTexts != null) lab.pickSavedId(savedTexts)
+      else if (sample) {
         lab.setSampleId(sample)
         lab.setSource('builtin')
       }

@@ -20,7 +20,7 @@ import type {
   SteerResult,
 } from '../../../types/geometry'
 import type { GeometryViewId } from '../../geometry/GeometryViews'
-import { asBool, asNumber, asString, cut, round, type ControlSpec, type Fields } from './common'
+import { asBool, asNumber, asString, cut, round, savedId, type ControlSpec, type Fields } from './common'
 
 export const GEOMETRY_CONTROLS: ControlSpec[] = [
   { id: 'view' },
@@ -159,7 +159,9 @@ export function geometryBridge(lab: GeometryLab): BridgeParts {
       page: 'geometry',
       view: lab.view,
       model: lab.modelId || null,
-      concept: lab.source === 'builtin' ? lab.builtinId : `custom: ${lab.draft.name || 'unnamed'}`,
+      concept:
+        lab.source === 'builtin' ? lab.builtinId : lab.source === 'saved' ? (lab.savedConcept?.name ?? null) : `custom: ${lab.draft.name || 'unnamed'}`,
+      saved_concepts: lab.saved.inputs.length ? lab.saved.inputs.slice(0, 12).map((input) => cut(input.name, 60)) : undefined,
       custom:
         lab.source === 'custom'
           ? {
@@ -188,7 +190,9 @@ export function geometryBridge(lab: GeometryLab): BridgeParts {
       if (shown) lab.selectRun(shown.id)
       else if (wanted) lab.stored.open(wanted)
       const concept = asString(fields.concept)
-      if (concept) {
+      const savedConcept = savedId(concept)
+      if (savedConcept != null) lab.pickSavedId(savedConcept)
+      else if (concept) {
         lab.setSource('builtin')
         lab.setBuiltinId(concept)
       }

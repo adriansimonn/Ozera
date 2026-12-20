@@ -1,6 +1,7 @@
 /**
- * The Model Diff page's side panel: the pair of models, the texts both read (a built-in sample
- * or the user's own), the layers run's estimate and button, and where else pairs are compared.
+ * The Model Diff page's side panel: the pair of models, the texts both read (a built-in sample,
+ * a set the user saved from a run, or texts typed in), the layers run's estimate and button,
+ * and where else pairs are compared.
  */
 
 import { useState } from 'react'
@@ -11,6 +12,7 @@ import { Dropdown, type DropdownGroup } from '../common/Dropdown'
 import { Spinner } from '../common/Spinner'
 import { Segmented } from '../lab/chartKit'
 import { useLabColors } from '../lab/labTheme'
+import { SavedInputs } from '../runs/SavedInputs'
 import { estimateText, pairLabel } from './diffUtils'
 
 const KIND_LABELS = { custom: 'Your models', instruct: 'Base and instruct' } as const
@@ -52,7 +54,8 @@ export function TextsPanel({ lab, disabled }: { lab: DiffLab; disabled?: boolean
         disabled={disabled}
         options={[
           { value: 'builtin', label: 'Built-in' },
-          { value: 'own', label: 'Your own' },
+          { value: 'saved', label: 'Yours', title: 'Text sets you saved from your runs' },
+          { value: 'own', label: 'Paste', title: 'Texts of your own, one per line' },
         ]}
       />
 
@@ -113,6 +116,18 @@ export function TextsPanel({ lab, disabled }: { lab: DiffLab; disabled?: boolean
             </div>
           </div>
         </>
+      ) : lab.source === 'saved' ? (
+        <SavedInputs
+          list={lab.saved}
+          selected={lab.savedId}
+          onPick={lab.pickSaved}
+          disabled={disabled}
+          detail={(input) => (
+            <button type="button" className="pl-link" onClick={() => lab.editSaved(input)} disabled={disabled}>
+              Edit a copy
+            </button>
+          )}
+        />
       ) : (
         <div className="df-own" data-assist="diff.texts">
           <textarea

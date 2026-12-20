@@ -38,6 +38,8 @@ export interface DiffSample {
 
 export interface TextSpec {
   sample?: string | null
+  /** A saved text set's ID: its texts and name, without sending them */
+  saved?: number | null
   n?: number
   seed?: number
   texts?: string[] | null

@@ -69,6 +69,8 @@ export interface ProbeEstimate {
 
 export interface ProbeDatasetSpec {
   builtin_id?: string
+  /** A saved dataset's ID: its rows, name and label names, without sending them */
+  saved?: number
   rows?: ProbeRow[]
   name?: string
   label_names?: [string, string]

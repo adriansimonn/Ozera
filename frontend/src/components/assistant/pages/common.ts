@@ -53,6 +53,15 @@ export function asString(value: FieldValue | undefined): string | null {
   return value === undefined || Array.isArray(value) ? null : String(value)
 }
 
+/**
+ * A saved input's ID from a picker control's value. The backend sends `saved:<id>` when the
+ * assistant named one of the user's saved inputs where a built-in's ID goes; null for a built-in.
+ */
+export function savedId(value: string | null): number | null {
+  const match = /^saved:(\d+)$/.exec(value ?? '')
+  return match ? Number(match[1]) : null
+}
+
 /** An SAE key (ozera:<model>:<layer> or external:<id>) as a reference. */
 export function parseSaeKey(key: string): SaeRef | null {
   const ozera = /^ozera:(nano|mini):(\d+)$/.exec(key)

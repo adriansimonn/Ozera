@@ -38,11 +38,14 @@ import type { ReadRun } from '../api/client'
 import { followUpResult, shownRun, storedId } from '../lib/runs'
 import { deliverRun } from '../stores/assistantStore'
 import type { PatchingResult } from '../types/patching'
+import type { SavedInput } from '../types/inputs'
 import { useAssistantPage } from './useAssistantPage'
 import { useRunParam } from './useRunParam'
+import { useSavedInputs } from './useSavedInputs'
 
 export type AttributionViewId = 'sweep' | 'verify' | 'heads' | 'ablate' | 'continuation'
-export type PairSource = 'builtin' | 'upload'
+/** A built-in task, a pair set the user saved from a run ("Yours"), or an uploaded file */
+export type PairSource = 'builtin' | 'saved' | 'upload'
 /** What the verify view patches: the sweep's top components, the top cells of its position map, every head, or one pair's residual stream */
 export type VerifyMode = 'top' | 'positions' | 'heads' | 'resid'
 
@@ -77,6 +80,10 @@ export function useAttributionLab(onShowPurchaseCredits?: () => void) {
   const [pairCount, setPairCount] = useState(40)
   const [upload, setUpload] = useState<ParsedPairs | null>(null)
   const [parsing, setParsing] = useState(false)
+  // The user's saved pair sets, and the one chosen: a run names it, and sends no rows
+  const saved = useSavedInputs('pairs')
+  const [savedId, setSavedId] = useState<number | null>(null)
+  const savedPairs = saved.inputs.find((input) => input.id === savedId) ?? null
   const [seed, setSeed] = useState(0)
   const [metric, setMetric] = useState<MetricName>('logit_diff')
 
@@ -133,14 +140,15 @@ export function useAttributionLab(onShowPurchaseCredits?: () => void) {
     }
   }, [isAuthenticated])
 
-  const hasAnswers = source === 'builtin' ? true : (upload?.has_answers ?? true)
+  const hasAnswers = source === 'builtin' ? true : source === 'saved' ? savedPairs?.meta.answers !== false : (upload?.has_answers ?? true)
   // Pairs without answers can only be measured by KL
   const usedMetric: MetricName = hasAnswers ? metric : 'kl'
 
   const pairSpec = useCallback((): PairSpec | null => {
     if (source === 'builtin') return task ? { task: task.id, n: pairCount, seed } : null
+    if (source === 'saved') return savedPairs ? { saved: savedPairs.id } : null
     return upload ? { rows: upload.rows, name: upload.filename } : null
-  }, [source, task, pairCount, seed, upload])
+  }, [source, task, pairCount, seed, upload, savedPairs])
 
   const parseFile = useCallback(
     async (file: File) => {
@@ -397,6 +405,20 @@ export function useAttributionLab(onShowPurchaseCredits?: () => void) {
     setUpload,
     parsing,
     parseFile,
+    // saved pair sets ("Yours")
+    saved,
+    savedId,
+    savedPairs,
+    pickSaved: (input: SavedInput) => {
+      setSavedId(input.id)
+      setSource('saved')
+    },
+    /** A saved pair set by its ID (the assistant's fill): chosen at once, the list read again if it isn't in it yet */
+    pickSavedId: (id: number) => {
+      setSavedId(id)
+      setSource('saved')
+      if (!saved.inputs.some((input) => input.id === id)) saved.reload()
+    },
     seed,
     setSeed,
     metric: usedMetric,

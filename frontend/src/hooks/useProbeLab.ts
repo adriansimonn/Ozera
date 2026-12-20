@@ -29,8 +29,11 @@ import { followUpResult, requestOf, shownRun, storedId } from '../lib/runs'
 import type { ReadRun } from '../api/client'
 import { deliverRun } from '../stores/assistantStore'
 import type { InlineProbe, SaeRef } from '../types/probes'
+import { datasetLabels } from '../lib/inputs'
+import type { SavedInput } from '../types/inputs'
 import { useAssistantPage } from './useAssistantPage'
 import { useRunParam } from './useRunParam'
+import { useSavedInputs } from './useSavedInputs'
 
 // The view each kind of follow-up belongs to, and the tool whose result its view opens
 const FOLLOW_UPS: Record<string, { view: ProbeViewId; tool: string }> = {
@@ -41,7 +44,8 @@ const FOLLOW_UPS: Record<string, { view: ProbeViewId; tool: string }> = {
   probe_generalize: { view: 'generalize', tool: 'generalize_probes' },
 }
 
-export type DatasetSource = 'builtin' | 'upload'
+/** A built-in dataset, one the user saved from a run ("Yours"), or an uploaded file */
+export type DatasetSource = 'builtin' | 'saved' | 'upload'
 
 export interface DatasetStats {
   name: string
@@ -81,6 +85,10 @@ export function useProbeLab(onShowPurchaseCredits?: () => void) {
   const [useBuiltinOod, setUseBuiltinOod] = useState(true)
   const [upload, setUpload] = useState<ParsedProbeDataset | null>(null)
   const [oodUpload, setOodUpload] = useState<ParsedProbeDataset | null>(null)
+  // The user's saved datasets, and the one chosen: a run names it, and sends no rows
+  const saved = useSavedInputs('dataset')
+  const [savedId, setSavedId] = useState<number | null>(null)
+  const savedDataset = saved.inputs.find((input) => input.id === savedId) ?? null
   const [parsing, setParsing] = useState<'train' | 'ood' | null>(null)
 
   // Run settings
@@ -216,6 +224,18 @@ export function useProbeLab(onShowPurchaseCredits?: () => void) {
           (useBuiltinOod && builtin.ood ? ood(builtin.ood.description, builtin.ood.num_rows, builtin.ood.total_chars) : null),
       }
     }
+    if (source === 'saved') {
+      if (!savedDataset) return null
+      const count = (value: unknown) => (typeof value === 'number' ? value : 0)
+      return {
+        name: savedDataset.name,
+        numRows: count(savedDataset.meta.rows),
+        numPositive: count(savedDataset.meta.positive),
+        chars: count(savedDataset.meta.chars),
+        labelNames: datasetLabels(savedDataset),
+        ood: uploadedOod,
+      }
+    }
     if (!upload) return null
     return {
       name: upload.filename,
@@ -225,7 +245,7 @@ export function useProbeLab(onShowPurchaseCredits?: () => void) {
       labelNames: upload.label_names,
       ood: uploadedOod,
     }
-  }, [source, builtin, upload, oodUpload, useBuiltinOod])
+  }, [source, builtin, upload, oodUpload, useBuiltinOod, savedDataset])
 
   // Cost estimate, refreshed shortly after the settings settle
   useEffect(() => {
@@ -252,6 +272,7 @@ export function useProbeLab(onShowPurchaseCredits?: () => void) {
     if (source === 'builtin') {
       return builtin ? { builtin_id: builtin.id, use_builtin_ood: useBuiltinOod, ...ood } : null
     }
+    if (source === 'saved') return savedDataset ? { saved: savedDataset.id, ...ood } : null
     return upload ? { rows: upload.rows, name: upload.filename, label_names: upload.label_names, ...ood } : null
   }
 
@@ -407,6 +428,20 @@ export function useProbeLab(onShowPurchaseCredits?: () => void) {
     parsing,
     parseFile,
     clearUpload: () => setUpload(null),
+    // saved datasets ("Yours")
+    saved,
+    savedId,
+    savedDataset,
+    pickSaved: (input: SavedInput) => {
+      setSavedId(input.id)
+      setSource('saved')
+    },
+    /** A saved dataset by its ID (the assistant's fill): chosen at once, the list read again if it isn't in it yet */
+    pickSavedId: (id: number) => {
+      setSavedId(id)
+      setSource('saved')
+      if (!saved.inputs.some((input) => input.id === id)) saved.reload()
+    },
     /** Rows the assistant gave, as an upload */
     setUploadRows: (rows: ParsedProbeDataset) => {
       setUpload(rows)

@@ -4,7 +4,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { apiClient } from '../api/client'
+import { apiClient, inputsClient } from '../api/client'
 import { useAuthStore } from '../stores/authStore'
 import type { ProbeModelInfo } from '../types/probes'
 import type {
@@ -26,8 +26,10 @@ import { refKey } from '../components/lab/saeLinks'
 import { followUpResult, requestOf, shownRun } from '../lib/runs'
 import { deliverRun } from '../stores/assistantStore'
 import type { SaeRef } from '../types/probes'
+import type { SavedInput } from '../types/inputs'
 import { useAssistantPage } from './useAssistantPage'
 import { useRunParam } from './useRunParam'
+import { useSavedInputs } from './useSavedInputs'
 
 // The view each kind of follow-up belongs to, and the tool whose result its view opens
 const FOLLOW_UPS: Record<string, { view: GeometryViewId; tool: string }> = {
@@ -35,7 +37,8 @@ const FOLLOW_UPS: Record<string, { view: GeometryViewId; tool: string }> = {
   geometry_sae: { view: 'sae', tool: 'geometry_sae' },
 }
 
-export type ConceptSource = 'builtin' | 'custom'
+/** A built-in concept, one the user saved from a run ("Yours"), or one written in the form */
+export type ConceptSource = 'builtin' | 'saved' | 'custom'
 
 // Runs held in the page for comparing (each holds every layer's coordinates)
 const MAX_RUNS = 6
@@ -122,6 +125,10 @@ export function useGeometryLab(onShowPurchaseCredits?: () => void) {
   const [builtinId, setBuiltinId] = useState('months')
   const [draft, setDraft] = useState<CustomDraft>(EMPTY_DRAFT)
   const [copiedFrom, setCopiedFrom] = useState<ConceptDetail | null>(null)
+  // The user's saved concepts, and the one chosen: a run names it, and sends no concept
+  const saved = useSavedInputs('concept')
+  const [savedId, setSavedId] = useState<number | null>(null)
+  const savedConcept = saved.inputs.find((input) => input.id === savedId) ?? null
 
   // Run settings
   const [read, setRead] = useState<GeometryRead>('value_last')
@@ -175,6 +182,7 @@ export function useGeometryLab(onShowPurchaseCredits?: () => void) {
 
   const conceptSpec = useMemo((): ConceptSpec | null => {
     if (source === 'builtin') return builtin ? { builtin_id: builtin.id } : null
+    if (source === 'saved') return savedConcept ? { saved: savedConcept.id } : null
     if (custom.values.length === 0 || custom.templates.length === 0) return null
     // A copied built-in keeps its positions while its values are unchanged
     const keep =
@@ -184,7 +192,7 @@ export function useGeometryLab(onShowPurchaseCredits?: () => void) {
         ? { ...custom, positions: copiedFrom.positions, helix_periods: copiedFrom.helix_periods }
         : custom,
     }
-  }, [source, builtin, custom, copiedFrom])
+  }, [source, builtin, custom, copiedFrom, savedConcept])
 
   // Cost estimate, refreshed shortly after the settings settle
   const specKey = JSON.stringify(conceptSpec)
@@ -212,6 +220,31 @@ export function useGeometryLab(onShowPurchaseCredits?: () => void) {
       setSource('custom')
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load the concept')
+    }
+  }
+
+  /** A saved concept in the form, to change and run as a new one (its positions kept while its values are) */
+  const editSaved = async (input: SavedInput) => {
+    try {
+      const c = (await inputsClient.get<CustomConcept>(input.id)).content
+      const detail = {
+        ...c,
+        id: '',
+        description: '',
+        groups: c.groups ?? null,
+        positions: c.positions ?? null,
+        eval_templates: c.eval_templates ?? [],
+        helix_periods: c.helix_periods ?? [],
+        num_templates: c.templates.length,
+        total_chars: 0,
+        hypotheses: [],
+        source: 'saved',
+      } satisfies ConceptDetail
+      setDraft({ ...draftFrom(detail), name: c.name })
+      setCopiedFrom(detail)
+      setSource('custom')
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to read the concept')
     }
   }
 
@@ -403,6 +436,21 @@ export function useGeometryLab(onShowPurchaseCredits?: () => void) {
     custom,
     copyToCustom,
     conceptSpec,
+    // saved concepts ("Yours")
+    saved,
+    savedId,
+    savedConcept,
+    pickSaved: (input: SavedInput) => {
+      setSavedId(input.id)
+      setSource('saved')
+    },
+    /** A saved concept by its ID (the assistant's fill): chosen at once, the list read again if it isn't in it yet */
+    pickSavedId: (id: number) => {
+      setSavedId(id)
+      setSource('saved')
+      if (!saved.inputs.some((input) => input.id === id)) saved.reload()
+    },
+    editSaved,
     // settings
     read,
     setRead,

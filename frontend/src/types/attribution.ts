@@ -24,6 +24,8 @@ export interface PairRow {
 
 export interface PairSpec {
   task?: string | null
+  /** A saved pair set's ID: its rows and name, without sending them */
+  saved?: number | null
   n?: number
   seed?: number
   rows?: PairRow[] | null

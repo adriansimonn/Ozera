@@ -53,6 +53,8 @@ export interface CustomConcept {
 
 export interface ConceptSpec {
   builtin_id?: string
+  /** A saved concept's ID: the custom concept it is, without sending it */
+  saved?: number
   custom?: CustomConcept
 }
 

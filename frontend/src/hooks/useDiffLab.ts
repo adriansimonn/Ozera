@@ -5,7 +5,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
-import { apiClient } from '../api/client'
+import { apiClient, inputsClient } from '../api/client'
 import { useAuthStore } from '../stores/authStore'
 import type {
   DiffEstimate,
@@ -21,11 +21,14 @@ import type {
 } from '../types/diff'
 import { diffBridge } from '../components/assistant/pages/diff'
 import { shownRun } from '../lib/runs'
+import type { SavedInput } from '../types/inputs'
 import { useAssistantPage } from './useAssistantPage'
 import { useRunParam } from './useRunParam'
+import { useSavedInputs } from './useSavedInputs'
 
 export type DiffViewId = 'layers' | 'directions' | 'patch'
-export type TextSource = 'builtin' | 'own'
+/** A built-in sample, a text set the user saved from a run ("Yours"), or texts typed in */
+export type TextSource = 'builtin' | 'saved' | 'own'
 /** What the layers view's tokens are colored by */
 export type TokenColor = 'kl' | 'distance'
 
@@ -60,6 +63,10 @@ export function useDiffLab(onShowPurchaseCredits?: () => void) {
   const [count, setCount] = useState(48)
   const [seed, setSeed] = useState(0)
   const [own, setOwn] = useState('')
+  // The user's saved text sets, and the one chosen: a run names it, and sends no texts
+  const saved = useSavedInputs('texts')
+  const [savedId, setSavedId] = useState<number | null>(null)
+  const savedTexts = saved.inputs.find((input) => input.id === savedId) ?? null
   const [chatTemplate, setChatTemplate] = useState(false)
 
   // The layers run
@@ -157,8 +164,9 @@ export function useDiffLab(onShowPurchaseCredits?: () => void) {
   const ownList = useMemo(() => ownTexts(own), [own])
   const textSpec = useCallback((): TextSpec | null => {
     if (source === 'builtin') return sample ? { sample: sample.id, n: Math.min(count, sample.num_texts), seed } : null
+    if (source === 'saved') return savedTexts ? { saved: savedTexts.id } : null
     return ownList.length >= MIN_TEXTS && ownList.length <= MAX_TEXTS ? { texts: ownList, name: 'Your texts' } : null
-  }, [source, sample, count, seed, ownList])
+  }, [source, sample, count, seed, ownList, savedTexts])
 
   const pairOf = () => (pair ? { base: pair.base, other: pair.other, chat_template: usedTemplate } : null)
 
@@ -355,6 +363,30 @@ export function useDiffLab(onShowPurchaseCredits?: () => void) {
     own,
     setOwn,
     ownCount: ownList.length,
+    // saved text sets ("Yours")
+    saved,
+    savedId,
+    savedTexts,
+    pickSaved: (input: SavedInput) => {
+      setSavedId(input.id)
+      setSource('saved')
+    },
+    /** A saved text set by its ID (the assistant's fill): chosen at once, the list read again if it isn't in it yet */
+    pickSavedId: (id: number) => {
+      setSavedId(id)
+      setSource('saved')
+      if (!saved.inputs.some((input) => input.id === id)) saved.reload()
+    },
+    /** A saved text set's texts in the box, to change and run as new ones */
+    editSaved: async (input: SavedInput) => {
+      try {
+        const read = await inputsClient.get<string[]>(input.id)
+        setOwn(read.content.join('\n'))
+        setSource('own')
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Failed to read the texts')
+      }
+    },
     chatTemplate: usedTemplate,
     setChatTemplate,
     textSpec,

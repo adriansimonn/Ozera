@@ -14,7 +14,7 @@ import type { AblateResponse, PairRow, PairSpec, PositionKind, VerifyResponse } 
 import { POSITION_KINDS } from '../../../types/attribution'
 import type { InterventionType, PatchSpec, PatchType, PatchingResult } from '../../../types/patching'
 import { cellName, componentName, headName, positionGrid, scopeOptions, tokenLabel, topComponents } from '../../attribution/attributionUtils'
-import { asNumber, asString, cut, round, type ControlSpec, type Fields } from './common'
+import { asNumber, asString, cut, round, savedId, type ControlSpec, type Fields } from './common'
 
 export const ATTRIBUTION_CONTROLS: ControlSpec[] = [
   { id: 'view' },
@@ -120,7 +120,17 @@ export function attributionBridge(lab: AttributionLab): BridgeParts {
       model: lab.modelId || null,
       layers: lab.model?.num_layers ?? null,
       heads_per_layer: lab.model?.num_heads ?? null,
-      pairs: lab.source === 'builtin' ? { task: lab.taskId, pairs: lab.pairCount, seed: lab.seed } : lab.upload ? { upload: lab.upload.filename, pairs: lab.upload.rows.length } : null,
+      pairs:
+        lab.source === 'builtin'
+          ? { task: lab.taskId, pairs: lab.pairCount, seed: lab.seed }
+          : lab.source === 'saved'
+            ? lab.savedPairs
+              ? { task: lab.savedPairs.name, saved: true, pairs: Number(lab.savedPairs.meta.pairs) || 0 }
+              : null
+            : lab.upload
+              ? { upload: lab.upload.filename, pairs: lab.upload.rows.length }
+              : null,
+      saved_pairs: lab.saved.inputs.length ? lab.saved.inputs.slice(0, 12).map((input) => cut(input.name, 60)) : undefined,
       metric: lab.metric,
       estimate_usd: lab.estimate ? round(lab.estimate.estimated_cost, 4) : null,
       running: lab.running || lab.verifying || lab.ablating || undefined,
@@ -139,7 +149,9 @@ export function attributionBridge(lab: AttributionLab): BridgeParts {
       const model = asString(fields.model)
       if (model) lab.setModelId(model)
       const task = asString(fields.task)
-      if (task) {
+      const savedPairs = savedId(task)
+      if (savedPairs != null) lab.pickSavedId(savedPairs)
+      else if (task) {
         lab.setTaskId(task)
         lab.setSource('builtin')
       }

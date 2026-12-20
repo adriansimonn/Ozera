@@ -1,12 +1,13 @@
 /**
- * Choosing a concept: a built-in set (cyclic or ordinal values with templates) or a custom one
- * (values, optional groups, templates and a structure type).
+ * Choosing a concept: a built-in set (cyclic or ordinal values with templates), one the user
+ * saved from a run, or a custom one (values, optional groups, templates and a structure type).
  */
 
 import type { GeometryLab } from '../../hooks/useGeometryLab'
 import type { ConceptStructure, ConceptSummary } from '../../types/geometry'
 import { Segmented } from '../lab/chartKit'
 import { useLabColors } from '../lab/labTheme'
+import { SavedInputs } from '../runs/SavedInputs'
 import { STRUCTURE_LABELS, valueColors } from './geometryUtils'
 
 // Values shown as chips before the list is cut short
@@ -189,10 +190,30 @@ export function ConceptPanel({ lab, disabled }: { lab: GeometryLab; disabled?: b
         disabled={disabled}
         options={[
           { value: 'builtin', label: 'Built-in' },
+          { value: 'saved', label: 'Yours', title: 'Concepts you saved from your runs' },
           { value: 'custom', label: 'Custom' },
         ]}
       />
-      {lab.source === 'builtin' ? <Builtin lab={lab} disabled={disabled} /> : <Custom lab={lab} disabled={disabled} />}
+      {lab.source === 'builtin' ? (
+        <Builtin lab={lab} disabled={disabled} />
+      ) : lab.source === 'saved' ? (
+        <SavedInputs
+          list={lab.saved}
+          selected={lab.savedId}
+          onPick={lab.pickSaved}
+          disabled={disabled}
+          detail={(input) => (
+            <>
+              <div className="pl-hint">{STRUCTURE_LABELS[input.meta.structure as ConceptStructure] ?? ''}</div>
+              <button type="button" className="pl-link" onClick={() => lab.editSaved(input)} disabled={disabled}>
+                Edit a copy
+              </button>
+            </>
+          )}
+        />
+      ) : (
+        <Custom lab={lab} disabled={disabled} />
+      )}
 
       <style>{`
         /* The built-in concepts: a ruled list, the chosen one open and marked */
