@@ -628,7 +628,7 @@ def test_without_the_key_deletion_is_unavailable_and_nothing_is_tombstoned(world
     _as(world, first)
     assert world.client.get("/account/deletion").json()["available"] is False
     refused = _delete(world, first, email=email, status=503)
-    assert refused == {"detail": "Account deletion isn't available on this backend", "code": "DELETION_UNAVAILABLE"}
+    assert refused == {"detail": "Account deletion isn't available right now", "code": "DELETION_UNAVAILABLE"}
     row = _user(world, first)
     assert row.is_active and row.email == email and row.deletion_requested_at is None
     # A backend whose key was taken away after an account was deleted says so every pass, and removes nothing
@@ -801,6 +801,35 @@ def test_what_a_request_in_flight_writes_after_the_first_pass_goes_with_the_next
     assert _sweep(world, _settled())["done"] == 1
     assert not _keys(world, first) and not _files(world.models, f"{first}/")
     assert {name for name, n in _rows(world, first).items() if n} == LEDGER
+
+
+def test_a_write_that_lands_while_a_pass_runs_keeps_the_account_unfinished(world, monkeypatch):
+    from models.database import Probe, Run
+    from services import account
+
+    first = world.users[0]
+    _as(world, first)
+    _run(world, "attribution")
+    _delete(world, first)
+    real = account._forget_in_memory
+    landed = []
+
+    def lands_now(db, user_id):
+        # A request that was signed in before the account was deleted keeps its run just as the pass reaches the rows
+        real(db, user_id)
+        if not landed:
+            _as(world, first)
+            landed.append(_run(world, "attribution")[1]["run_id"])
+
+    monkeypatch.setattr(account, "_forget_in_memory", lands_now)
+    world.db.add(Probe(user_id=first, name="mine", model_id="nano", layer=1, pooling="last", method="logreg", hidden_dim=4, weights=b"\x00" * 16, bias=0.0))
+    world.db.commit()
+    report = _sweep(world, _settled())
+    assert report == {"accounts": 1, "done": 0, "waiting": 1, "failed": 0}, "the settling time has passed, and still it isn't finished"
+    assert _user(world, first).deleted_at is None and world.db.query(Run).filter(Run.public_id == landed[0]).count() == 1
+    assert world.db.query(Probe).filter(Probe.user_id == first).count() == 1, "the pass's row deletions were rolled back with it"
+    assert _sweep(world, _settled())["done"] == 1
+    assert not _keys(world, first) and {name for name, n in _rows(world, first).items() if n} == LEDGER
 
 
 def test_a_run_kept_in_another_store_loses_its_row_and_stops_nothing(world):

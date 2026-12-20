@@ -87,7 +87,7 @@ SETTLE = timedelta(minutes=30)
 # A worker's record of a generation expires by itself after this long (services/modal_inference.py)
 OUTCOME_DAYS = 7
 
-UNAVAILABLE = "Account deletion isn't available on this backend"
+UNAVAILABLE = "Account deletion isn't available right now"
 
 # Transactions whose description the system wrote from fixed words and an amount: kept as they
 # are. Every other type's description can hold the user's words, and is replaced by its type
