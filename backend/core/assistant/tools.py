@@ -28,7 +28,6 @@ from typing import Callable, Optional
 
 from core.autointerp.budget import JOB_MODELS, SINGLE_FEATURE_MODELS
 from core.diff.budget import DONORS, MAX_TEXTS, MIN_TEXTS, PATCH_KINDS
-from core.diff.texts import builtin_samples
 from core.probes.budget import MAX_STEER_CONTROLS
 
 from .pages import INTERVENTIONS, PAGE_IDS, PAGES, PATCH_TYPES
@@ -174,8 +173,7 @@ BRIDGED = tuple(p for p in PAGE_IDS if PAGES[p].bridged)
 # The pages whose runs are stored (services/runs/kinds.py's pages; a test checks they match)
 RUN_PAGES = ("generate", "attribution", "circuits", "sae", "probes", "geometry", "diff")
 
-# core.attribution.tasks.TASKS and core.attribution.budget.ABLATION_METHODS (a test checks they match)
-ATTRIBUTION_TASKS = ("ioi", "induction", "agreement", "capitals")
+# core.attribution.budget.ABLATION_METHODS (a test checks they match)
 ATTRIBUTION_METRICS = ("auto", "logit_diff", "kl")
 ABLATION_METHODS = ("zero", "mean", "resample")
 COMPONENT_KINDS = ("head", "attn", "mlp")
@@ -186,7 +184,7 @@ DIFF_PAIR = _string(
     "Either model of the pair to compare: an open-weight model's ID (compared with its base or instruct sibling), or a "
     "custom model's name (compared with the Ozera model of its shape). list_models gives the IDs"
 )
-DIFF_SAMPLE = _enum(("",) + tuple(builtin_samples()), "A built-in text sample (see the guide), or \"\" with texts")
+DIFF_SAMPLE = _string("A built-in text sample's ID (see the guide), a saved text set's name, or \"\" with texts")
 DIFF_COUNT = _integer(f"Texts of the built-in sample, {MIN_TEXTS} to its size (48 is usual); 0 with texts")
 DIFF_TEXTS = {
     "type": "array", "items": {"type": "string"},
@@ -738,7 +736,7 @@ TOOLS: tuple[Tool, ...] = tuple(sorted((
         "verify_attribution and ablate_components. The full result opens on the Attribution page." + RUN_NOTE,
         {
             "model": MODEL,
-            "task": _enum(("",) + ATTRIBUTION_TASKS, "A built-in task (see the guide), or \"\" with rows"),
+            "task": _string("A built-in task's ID (see the guide), a saved pair set's name, or \"\" with rows"),
             "pairs": _integer("Pairs of the built-in task, 1 to 200 (40 is usual); 0 with rows"),
             "rows": {
                 "type": "array",
@@ -768,7 +766,7 @@ TOOLS: tuple[Tool, ...] = tuple(sorted((
         "geometry_sae. The full result opens in the Geometry Lab." + RUN_NOTE,
         {
             "model": MODEL,
-            "concept": _string("A built-in concept ID (see the guide), or \"\" with custom"),
+            "concept": _string("A built-in concept ID (see the guide), a saved concept's name, or \"\" with custom"),
             "custom": CUSTOM_CONCEPT,
             "read": _enum(GEOMETRY_READS, "Where each example is read"),
             "chat_template": _boolean("Read examples in an instruct model's chat template (instruct models only)"),
@@ -930,7 +928,7 @@ TOOLS: tuple[Tool, ...] = tuple(sorted((
         "run_id for save_probe and get_run. The full result opens in the Probe Lab." + RUN_NOTE,
         {
             "model": MODEL,
-            "dataset": _string("A built-in dataset ID (see the guide), or \"\" with rows"),
+            "dataset": _string("A built-in dataset ID (see the guide), a saved dataset's name, or \"\" with rows"),
             "rows": ROWS, "label_names": LABEL_NAMES, "dataset_name": DATASET_NAME,
             "chat_template": _boolean("Read texts in an instruct model's chat template (instruct models only)"),
             "test_fraction": _number("The held-out share: 0.1, 0.2, 0.3 or 0.4 (the page starts at 0.2)"),

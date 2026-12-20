@@ -509,3 +509,107 @@ def test_a_backend_whose_store_is_not_the_databases_removes_nothing(app):
     _, other = _run(app, "attribution")
     assert app.client.delete(f"/runs/{other['run_id']}").status_code == 200
     assert _blobs(app) == [] and key not in app.blobs.objects
+
+
+# The assistant: a saved input's name where a built-in's ID goes
+
+EMPTY_CONCEPT = {"name": "", "structure": "", "values": [], "groups": [], "templates": [], "eval_templates": []}
+TOOLS = {
+    "dataset": ("train_probe", lambda name: {"model": CUSTOM, "dataset": name, "rows": [], "label_names": [], "dataset_name": "",
+                                             "chat_template": False, "test_fraction": 0.2, "seed": 3}),
+    "pairs": ("run_attribution", lambda name: {"model": "nano", "task": name, "pairs": 0, "rows": [], "seed": 0, "metric": "auto"}),
+    "texts": ("diff_layers", lambda name: {"model": CUSTOM, "sample": name, "count": 0, "texts": [], "seed": 0, "chat_template": False}),
+    "concept": ("run_geometry", lambda name: {"model": "nano", "concept": name, "custom": EMPTY_CONCEPT, "read": "value_last",
+                                              "chat_template": False, "seed": 1}),
+}
+CONTROLS = {"dataset": ("probes", "dataset"), "pairs": ("attribution", "task"), "texts": ("diff", "sample"), "concept": ("geometry", "concept")}
+
+
+def _quote(app, name: str, args: dict, user_id=None):
+    from services import assistant_runs
+    from services.assistant_tools import ToolContext
+
+    return asyncio.run(assistant_runs.quote(name, ToolContext(user_id or app.users[0]), args))
+
+
+def _tool_run(app, name: str, args: dict, user_id=None):
+    from services import assistant_runs
+    from services.assistant_tools import ToolContext
+
+    return asyncio.run(assistant_runs.run(name, ToolContext(user_id or app.users[0]), args))
+
+
+def _fill(app, page: str, control: str, value: str, user_id=None, **more):
+    from services.assistant_tools import ToolContext, execute
+
+    fields = [{"control": control, "value": value}, *({"control": c, "value": v} for c, v in more.items())]
+    return asyncio.run(execute("set_inputs", ToolContext(user_id or app.users[0]), {"page": page, "fields": fields}))
+
+
+@pytest.mark.parametrize("kind", list(OWN))
+def test_the_assistant_runs_with_a_saved_input_by_its_name(app, kind):
+    from core.assistant.loop import RunQuote
+    from core.assistant.tools import check_input, tool
+
+    request, first, saved = _saved(app, kind)
+    own = app.client.get(f"/inputs/{saved['id']}").json()["content"]
+    objects, blobs = _input_objects(app), len(_blobs(app))
+    name, build = TOOLS[kind]
+    args = build(f"  {NAMES[kind].upper()} ")
+    assert check_input(tool(name), args) is None, "a name is what the tool's schema takes"
+
+    quoted = _quote(app, name, args)
+    assert isinstance(quoted, RunQuote) and quoted.estimate > 0, getattr(quoted, "content", None)
+    if kind != "texts":
+        assert NAMES[kind] in str(quoted.details), "its card names the saved input"
+    before = len(_transactions(app))
+    outcome = _tool_run(app, name, args)
+    assert not outcome.error, outcome.content
+    assert len(_transactions(app)) == before + 1, "one charge: the run's"
+
+    # The run it made is recorded as an upload of the same content, and nothing was stored again
+    run_id = (outcome.result["data"].get("run") or outcome.result["data"].get("response") or {}).get("run_id") or outcome.content.get("run_id")
+    _, _, inputs = _read_back(app, run_id)
+    assert _field(inputs, OWN[kind][2]) == own
+    assert _input_objects(app) == objects and len(_blobs(app)) == blobs
+    if kind == "dataset":
+        # Its rows are what the page shows as the upload, groups and all
+        assert outcome.result["data"]["upload"]["rows"] == [{"group": None, **row} for row in request["dataset"]["rows"]]
+        assert outcome.result["data"]["upload"]["label_names"] == ["closed", "open"] and outcome.content["dataset"] == "Bridges"
+
+    # Another user has no such input, and is told what they have
+    other = _quote(app, name, {**args, "model": "nano"}, app.users[1])
+    assert other.error, "the diff's other model is the first user's own, and refused before its texts are looked for"
+    if kind != "texts":
+        assert "No built-in or saved" in other.content["error"] and "has saved no" in other.content["error"]
+    # A name that is nobody's lists the ones there are
+    missing = _quote(app, name, build("no such thing"))
+    assert missing.error and f"saved: {NAMES[kind]})" in missing.content["error"]
+    assert len(_transactions(app)) == before + 1
+
+
+@pytest.mark.parametrize("kind", list(OWN))
+def test_the_assistant_fills_a_picker_with_a_saved_input(app, kind):
+    _, _, saved = _saved(app, kind)
+    page, control = CONTROLS[kind]
+    model = CUSTOM if kind == "texts" else "nano"
+    filled = _fill(app, page, control, NAMES[kind].lower(), model=model)
+    assert not filled.error, filled.content
+    assert filled.content["set"] == {control: NAMES[kind], "model": model}, "the result names it as the user does"
+    assert filled.ui == {"type": "set_inputs", "page": page, "fields": {control: f"saved:{saved['id']}", "model": model}}, "the page gets its ID"
+    assert filled.content["run_price"]["estimate_usd"] > 0, filled.content["run_price"]
+
+    # A built-in's ID is still itself; a name that is neither says what there is
+    builtin = {"dataset": "truth", "pairs": "ioi", "texts": "prose", "concept": "months"}[kind]
+    plain = _fill(app, page, control, builtin)
+    assert not plain.error and plain.ui["fields"] == {control: builtin}
+    refused = _fill(app, page, control, "nothing of mine")
+    assert refused.error and f"({NAMES[kind]})" in refused.content["error"] and builtin in refused.content["error"]
+    theirs = _fill(app, page, control, NAMES[kind], app.users[1])
+    assert theirs.error and "the user has saved none" in theirs.content["error"], "another user's name is no name"
+
+
+def test_the_assistant_has_no_tool_that_saves_renames_or_deletes_an_input():
+    from core.assistant.tools import TOOLS as ALL
+
+    assert [t.name for t in ALL if "input" in t.name] == ["set_inputs"]

@@ -44,6 +44,9 @@ class Control:
     integer: bool = False
     # What the page starts out with (the frontend's own initial value), where it has one worth knowing
     default: Optional[object] = None
+    # A picker that also takes the name of one of the user's saved inputs of this kind
+    # (services/runs/inputs.py): set_inputs resolves the name, and the page gets "saved:<id>"
+    saved: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -116,7 +119,7 @@ PAGES: dict[str, Page] = {
     "attribution": Page("attribution", "/attribution", "Attribution", True, (
         Control("view", "View", "select", options=("sweep", "verify", "heads", "ablate", "continuation")),
         Control("model", "Model", "text", "a model ID from list_models"),
-        Control("task", "Task", "select", "a built-in task", tuple(TASKS), default="ioi"),
+        Control("task", "Task", "select", "a built-in task, or a saved pair set's name", tuple(TASKS), default="ioi", saved="pairs"),
         Control("pairs", "Pairs", "number", "how many pairs of the built-in task", minimum=1, maximum=MAX_PAIRS, integer=True, default=40),
         Control("rows", "Your pairs", "pairs", "your own pairs instead of a built-in task: a JSON array of {clean, corrupted, correct, incorrect}"),
         Control("seed", "Seed", "number", "which pairs of the built-in task", minimum=0, integer=True, default=0),
@@ -176,7 +179,7 @@ PAGES: dict[str, Page] = {
     "probes": Page("probes", "/probes", "Probe Lab", True, (
         Control("view", "View", "select", options=("sweep", "score", "generalize", "steer", "ablate", "sae")),
         Control("model", "Model", "text", "a model ID from list_models"),
-        Control("dataset", "Dataset", "select", "a built-in dataset", _dataset_ids(), default="truth"),
+        Control("dataset", "Dataset", "select", "a built-in dataset, or a saved one's name", _dataset_ids(), default="truth", saved="dataset"),
         Control("rows", "Your rows", "rows", "your own labeled examples instead of a built-in dataset (at least 10 per label)"),
         Control("label_names", "Label names", "labels", "with rows: label 0's name, then label 1's"),
         Control("dataset_name", "Dataset name", "text", "with rows"),
@@ -213,7 +216,7 @@ PAGES: dict[str, Page] = {
         Control("view", "View", "select", options=("shape", "layers", "similarity", "compare", "steer", "sae", "atlas")),
         Control("model", "Model", "text", "a model ID from list_models"),
         Control("run", "Runs", "text", "a kept run's run_id from the page state"),
-        Control("concept", "Concept", "select", "a built-in concept", _concept_ids(), default="months"),
+        Control("concept", "Concept", "select", "a built-in concept, or a saved one's name", _concept_ids(), default="months", saved="concept"),
         Control("concept_name", "Concept name", "text", "your own concept (setting any of these switches to it)"),
         Control("structure", "Structure", "select", "your own concept", ("cyclic", "ordinal", "categorical")),
         Control("values", "Values", "text", "your own concept: one per line, in order (value | group for grouped categorical ones)"),
@@ -246,7 +249,7 @@ PAGES: dict[str, Page] = {
             "either model of a pair: an open-weight model's ID (compared with its base or instruct sibling), or a custom "
             "model's name (compared with the Ozera model of its shape)",
         ),
-        Control("sample", "Sample", "select", "a built-in text sample", tuple(builtin_samples()), default="prose"),
+        Control("sample", "Sample", "select", "a built-in text sample, or a saved text set's name", tuple(builtin_samples()), default="prose", saved="texts"),
         Control("count", "Texts", "number", "how many texts of the built-in sample", minimum=MIN_TEXTS, maximum=MAX_TEXTS, integer=True, default=48),
         Control("seed", "Seed", "number", "which texts of the built-in sample", minimum=0, integer=True, default=0),
         Control("texts", "Your texts", "text", f"your own texts instead of a built-in sample: one per line, at least {MIN_TEXTS}"),

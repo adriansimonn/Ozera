@@ -712,20 +712,44 @@ async def run_build_atlas(db: Session, user: User, ctx: ToolContext, args: dict)
     })
 
 
+# Saved inputs: a run tool's dataset, task, sample or concept that isn't a built-in's ID is the
+# name of one the user saved (services/runs/inputs.py). The spec names it by its ID, and the
+# route's own resolver puts its content in before anything reads the spec (_own_*).
+
+def _saved_input(db: Optional[Session], user: Optional[User], kind: str, name: str) -> int:
+    """The ID of the user's saved input of this kind and name. 404 names what they have saved."""
+    from services.runs import inputs as run_inputs
+
+    noun = run_inputs.INPUT_KINDS[kind].noun
+    found = run_inputs.find_by_name(db, user.id, kind, name) if db is not None and user is not None else None
+    if found is None:
+        have = run_inputs.names(db, user.id, kind)[:12] if db is not None and user is not None else []
+        raise HTTPException(
+            status_code=404,
+            detail=f"No built-in or saved {noun} is named {name!r} (the guide lists the built-in ones; "
+                   + (f"saved: {', '.join(have)})" if have else f"the user has saved no {noun})"),
+        )
+    return found["id"]
+
+
 # Probe Lab
 
-def _dataset_spec(args: dict, required: bool = True, use_ood: bool = True):
-    """A run's dataset: a built-in one (args["dataset"]) or the user's rows, checked as the Probe Lab checks them; None if neither and not required."""
+def _dataset_spec(args: dict, required: bool = True, use_ood: bool = True, db: Optional[Session] = None, user: Optional[User] = None):
+    """
+    A run's dataset: a built-in one or one the user saved (args["dataset"]: an ID, or a saved
+    dataset's name), or the user's rows, checked as the Probe Lab checks them; None if none and
+    not required.
+    """
     from api.schemas.probes import ProbeDatasetSpec
     from core.probes.datasets import builtin_datasets
 
     dataset = (args.get("dataset") or "").strip()
     rows = args.get("rows") or []
     if dataset and rows:
-        _bad("Give a built-in dataset or rows, not both")
+        _bad("Give a built-in or saved dataset, or rows, not both")
     if dataset:
         if dataset not in builtin_datasets():
-            raise HTTPException(status_code=404, detail="Unknown built-in dataset (the guide lists them)")
+            return ProbeDatasetSpec(saved=_saved_input(db, user, "dataset", dataset))
         return ProbeDatasetSpec(builtin_id=dataset, use_builtin_ood=use_ood)
     if not rows:
         if required:
@@ -741,6 +765,14 @@ def _dataset_spec(args: dict, required: bool = True, use_ood: bool = True):
             _bad(problem)
     name = " ".join(str(args.get("dataset_name") or "").split())[:255] or "Your rows"
     return ProbeDatasetSpec(rows=checked, name=name, label_names=names)
+
+
+async def _own_dataset(db: Session, user: User, body):
+    """A probe request with a saved dataset put in as its rows (the route's own resolver), so what follows reads rows."""
+    from api.probes import own_dataset
+
+    body.dataset = await own_dataset(db, user.id, body.dataset)
+    return body
 
 
 def _dataset_size(spec) -> tuple[int, int, str]:
@@ -765,7 +797,7 @@ def _probe_request(db: Session, user: User, args: dict):
     from api.schemas.probes import TrainProbesRequest
 
     model = _check_model(db, user, args.get("model", ""))
-    dataset = _dataset_spec(args)
+    dataset = _dataset_spec(args, db=db, user=user)
     fraction = round(_float(args, "test_fraction", 0.1, 0.4, "test_fraction"), 2)
     if fraction not in TEST_FRACTIONS:
         _bad("test_fraction is 0.1, 0.2, 0.3 or 0.4")
@@ -779,7 +811,7 @@ async def quote_train_probe(db: Session, user: User, ctx: ToolContext, args: dic
     from api.probes import estimate_run
     from api.schemas.probes import EstimateProbesRequest
 
-    body = _probe_request(db, user, args)
+    body = await _own_dataset(db, user, _probe_request(db, user, args))
     examples, chars, name = _dataset_size(body.dataset)
     estimate = await estimate_run(
         body=EstimateProbesRequest(model=body.model, num_examples=examples, total_chars=chars, chat_template=body.chat_template),
@@ -928,7 +960,7 @@ async def run_train_probe(db: Session, user: User, ctx: ToolContext, args: dict)
     from api.probes import train_probes_for
     from api.schemas.probes import ProbeRunResponse
 
-    body = _probe_request(db, user, args)
+    body = await _own_dataset(db, user, _probe_request(db, user, args))
     run = ProbeRunResponse.model_validate(await train_probes_for(db, user, body)).model_dump(mode="json")
     return ToolOutcome(_sweep_summary(run), chip=f"Probes trained · {run['dataset']['name']}", result={
         "page": "probes",
@@ -1041,8 +1073,8 @@ async def run_compare_probe_sae(db: Session, user: User, ctx: ToolContext, args:
 
 # Geometry Lab
 
-def _concept_spec(args: dict):
-    """A run's concept: a built-in one (args["concept"]) or the user's own (args["custom"])."""
+def _concept_spec(args: dict, db: Optional[Session] = None, user: Optional[User] = None):
+    """A run's concept: a built-in one or one the user saved (args["concept"]: an ID, or a saved concept's name), or the user's own (args["custom"])."""
     from api.schemas.geometry import ConceptSpec, CustomConcept
     from core.geometry.concepts import builtin_concepts
 
@@ -1051,9 +1083,9 @@ def _concept_spec(args: dict):
     values = [str(v).strip() for v in custom.get("values") or []]
     if concept:
         if values:
-            _bad("Give a built-in concept or your own, not both")
+            _bad("Give a built-in or saved concept, or your own, not both")
         if concept not in builtin_concepts():
-            raise HTTPException(status_code=404, detail="Unknown built-in concept (the guide lists them)")
+            return ConceptSpec(saved=_saved_input(db, user, "concept", concept))
         return ConceptSpec(builtin_id=concept)
     if not values:
         _bad("Give a built-in concept ID, or your own concept's values and templates")
@@ -1079,14 +1111,23 @@ def _geometry_request(db: Session, user: User, args: dict):
     from api.schemas.geometry import GeometryRunRequest
 
     model = _check_model(db, user, args.get("model", ""))
-    concept = _concept_spec(args)
-    # The route's own checks of a custom concept (values, templates, sizes), before anything is priced
-    _concept(concept)
+    concept = _concept_spec(args, db=db, user=user)
+    if concept.saved is None:
+        # The route's own checks of a custom concept (values, templates, sizes), before anything is priced
+        _concept(concept)
     read = args.get("read")
     if read not in GEOMETRY_READS:
         _bad(f"read is one of: {', '.join(GEOMETRY_READS)}")
     return GeometryRunRequest(model=model, concept=concept, read=read,
                               chat_template=bool(args.get("chat_template")), seed=_int(args, "seed", 0, 2**31 - 1, "seed"))
+
+
+async def _own_concept(db: Session, user: User, body):
+    """A geometry request with a saved concept put in as the custom concept it is (the route's own resolver)."""
+    from api.geometry import own_concept
+
+    body.concept = await own_concept(db, user.id, body.concept)
+    return body
 
 
 def _concept_name(spec) -> str:
@@ -1099,7 +1140,7 @@ async def quote_run_geometry(db: Session, user: User, ctx: ToolContext, args: di
     from api.geometry import estimate_run
     from api.schemas.geometry import EstimateGeometryRequest
 
-    body = _geometry_request(db, user, args)
+    body = await _own_concept(db, user, _geometry_request(db, user, args))
     estimate = await estimate_run(body=EstimateGeometryRequest(model=body.model, concept=body.concept, chat_template=body.chat_template),
                                   current_user=user, db=db)
     if not estimate["within_limit"]:
@@ -1229,7 +1270,7 @@ async def run_run_geometry(db: Session, user: User, ctx: ToolContext, args: dict
     from api.geometry import run_geometry_for
     from api.schemas.geometry import GeometryRunResponse
 
-    body = _geometry_request(db, user, args)
+    body = await _own_concept(db, user, _geometry_request(db, user, args))
     run = GeometryRunResponse.model_validate(await run_geometry_for(db, user, body)).model_dump(mode="json")
     return ToolOutcome(_geometry_summary(run), chip=f"Geometry · {run['concept']['name']}", result={"page": "geometry", "data": {"run": run}})
 
@@ -1718,7 +1759,7 @@ def _ablate_request(db: Session, user: User, args: dict):
 
     probe = _saved(db, user, args)
     own = probe.dataset or {}
-    spec = _dataset_spec(args, required=False, use_ood=False)
+    spec = _dataset_spec(args, required=False, use_ood=False, db=db, user=user)
     if spec is None:
         builtin = own.get("builtin_id")
         if not builtin or builtin not in builtin_datasets():
@@ -1736,6 +1777,7 @@ async def quote_ablate_probe(db: Session, user: User, ctx: ToolContext, args: di
     from api.schemas.probes import EstimateProbesRequest
 
     probe, body = _ablate_request(db, user, args)
+    await _own_dataset(db, user, body)
     examples, chars, name = _dataset_size(body.dataset)
     estimate = await estimate_run(
         body=EstimateProbesRequest(model=probe.model_id, num_examples=examples, total_chars=chars, chat_template=probe.chat_template,
@@ -1811,6 +1853,7 @@ async def run_ablate_probe(db: Session, user: User, ctx: ToolContext, args: dict
     from api.schemas.probes import AblateProbeResponse
 
     probe, body = _ablate_request(db, user, args)
+    await _own_dataset(db, user, body)
     result = AblateProbeResponse.model_validate(await ablate_probe_for(db, user, body)).model_dump(mode="json")
     return ToolOutcome(_ablate_summary(result, _probe_facts(probe)), chip=f"Ablated · {_short(probe.name)}", result={
         "page": "probes", "data": {"probe_id": probe.id, "response": result},
@@ -2164,8 +2207,11 @@ async def run_geometry_sae(db: Session, user: User, ctx: ToolContext, args: dict
 
 # Attribution
 
-def _pair_spec(args: dict):
-    """A sweep's pairs: a built-in task (args["task"], args["pairs"] of them) or the user's rows, checked as the page checks them."""
+def _pair_spec(args: dict, db: Optional[Session] = None, user: Optional[User] = None):
+    """
+    A sweep's pairs: a built-in task (args["task"], args["pairs"] of them), a pair set the user
+    saved (args["task"]: its name), or the user's rows, checked as the page checks them.
+    """
     from api.schemas.attribution import PairSpec
     from core.attribution.budget import MAX_PAIRS
     from core.attribution.tasks import TASKS
@@ -2173,10 +2219,10 @@ def _pair_spec(args: dict):
     task = (args.get("task") or "").strip()
     rows = args.get("rows") or []
     if task and rows:
-        _bad("Give a built-in task or rows, not both")
+        _bad("Give a built-in task or a saved pair set, or rows, not both")
     if task:
         if task not in TASKS:
-            raise HTTPException(status_code=404, detail="Unknown built-in task (the guide lists them)")
+            return PairSpec(saved=_saved_input(db, user, "pairs", task))
         return PairSpec(task=task, n=_int(args, "pairs", 1, MAX_PAIRS, "pairs"), seed=_int(args, "seed", 0, 2**31 - 1, "seed"))
     if not rows:
         _bad("Give a built-in task ID, or rows of your own")
@@ -2193,7 +2239,7 @@ def _attribution_request(db: Session, user: User, args: dict):
     metric = args.get("metric") or "auto"
     if metric not in ATTRIBUTION_METRICS:
         _bad(f"metric is one of: {', '.join(ATTRIBUTION_METRICS)}")
-    return SweepRequest(model=_check_model(db, user, args.get("model", "")), pairs=_pair_spec(args), metric=None if metric == "auto" else metric)
+    return SweepRequest(model=_check_model(db, user, args.get("model", "")), pairs=_pair_spec(args, db, user), metric=None if metric == "auto" else metric)
 
 
 def _pairs_name(pairs) -> str:
@@ -2212,8 +2258,16 @@ async def _attribution_estimate(db: Session, user: User, kind: str, model: str, 
     return estimate
 
 
+async def _own_pairs(db: Session, user: User, body):
+    """An attribution request with a saved pair set put in as its rows (the route's own resolver)."""
+    from api.attribution import own_pairs
+
+    body.pairs = await own_pairs(db, user.id, body.pairs)
+    return body
+
+
 async def quote_run_attribution(db: Session, user: User, ctx: ToolContext, args: dict) -> RunQuote:
-    body = _attribution_request(db, user, args)
+    body = await _own_pairs(db, user, _attribution_request(db, user, args))
     estimate = await _attribution_estimate(db, user, "sweep", body.model, body.pairs)
     name = _pairs_name(body.pairs)
     count = f"{estimate['num_pairs']} pairs" if estimate["checked"] else f"{body.pairs.n if body.pairs.task else len(body.pairs.rows)} pairs"
@@ -2322,7 +2376,7 @@ async def run_run_attribution(db: Session, user: User, ctx: ToolContext, args: d
     from api.attribution import run_sweep_for
     from api.schemas.attribution import SweepResponse
 
-    body = _attribution_request(db, user, args)
+    body = await _own_pairs(db, user, _attribution_request(db, user, args))
     run = SweepResponse.model_validate(await run_sweep_for(db, user, body)).model_dump(mode="json")
     return ToolOutcome(_attribution_summary(run), chip=f"Attribution · {run['task_name']}", result={
         "page": "attribution", "data": {"run": run, "pairs": body.pairs.model_dump(mode="json")},
@@ -2754,8 +2808,12 @@ async def _diff_pair(db: Session, user: User, args: dict) -> tuple[str, str]:
     return await pair_of(db, user, args.get("model", ""))
 
 
-def _diff_texts(args: dict):
-    """A run's texts: a built-in sample (args["sample"], args["count"] of them) or the user's own, checked as the page checks them."""
+async def _diff_texts(db: Session, user: User, args: dict):
+    """
+    A run's texts: a built-in sample (args["sample"], args["count"] of them), a text set the user
+    saved (args["sample"]: its name; its texts are put in), or the user's own, checked as the page checks them.
+    """
+    from api.diff import own_texts
     from api.schemas.diff import TextSpec
     from core.diff.budget import MAX_TEXTS, MIN_TEXTS
     from core.diff.texts import builtin_samples
@@ -2763,10 +2821,10 @@ def _diff_texts(args: dict):
     sample = (args.get("sample") or "").strip()
     texts = args.get("texts") or []
     if sample and texts:
-        _bad("Give a built-in sample or texts, not both")
+        _bad("Give a built-in sample or a saved text set, or texts, not both")
     if sample:
         if sample not in builtin_samples():
-            raise HTTPException(status_code=404, detail="Unknown built-in sample (the guide lists them)")
+            return await own_texts(db, user.id, TextSpec(saved=_saved_input(db, user, "texts", sample)))
         size = len(builtin_samples()[sample]["texts"])
         return TextSpec(sample=sample, n=_int(args, "count", MIN_TEXTS, size, "count"), seed=_int(args, "seed", 0, 2**31 - 1, "seed"))
     if not isinstance(texts, list) or not texts or not all(isinstance(text, str) for text in texts):
@@ -2806,7 +2864,7 @@ async def _diff_layers_request(db: Session, user: User, args: dict):
     from api.schemas.diff import LayersRequest
 
     base, other = await _diff_pair(db, user, args)
-    return LayersRequest(base=base, other=other, texts=_diff_texts(args), chat_template=bool(args.get("chat_template")))
+    return LayersRequest(base=base, other=other, texts=await _diff_texts(db, user, args), chat_template=bool(args.get("chat_template")))
 
 
 async def quote_diff_layers(db: Session, user: User, ctx: ToolContext, args: dict) -> RunQuote:
@@ -2907,7 +2965,7 @@ async def _diff_directions_request(db: Session, user: User, args: dict):
 
     base, other = await _diff_pair(db, user, args)
     layer = _int(args, "layer", 0, None, "layer")
-    return DirectionsRequest(base=base, other=other, texts=_diff_texts(args), layer=layer, chat_template=bool(args.get("chat_template")))
+    return DirectionsRequest(base=base, other=other, texts=await _diff_texts(db, user, args), layer=layer, chat_template=bool(args.get("chat_template")))
 
 
 async def quote_diff_directions(db: Session, user: User, ctx: ToolContext, args: dict) -> RunQuote:

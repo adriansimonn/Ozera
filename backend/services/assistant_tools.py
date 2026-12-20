@@ -1570,20 +1570,36 @@ async def _page_price(db: Session, user: User, ctx: ToolContext, page, snapshot:
     return out
 
 
+# Saved inputs' names a refusal lists, so the next try can name one
+SAVED_NAMED = 12
+
+
 async def set_inputs(db: Session, user: User, ctx: ToolContext, args: dict) -> ToolOutcome:
     from models.database import UserExternalSAE
     from services.model_specs import BASE_MODEL_CONFIGS
+    from services.runs import inputs as run_inputs
 
     page = PAGES.get(args.get("page", ""))
     if page is None or not page.bridged:
         return ToolOutcome({"error": "That page has no inputs the assistant can fill"}, error=True)
     fields, problems = {}, []
+    # What the page is sent where it differs from what was set: a saved input as "saved:<id>" (its picker takes it by ID)
+    sent: dict[str, str] = {}
     for item in args.get("fields") or []:
         control = page.control(_control_id(page.id, item.get("control")))
         if control is None:
             problems.append(f"{page.id} has no control {item.get('control')!r}")
             continue
         value, problem = check_value(control, str(item.get("value", "")))
+        if problem is not None and control.saved:
+            # Not a built-in's ID: one of the user's saved inputs of the picker's kind, by name
+            found = run_inputs.find_by_name(db, user.id, control.saved, item.get("value"))
+            if found is not None:
+                value, problem = found["name"], None
+                sent[control.id] = f"saved:{found['id']}"
+            else:
+                have = run_inputs.names(db, user.id, control.saved)[:SAVED_NAMED]
+                problem += f", or a saved {run_inputs.INPUT_KINDS[control.saved].noun}'s name " + (f"({', '.join(have)})" if have else "(the user has saved none)")
         if problem is None and control.id == "model":
             problem = _check_model(db, user, str(value).strip())
             value = str(value).strip()
@@ -1657,7 +1673,7 @@ async def set_inputs(db: Session, user: User, ctx: ToolContext, args: dict) -> T
     return ToolOutcome(
         out,
         chip=f"Filled {', '.join(PAGES[page.id].control(c).label for c in fields)[:60]}",
-        ui={"type": "set_inputs", "page": page.id, "fields": fields},
+        ui={"type": "set_inputs", "page": page.id, "fields": {**fields, **sent}},
     )
 
 
