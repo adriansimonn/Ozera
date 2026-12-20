@@ -46,6 +46,8 @@ export interface StoredRun {
   attention_expires_at?: string | null
   /** A custom model it was made on has since been retrained, replaced or deleted */
   model_changed?: boolean
+  /** The kind of input of the user's own it ran on, which can be saved under a name (null on a built-in one) */
+  input?: 'dataset' | 'pairs' | 'texts' | 'concept' | null
   bytes: number
   cost: number | null
   /** UTC */
@@ -72,8 +74,10 @@ export interface RunDetail extends StoredRun {
 
 /** Something besides runs that counts against the storage limit */
 export interface StorageLine {
-  id: 'chats' | 'probes' | 'model' | 'dataset' | 'sae'
+  id: 'inputs' | 'chats' | 'probes' | 'model' | 'dataset' | 'sae'
   label: string
+  /** How many there are, where it is a count of things (saved inputs) */
+  items?: number
   /** Its real size */
   bytes: number
   /** What it counts for against the limit (bytes in the database count 12.5 times) */

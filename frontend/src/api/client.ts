@@ -147,6 +147,7 @@ import type {
 } from '../types/export'
 
 import type { RunDetail, RunListResponse, RunPart, RunSort, RunUsage, Stored, StoredRun } from '../types/runs'
+import type { InputKind, SavedInput, SavedInputContent, SavedInputResult } from '../types/inputs'
 import { useRunsStore } from '../stores/runsStore'
 
 const API_BASE_URL = import.meta.env.VITE_API_URL || (import.meta.env.VITE_APP_ENV === 'production' ? 'https://api.ozera.app' : 'http://localhost:8000')
@@ -3405,6 +3406,76 @@ class RunsAPIClient {
 }
 
 export const runsClient = new RunsAPIClient()
+
+/**
+ * Saved inputs (backend/api/inputs.py): the datasets, pair sets, text sets and concepts the user
+ * saved under a name from the runs that used them.
+ */
+class InputsAPIClient {
+  private baseUrl: string
+
+  constructor(baseUrl: string = API_BASE_URL) {
+    this.baseUrl = baseUrl
+  }
+
+  /** The user's saved inputs, newest first: every kind's, or one's. */
+  async list(kind?: InputKind): Promise<SavedInput[]> {
+    const query = kind ? `?kind=${kind}` : ''
+    const response = await fetchWithTimeout(`${this.baseUrl}/inputs${query}`, { headers: getAuthHeaders() }, RUN_READ_TIMEOUT_MS)
+    if (!response.ok) throw await responseError(response, 'Failed to load your saved inputs')
+    return (await response.json()).inputs
+  }
+
+  /**
+   * Save the input a stored run used under a name (the run's own name for it when none is
+   * given). Content that is already saved keeps its name: `existing`. One that doesn't fit the
+   * storage limit fails with code STORAGE_FULL; a name another has, with NAME_TAKEN.
+   */
+  async save(runId: string, name?: string): Promise<SavedInputResult> {
+    const response = await fetchWithTimeout(
+      `${this.baseUrl}/inputs`,
+      { method: 'POST', headers: { 'Content-Type': 'application/json', ...getAuthHeaders() }, body: JSON.stringify({ run_id: runId, ...(name ? { name } : {}) }) },
+      RUN_READ_TIMEOUT_MS,
+    )
+    if (!response.ok) throw await responseError(response, 'Failed to save it')
+    const saved: SavedInputResult = await response.json()
+    if (!saved.existing) this.changed()
+    return saved
+  }
+
+  /** A saved input with what it holds, to copy into a form. */
+  async get<T = unknown>(id: number): Promise<SavedInputContent<T>> {
+    const response = await fetchWithTimeout(`${this.baseUrl}/inputs/${id}`, { headers: getAuthHeaders() }, RUN_READ_TIMEOUT_MS)
+    if (!response.ok) throw await responseError(response, 'Failed to read it')
+    return response.json()
+  }
+
+  async rename(id: number, name: string): Promise<SavedInput> {
+    const response = await fetchWithTimeout(
+      `${this.baseUrl}/inputs/${id}`,
+      { method: 'PATCH', headers: { 'Content-Type': 'application/json', ...getAuthHeaders() }, body: JSON.stringify({ name }) },
+      RUN_READ_TIMEOUT_MS,
+    )
+    if (!response.ok) throw await responseError(response, 'Failed to rename it')
+    this.changed(false)
+    return response.json()
+  }
+
+  /** Delete a saved input. The runs that used it keep their copy. */
+  async delete(id: number): Promise<void> {
+    const response = await fetchWithTimeout(`${this.baseUrl}/inputs/${id}`, { method: 'DELETE', headers: getAuthHeaders() }, RUN_READ_TIMEOUT_MS)
+    if (!response.ok) throw await responseError(response, 'Failed to delete it')
+    this.changed()
+  }
+
+  /** The pickers' lists reload; when what the account stores changed, so does the menu's storage line. */
+  private changed(storage: boolean = true) {
+    useRunsStore.getState().touchInputs()
+    if (storage) notifyCreditsChanged()
+  }
+}
+
+export const inputsClient = new InputsAPIClient()
 
 // Export singleton instance
 export const apiClient = new OzeraAPIClient()

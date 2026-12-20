@@ -1,8 +1,9 @@
 /**
- * The Settings page's Storage tab: what the account stores against its limit (saved runs, chats,
- * saved probes, the custom model, dataset and uploaded SAE), and every run kept in it, by page,
- * saved or not, newest or largest first, a page at a time. A run opens on its page, and can be
- * saved, downloaded and deleted. Expired runs stay listed as records.
+ * The Settings page's Storage tab: what the account stores against its limit (saved runs, saved
+ * inputs, chats, saved probes, the custom model, dataset and uploaded SAE), the inputs saved
+ * under a name, and every run kept in it, by page, saved or not, newest or largest first, a
+ * page at a time. A run opens on its page, and can be saved, downloaded and deleted. Expired
+ * runs stay listed as records.
  */
 
 import { useEffect, useState } from 'react'
@@ -11,7 +12,10 @@ import { Link } from 'react-router-dom'
 import { errorCode } from '../../api/client'
 import { usePurchaseCredits } from '../../contexts/PurchaseCreditsContext'
 import { useRuns } from '../../hooks/useRuns'
+import { useSavedInputs } from '../../hooks/useSavedInputs'
+import { INPUT_LABELS, inputLine } from '../../lib/inputs'
 import { RUN_PAGES, downloadRun, formatBytes, runDate, runDay, runExpiry, runPath, type RunPage } from '../../lib/runs'
+import type { SavedInput } from '../../types/inputs'
 import type { RunSort, RunUsage, StoredRun } from '../../types/runs'
 import { EmptyState } from '../common/EmptyState'
 import { Spinner } from '../common/Spinner'
@@ -64,8 +68,8 @@ function Usage({ usage, onAddCredits }: { usage: RunUsage; onAddCredits: () => v
         {lines.map((line) => (
           <div key={line.id}>
             <dt>{line.label}</dt>
-            <dd>{line.bytes > 0 && line.counted_bytes !== line.bytes ? formatBytes(line.bytes) : ''}</dd>
-            <dd title={line.counted_bytes !== line.bytes ? 'Counts 12.5 times: it is kept in the database' : undefined}>
+            <dd>{line.items ? line.items.toLocaleString() : line.items == null && line.bytes > 0 && line.counted_bytes !== line.bytes ? formatBytes(line.bytes) : ''}</dd>
+            <dd title={line.items == null && line.counted_bytes !== line.bytes ? 'Counts 12.5 times: it is kept in the database' : undefined}>
               {line.bytes > 0 ? formatBytes(line.counted_bytes) : '–'}
             </dd>
           </div>
@@ -76,6 +80,71 @@ function Usage({ usage, onAddCredits }: { usage: RunUsage; onAddCredits: () => v
           <dd title="Outside the limit">{formatBytes(usage.recent_bytes)}</dd>
         </div>
       </dl>
+    </div>
+  )
+}
+
+/** The inputs saved under a name, each with what it counts for: deleted here to make room (renamed where they are picked). */
+function Inputs() {
+  const list = useSavedInputs()
+  const [confirming, setConfirming] = useState<number | null>(null)
+  const [busy, setBusy] = useState<number | null>(null)
+  const [failed, setFailed] = useState<{ id: number; message: string } | null>(null)
+
+  // A Delete that isn't confirmed goes back to Delete
+  useEffect(() => {
+    if (confirming == null) return
+    const timer = setTimeout(() => setConfirming(null), 4000)
+    return () => clearTimeout(timer)
+  }, [confirming])
+
+  if (list.inputs.length === 0) return null
+
+  const remove = async (input: SavedInput) => {
+    setBusy(input.id)
+    setFailed(null)
+    setConfirming(null)
+    try {
+      await list.remove(input)
+    } catch (err) {
+      setFailed({ id: input.id, message: err instanceof Error ? err.message : 'Something went wrong' })
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  return (
+    <div className="sr-inputs">
+      <div className="oz-label">Saved inputs</div>
+      <ol className="sr-list">
+        {list.inputs.map((input) => (
+          <li key={input.id} className="sr-row">
+            <div className="sr-main">
+              <span className="sr-title">{input.name}</span>
+              <span className="sr-meta">{[INPUT_LABELS[input.kind], inputLine(input), input.created_at ? runDay(runDate(input.created_at)) : null].filter(Boolean).join(' · ')}</span>
+              {failed?.id === input.id && (
+                <span className="sr-failed" role="alert">
+                  {failed.message}
+                </span>
+              )}
+            </div>
+            <div className="sr-side">
+              <span className="sr-size">{formatBytes(input.counted_bytes)}</span>
+            </div>
+            <div className="sr-actions sr-actions--one">
+              {confirming === input.id ? (
+                <button type="button" className="oz-link sr-danger" disabled={busy !== null} onClick={() => remove(input)}>
+                  Delete for good
+                </button>
+              ) : (
+                <button type="button" className="oz-link" disabled={busy !== null} onClick={() => setConfirming(input.id)} title="Runs that used it keep their copy">
+                  {busy === input.id ? 'Deleting' : 'Delete'}
+                </button>
+              )}
+            </div>
+          </li>
+        ))}
+      </ol>
     </div>
   )
 }
@@ -116,6 +185,7 @@ export function StoredRuns() {
   return (
     <div className="sr">
       {usage && <Usage usage={usage} onAddCredits={showPurchaseCredits} />}
+      <Inputs />
 
       <div className="sr-bar">
         <div className="oz-chips" role="radiogroup" aria-label="Runs shown">
@@ -316,6 +386,19 @@ export function StoredRuns() {
         }
         .sr .sr-lines__recent dd:last-of-type {
           color: var(--oz-fg-dim);
+        }
+        .sr .sr-inputs {
+          padding-top: 1.5rem;
+          border-bottom: 1px solid var(--oz-rule);
+        }
+        .sr .sr-inputs .sr-row:last-child {
+          border-bottom: none;
+        }
+        .sr .sr-inputs .sr-row {
+          padding: 0.75rem 0;
+        }
+        .sr .sr-actions--one {
+          min-width: 6.5rem;
         }
         .sr .sr-bar {
           display: flex;

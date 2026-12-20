@@ -4,15 +4,18 @@
  * downloaded and deleted. Unsaved runs say when they expire; expired ones stay as records.
  * The run that is open lists its follow-ups under it (a steer of a sweep, an intervention on a
  * graph): each opens in its view, and goes with its run when that is saved or deleted.
+ * A run on the user's own dataset, pairs, texts or concept can save that input under a name,
+ * for the page's picker to offer again ("Yours").
  */
 
 import { useEffect, useState, type FormEvent } from 'react'
 import { MoreHorizontal } from 'lucide-react'
 import { useNavigate } from 'react-router-dom'
-import { errorCode, runsClient } from '../../api/client'
+import { errorCode, inputsClient, runsClient } from '../../api/client'
 import { usePurchaseCredits } from '../../contexts/PurchaseCreditsContext'
 import type { RunParam } from '../../hooks/useRunParam'
 import { useRuns } from '../../hooks/useRuns'
+import { INPUT_NOUNS } from '../../lib/inputs'
 import { downloadRun, forgetRun, opensOnPage, runExpiry, runLine, type RunPage } from '../../lib/runs'
 import { useAuthStore } from '../../stores/authStore'
 import { useRunsStore } from '../../stores/runsStore'
@@ -21,7 +24,7 @@ import { Spinner } from '../common/Spinner'
 
 const SHOWN_AT_A_TIME = 10
 
-type Action = 'save' | 'unsave' | 'rename' | 'download' | 'delete'
+type Action = 'save' | 'unsave' | 'rename' | 'download' | 'delete' | 'input'
 
 interface Props {
   page: RunPage
@@ -39,6 +42,9 @@ export function RunList({ page, param, assist }: Props) {
   // The row whose menu is open, the one being renamed, the one whose Delete waits for a second click
   const [menu, setMenu] = useState<string | null>(null)
   const [renaming, setRenaming] = useState<{ id: string; title: string } | null>(null)
+  // The run whose input is being saved under a name, and what a row's input was saved as
+  const [naming, setNaming] = useState<{ id: string; name: string } | null>(null)
+  const [named, setNamed] = useState<{ id: string; name: string; existing: boolean } | null>(null)
   const [confirming, setConfirming] = useState<string | null>(null)
   const [busy, setBusy] = useState<{ id: string; action: Action } | null>(null)
   const [failed, setFailed] = useState<{ id: string; message: string; full: boolean } | null>(null)
@@ -77,7 +83,10 @@ export function RunList({ page, param, assist }: Props) {
     setConfirming(null)
     try {
       if (action === 'save' || action === 'unsave') await save(run, action === 'save')
-      else if (action === 'rename') await rename(run, title ?? run.title)
+      else if (action === 'input') {
+        const saved = await inputsClient.save(run.id, title)
+        setNamed({ id: run.id, name: saved.name, existing: saved.existing })
+      } else if (action === 'rename') await rename(run, title ?? run.title)
       else if (action === 'download') await downloadRun(run)
       else if (run.parent) {
         // A follow-up goes alone: the run it follows stays open
@@ -90,6 +99,7 @@ export function RunList({ page, param, assist }: Props) {
       }
       setMenu(null)
       setRenaming(null)
+      setNaming(null)
     } catch (err) {
       setFailed({ id: run.id, message: err instanceof Error ? err.message : 'Something went wrong', full: errorCode(err) === 'STORAGE_FULL' })
     } finally {
@@ -220,6 +230,22 @@ export function RunList({ page, param, assist }: Props) {
                 >
                   Rename
                 </button>
+                {stored && !child && run.input && (
+                  <button
+                    type="button"
+                    className="oz-link"
+                    disabled={busy !== null}
+                    title="Keep it under a name, to run with again"
+                    onClick={() => {
+                      setNaming({ id: run.id, name: '' })
+                      setNamed(null)
+                      setFailed(null)
+                      setMenu(null)
+                    }}
+                  >
+                    Save {INPUT_NOUNS[run.input]}
+                  </button>
+                )}
                 {stored && (
                   <button type="button" className="oz-link" disabled={busy !== null} onClick={() => act(run, 'download')}>
                     {working === 'download' ? 'Downloading' : 'Download'}
@@ -234,6 +260,40 @@ export function RunList({ page, param, assist }: Props) {
                     {working === 'delete' ? 'Deleting' : 'Delete'}
                   </button>
                 )}
+              </div>
+            )}
+
+            {naming?.id === run.id && run.input && (
+              <form
+                className="rl-rename rl-naming"
+                onSubmit={(e) => {
+                  e.preventDefault()
+                  act(run, 'input', naming.name.trim() || undefined)
+                }}
+              >
+                <input
+                  autoFocus
+                  className="rl-input"
+                  value={naming.name}
+                  maxLength={100}
+                  placeholder="Name"
+                  aria-label={`Name for the ${INPUT_NOUNS[run.input]}`}
+                  disabled={working === 'input'}
+                  onChange={(e) => setNaming({ id: run.id, name: e.target.value })}
+                  onKeyDown={(e) => e.key === 'Escape' && setNaming(null)}
+                />
+                <button type="submit" className="oz-link" disabled={working === 'input'}>
+                  {working === 'input' ? 'Saving' : `Save ${INPUT_NOUNS[run.input]}`}
+                </button>
+                <button type="button" className="oz-link" onClick={() => setNaming(null)}>
+                  Cancel
+                </button>
+              </form>
+            )}
+
+            {named?.id === run.id && (
+              <div className="rl-named" role="status">
+                {named.existing ? 'Already saved as' : 'Saved as'} “{named.name}”
               </div>
             )}
 
@@ -302,6 +362,8 @@ export function RunList({ page, param, assist }: Props) {
         /* Over the link's own hover colour: the pointer is on it when it appears */
         .oz-runs .oz-link.rl-danger, .oz-runs .oz-link.rl-danger:hover:not(:disabled) { border-color: var(--oz-danger); color: var(--oz-danger); }
         .oz-runs .rl-rename { display: flex; align-items: center; gap: 0.75rem; font-size: 0.8rem; }
+        .oz-runs .rl-naming { margin-top: 0.5rem; }
+        .oz-runs .rl-named { margin-top: 0.5rem; color: var(--oz-fg-dim); font-size: 0.8rem; line-height: 1.45; }
         .oz-runs .rl-input {
           flex: 1; min-width: 0; padding: 0.3rem 0.45rem; background: transparent; border: 1px solid var(--oz-rule-strong);
           color: var(--oz-fg); font: inherit; font-size: 0.875rem;
