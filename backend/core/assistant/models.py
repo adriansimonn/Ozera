@@ -105,16 +105,17 @@ TURN_DEAD_SECONDS = 120
 # How often a running turn looks for a Stop that reached another replica
 TURN_STOP_POLL_SECONDS = 5
 
-# The static prefix (the system prompt and the 48 tools), measured 2026-12-17: a real Sonnet 5.5
-# call's usage reports 48,984 tokens written for it (cache_creation's ephemeral_1h_input_tokens),
-# and the token-counting endpoint agrees (49,060 with a one-word message; the same on Haiku 5.5
-# and Opus 5.5). By the same count the prompt recorded as 44,018 tokens on 2026-11-27 is 47,250,
-# so that figure was low. PREFIX_CHARS is the prompt's size when it was measured (the system
+# The static prefix (the system prompt and the 48 tools), counted 2026-12-19 with the
+# token-counting endpoint: 49,426 with a one-word message on Sonnet 5.5, Haiku 5.5 and Opus 5.5,
+# which is 49,350 for the prefix (on 2026-12-17 the same count gave 49,060 where a real Sonnet
+# 5.5 call's usage reported 48,984 written for it, cache_creation's ephemeral_1h_input_tokens:
+# 76 fewer). By the same count the prompt recorded as 44,018 tokens on 2026-11-27 is 47,250, so
+# that figure was low. PREFIX_CHARS is the prompt's size when it was measured (the system
 # prompt's characters plus the tools' as compact JSON): tests/test_assistant_guide.py fails once
 # it has moved by more than PREFIX_DRIFT, which is when to measure again (a call's usage reports
 # it, and the token-counting endpoint is free).
-PREFIX_TOKENS = 48_984
-PREFIX_CHARS = 137_430
+PREFIX_TOKENS = 49_350
+PREFIX_CHARS = 138_570
 PREFIX_DRIFT = 0.03
 
 # Per-turn estimates for the model picker and the note on what a message costs: a turn takes
@@ -124,10 +125,10 @@ PREFIX_DRIFT = 0.03
 # generated), scaled to the prefix as it is now, not measured again on chats. Turns later in a
 # chat read more, and cost more. Priced call by call ("calls"): together a turn's calls pass
 # Haiku 5.5's long-prompt line, singly none does.
-TYPICAL_TURN_TOKENS = {"written": 3000, "read": 98_000, "output": 600, "calls": 2}
+TYPICAL_TURN_TOKENS = {"written": 3000, "read": 98_700, "output": 600, "calls": 2}
 # A first call's input bound: the static prefix (with a margin of about 2,000) and a short
 # message with its page state
-TYPICAL_FIRST_PROMPT_TOKENS = 51_000
+TYPICAL_FIRST_PROMPT_TOKENS = 51_400
 
 
 def model(model_id: str) -> AssistantModel:
