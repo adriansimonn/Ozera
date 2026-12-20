@@ -98,6 +98,7 @@ from services.credit_service import (
 from services.custom_models import ModelRef, list_custom_model_names, resolve_model
 from services.model_specs import BASE_MODEL_CONFIGS, ModelSpecs, model_specs
 from api.runs import parent_of
+from services.runs import inputs as run_inputs
 from services.runs import kinds as run_kinds
 from services.runs import store as run_store
 from services.runs import usage as run_usage
@@ -305,6 +306,25 @@ async def estimate_run(
     }
 
 
+async def own_dataset(db: Session, user_id: int, spec: ProbeDatasetSpec) -> ProbeDatasetSpec:
+    """
+    A request's dataset with a saved one (spec.saved) put in as the rows it is, under its name
+    and label names: from here on the run is one on uploaded rows, and is recorded as one.
+
+    Raises:
+        HTTPException: 400 when a built-in dataset or rows are given too; 404 for a saved dataset that isn't the user's
+    """
+    if spec.saved is None:
+        return spec
+    if spec.builtin_id is not None or spec.rows:
+        raise HTTPException(status_code=400, detail="Give one of a built-in dataset, a saved one or rows")
+    saved, rows = await run_inputs.load(db, user_id, "dataset", spec.saved)
+    return ProbeDatasetSpec(
+        rows=rows, name=saved["name"], label_names=saved["meta"].get("label_names"),
+        ood_rows=spec.ood_rows, ood_name=spec.ood_name, use_builtin_ood=spec.use_builtin_ood,
+    )
+
+
 def _dataset_rows(spec: ProbeDatasetSpec) -> tuple[list[dict], list[dict], dict]:
     """
     The rows to train and test on, the OOD rows, and a description of the dataset.
@@ -325,7 +345,7 @@ def _dataset_rows(spec: ProbeDatasetSpec) -> tuple[list[dict], list[dict], dict]
         rows = [row.model_dump() for row in spec.rows]
         name, label_names = spec.name or "Uploaded dataset", spec.label_names or ["0", "1"]
     else:
-        raise HTTPException(status_code=400, detail="Choose a built-in dataset or upload rows")
+        raise HTTPException(status_code=400, detail="Choose a built-in dataset, a saved one or upload rows")
 
     if spec.ood_rows:
         ood_rows = [row.model_dump() for row in spec.ood_rows]
@@ -382,6 +402,7 @@ async def train_probes_for(db: Session, current_user: User, body: TrainProbesReq
     model = resolve_model(db, current_user.id, body.model)
     _check_chat_template(body.model, body.chat_template)
     specs = await _model_specs(db, current_user.id, body.model)
+    body.dataset = await own_dataset(db, current_user.id, body.dataset)
     rows, ood_rows, dataset_info = _dataset_rows(body.dataset)
 
     texts = [row["text"] for row in rows]
@@ -792,6 +813,7 @@ async def ablate_probe_for(db: Session, current_user: User, body: AblateProbeReq
     parent = parent_of(db, current_user.id, body.parent_run_id, "probe_ablate", model_id)
     if not np.any(np.asarray(probe.weights)):
         raise HTTPException(status_code=400, detail="The probe's weights are all zeros")
+    body.dataset = await own_dataset(db, current_user.id, body.dataset)
     rows, _, dataset_info = _dataset_rows(body.dataset)
 
     texts = [row["text"] for row in rows]
@@ -1279,6 +1301,7 @@ async def sae_probe_for(db: Session, current_user: User, body: SaeProbeRequest) 
     info = _resolve_sae(db, current_user.id, model_id, specs, body.sae, probe.layer)
     if not np.any(np.asarray(probe.weights)):
         raise HTTPException(status_code=400, detail="The probe's weights are all zeros")
+    body.dataset = await own_dataset(db, current_user.id, body.dataset)
     rows, ood_rows, dataset_info = _dataset_rows(body.dataset)
 
     texts = [row["text"] for row in rows]

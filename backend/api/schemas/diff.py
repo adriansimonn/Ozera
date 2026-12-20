@@ -39,8 +39,9 @@ class SampleSummary(BaseModel):
 
 
 class TextSpec(BaseModel):
-    """What both models read: a built-in sample (its first n texts for a seed), or the user's own texts."""
+    """What both models read: a built-in sample (its first n texts for a seed), a saved text set, or the user's own texts."""
     sample: Optional[str] = Field(default=None, description="A built-in sample's ID")
+    saved: Optional[int] = Field(default=None, ge=1, description="A saved text set's ID (GET /inputs?kind=texts): its texts and name, without sending them")
     n: int = Field(default=DEFAULT_TEXTS, ge=MIN_TEXTS, le=MAX_TEXTS, description="Texts of a built-in sample")
     seed: int = Field(default=0, ge=0, le=2**31 - 1, description="Which texts of a built-in sample")
     texts: Optional[list[str]] = Field(default=None, max_length=MAX_TEXTS)

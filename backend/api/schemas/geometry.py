@@ -73,8 +73,9 @@ class CustomConcept(BaseModel):
 
 
 class ConceptSpec(BaseModel):
-    """A built-in concept or a custom one."""
+    """A built-in concept, a saved one or a custom one."""
     builtin_id: Optional[str] = None
+    saved: Optional[int] = Field(default=None, ge=1, description="A saved concept's ID (GET /inputs?kind=concept): the custom concept it is, without sending it")
     custom: Optional[CustomConcept] = None
 
 

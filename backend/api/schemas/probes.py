@@ -92,8 +92,9 @@ class ParsedDataset(BaseModel):
 
 
 class ProbeDatasetSpec(BaseModel):
-    """What to train on: a built-in dataset or uploaded rows, and optionally an OOD test set."""
+    """What to train on: a built-in dataset, a saved one or uploaded rows, and optionally an OOD test set."""
     builtin_id: Optional[str] = Field(default=None, description="A built-in dataset's ID")
+    saved: Optional[int] = Field(default=None, ge=1, description="A saved dataset's ID (GET /inputs?kind=dataset): its rows, name and label names, without sending them")
     rows: Optional[list[ProbeRow]] = Field(default=None, max_length=MAX_EXAMPLES)
     name: Optional[str] = Field(default=None, max_length=255)
     label_names: Optional[list[str]] = Field(default=None, min_length=2, max_length=2)

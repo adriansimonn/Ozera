@@ -89,6 +89,7 @@ from middleware.rate_limit import limiter
 from models.database import AtlasJob, TransactionType, User, UserExternalSAE
 from services import atlas_jobs, atlas_store
 from api.runs import parent_of
+from services.runs import inputs as run_inputs
 from services.runs import kinds as run_kinds
 from services.runs import store as run_store
 from services.credit_service import (
@@ -142,6 +143,24 @@ def _summary(concept: dict) -> dict:
     }
 
 
+async def own_concept(db: Session, user_id: int, spec: ConceptSpec) -> ConceptSpec:
+    """
+    A request's concept with a saved one (spec.saved) put in as the custom concept it is: from
+    here on the run is one on a concept of the user's own, and is recorded as one. The concept
+    keeps the name it was run under (it is part of what was saved), whatever the saved input
+    has been renamed to since.
+
+    Raises:
+        HTTPException: 400 when a built-in or custom concept is given too; 404 for a saved concept that isn't the user's
+    """
+    if spec.saved is None:
+        return spec
+    if spec.builtin_id is not None or spec.custom is not None:
+        raise HTTPException(status_code=400, detail="Give one of a built-in concept, a saved one or your own")
+    _, concept = await run_inputs.load(db, user_id, "concept", spec.saved)
+    return ConceptSpec(custom=concept)
+
+
 def _concept(spec: ConceptSpec) -> tuple[dict, Optional[str]]:
     """
     The validated concept a request names, and its built-in ID if it is one.
@@ -150,7 +169,7 @@ def _concept(spec: ConceptSpec) -> tuple[dict, Optional[str]]:
         HTTPException: 400/404 for a missing or unusable concept
     """
     if (spec.builtin_id is None) == (spec.custom is None):
-        raise HTTPException(status_code=400, detail="Choose a built-in concept or define one")
+        raise HTTPException(status_code=400, detail="Choose a built-in concept, a saved one or define one")
     if spec.builtin_id is not None:
         concept = builtin_concepts().get(spec.builtin_id)
         if concept is None:
@@ -211,6 +230,7 @@ async def estimate_run(
     """
     _check_chat_template(body.model, body.chat_template)
     specs = await _model_specs(db, current_user.id, body.model)
+    body.concept = await own_concept(db, current_user.id, body.concept)
     concept, _ = _concept(body.concept)
     tokens = _tokens(body.model, specs, concept, body.chat_template)
     seconds, cost = _estimate(body.model, specs, concept, tokens)
@@ -255,6 +275,7 @@ async def run_geometry_for(db: Session, current_user: User, body: GeometryRunReq
     model = resolve_model(db, current_user.id, body.model)
     _check_chat_template(body.model, body.chat_template)
     specs = await _model_specs(db, current_user.id, body.model)
+    body.concept = await own_concept(db, current_user.id, body.concept)
     concept, builtin_id = _concept(body.concept)
     num_examples = len(concept_texts(concept))
 
@@ -427,6 +448,7 @@ async def estimate_steer(
     """Estimate a steering run's cost before running it."""
     _check_chat_template(body.model, body.chat_template)
     specs = await _model_specs(db, current_user.id, body.model)
+    body.concept = await own_concept(db, current_user.id, body.concept)
     concept, _ = _concept(body.concept)
     eval_template = _check_steer(body, concept, specs)
     concept_tokens, passes, eval_tokens = _steer_tokens(body.model, specs, concept, body, eval_template)
@@ -472,6 +494,7 @@ async def steer_for(db: Session, current_user: User, body: SteerRequest) -> dict
     model = resolve_model(db, current_user.id, body.model)
     _check_chat_template(body.model, body.chat_template)
     specs = await _model_specs(db, current_user.id, body.model)
+    body.concept = await own_concept(db, current_user.id, body.concept)
     concept, _ = _concept(body.concept)
     eval_template = _check_steer(body, concept, specs)
     parent = parent_of(db, current_user.id, body.parent_run_id, "geometry_steer", body.model)
@@ -565,6 +588,7 @@ async def estimate_sae(
     """Estimate an SAE run's cost before running it."""
     _check_chat_template(body.model, body.chat_template)
     specs = await _model_specs(db, current_user.id, body.model)
+    body.concept = await own_concept(db, current_user.id, body.concept)
     concept, _ = _concept(body.concept)
     info = _resolve_sae(db, current_user.id, body.model, specs, body.sae, None)
     tokens = _tokens(body.model, specs, concept, body.chat_template)
@@ -613,6 +637,7 @@ async def sae_geometry_for(db: Session, current_user: User, body: GeometrySaeReq
     model = resolve_model(db, current_user.id, body.model)
     _check_chat_template(body.model, body.chat_template)
     specs = await _model_specs(db, current_user.id, body.model)
+    body.concept = await own_concept(db, current_user.id, body.concept)
     concept, _ = _concept(body.concept)
     info = _resolve_sae(db, current_user.id, body.model, specs, body.sae, None)
     parent = parent_of(db, current_user.id, body.parent_run_id, "geometry_sae", body.model)

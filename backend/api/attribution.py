@@ -54,6 +54,7 @@ from models.database import TransactionType, User
 from services import tokenization
 from api.runs import parent_of
 from services.runs import kinds as run_kinds
+from services.runs import inputs as run_inputs
 from services.runs import store as run_store
 from services.credit_service import (
     InsufficientBalanceError,
@@ -140,6 +141,22 @@ async def list_models(
 
 # Pairs
 
+async def own_pairs(db: Session, user_id: int, pairs: PairSpec) -> PairSpec:
+    """
+    A request's pairs with a saved pair set (pairs.saved) put in as the rows it is, under its
+    name: from here on the run is one on uploaded pairs, and is recorded as one.
+
+    Raises:
+        HTTPException: 400 when a built-in task or rows are given too; 404 for a saved pair set that isn't the user's
+    """
+    if pairs.saved is None:
+        return pairs
+    if pairs.task is not None or pairs.rows:
+        raise HTTPException(status_code=400, detail="Give one of a built-in task, a saved pair set or rows")
+    saved, rows = await run_inputs.load(db, user_id, "pairs", pairs.saved)
+    return PairSpec(rows=rows, name=saved["name"])
+
+
 def _worker_spec(pairs: PairSpec) -> tuple[dict, str]:
     """
     A request's pairs as the workers take them ({"rows": [...]} or {"induction": {...}}), and
@@ -159,7 +176,7 @@ def _worker_spec(pairs: PairSpec) -> tuple[dict, str]:
                 return {"induction": {"n": pairs.n, "seed": pairs.seed}}, task["name"]
             return {"rows": build_pairs(pairs.task, pairs.n, pairs.seed)}, task["name"]
         if not pairs.rows:
-            raise HTTPException(status_code=400, detail="Choose a built-in task or upload pairs")
+            raise HTTPException(status_code=400, detail="Choose a built-in task, a saved pair set or upload pairs")
         return {"rows": normalize_rows([row.model_dump() for row in pairs.rows])}, pairs.name or "Uploaded pairs"
     except AttributionInputError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -258,6 +275,7 @@ async def estimate_for(db: Session, current_user: User, body: EstimateRequest) -
     """POST /attribution/estimate as the user (also the assistant's quotes). Raises HTTPException as the route does."""
     resolve_model(db, current_user.id, body.model)
     specs = await _model_specs(db, current_user.id, body.model)
+    body.pairs = await own_pairs(db, current_user.id, body.pairs)
     spec, _ = _worker_spec(body.pairs)
     await tokenization.ensure(body.model)
     sizes = _sizes(body.model, specs, spec)
@@ -321,6 +339,7 @@ async def run_sweep_for(db: Session, current_user: User, body: SweepRequest) -> 
     """POST /attribution/run as the user (also the assistant's run_attribution). Raises HTTPException as the route does."""
     model = resolve_model(db, current_user.id, body.model)
     specs = await _model_specs(db, current_user.id, body.model)
+    body.pairs = await own_pairs(db, current_user.id, body.pairs)
     spec, name = _worker_spec(body.pairs)
     await tokenization.ensure(body.model)
     _check_run(db, current_user.id, body.model, _seconds("sweep", body.model, specs, _sizes(body.model, specs, spec)))
@@ -382,6 +401,7 @@ async def verify_for(db: Session, current_user: User, body: VerifyRequest) -> di
     """POST /attribution/verify as the user (also the assistant's verify_attribution). Raises HTTPException as the route does."""
     model = resolve_model(db, current_user.id, body.model)
     specs = await _model_specs(db, current_user.id, body.model)
+    body.pairs = await own_pairs(db, current_user.id, body.pairs)
     spec, _ = _worker_spec(body.pairs)
     _check_shape(specs, [cell.layer for cell in body.cells], [cell.head for cell in body.cells])
     parent = parent_of(db, current_user.id, body.parent_run_id, "attribution_verify", body.model)
@@ -451,6 +471,7 @@ async def ablate_for(db: Session, current_user: User, body: AblateRequest) -> di
     """POST /attribution/ablate as the user (also the assistant's ablate_components). Raises HTTPException as the route does."""
     model = resolve_model(db, current_user.id, body.model)
     specs = await _model_specs(db, current_user.id, body.model)
+    body.pairs = await own_pairs(db, current_user.id, body.pairs)
     spec, _ = _worker_spec(body.pairs)
     _check_shape(specs, [c.layer for c in body.components], [c.head for c in body.components])
     if any(c.kind == "head" and c.head is None for c in body.components):

@@ -34,8 +34,9 @@ class PairRow(BaseModel):
 
 
 class PairSpec(BaseModel):
-    """What a run reads: a built-in task (its first n pairs for a seed), or the user's own rows."""
+    """What a run reads: a built-in task (its first n pairs for a seed), a saved pair set, or the user's own rows."""
     task: Optional[str] = Field(default=None, description="A built-in task's ID")
+    saved: Optional[int] = Field(default=None, ge=1, description="A saved pair set's ID (GET /inputs?kind=pairs): its rows and name, without sending them")
     n: int = Field(default=DEFAULT_PAIRS, ge=1, le=MAX_PAIRS, description="Pairs of a built-in task")
     seed: int = Field(default=0, ge=0, le=2**31 - 1, description="Which pairs of a built-in task")
     rows: Optional[list[PairRow]] = Field(default=None, max_length=MAX_PAIRS)

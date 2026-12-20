@@ -58,6 +58,7 @@ from services.credit_service import (
 )
 from services.custom_models import ModelRef, list_custom_model_names, resolve_model
 from services.model_specs import BASE_MODEL_CONFIGS, ModelSpecs, model_specs
+from services.runs import inputs as run_inputs
 from services.runs import kinds as run_kinds
 from services.runs import store as run_store
 
@@ -216,6 +217,22 @@ async def list_samples():
     return [sample_summary(sample) for sample in builtin_samples().values()]
 
 
+async def own_texts(db: Session, user_id: int, spec: TextSpec) -> TextSpec:
+    """
+    A request's texts with a saved text set (spec.saved) put in as the texts it is, under its
+    name: from here on the run is one on the user's own texts, and is recorded as one.
+
+    Raises:
+        HTTPException: 400 when a built-in sample or texts are given too; 404 for a saved text set that isn't the user's
+    """
+    if spec.saved is None:
+        return spec
+    if spec.sample is not None or spec.texts:
+        raise HTTPException(status_code=400, detail="Give one of a built-in sample, a saved text set or texts")
+    saved, texts = await run_inputs.load(db, user_id, "texts", spec.saved)
+    return TextSpec(texts=texts, name=saved["name"])
+
+
 def _texts(spec: TextSpec) -> tuple[list[str], str]:
     """
     A request's texts, and the set's name.
@@ -340,6 +357,7 @@ async def estimate_for(db: Session, current_user: User, body: EstimateRequest) -
     else:
         if body.texts is None:
             raise HTTPException(status_code=400, detail="Choose a built-in sample or give texts")
+        body.texts = await own_texts(db, current_user.id, body.texts)
         texts, _ = _texts(body.texts)
         tokens, checked = _text_tokens(pair, texts, body.chat_template)
         num_texts = len(texts)
@@ -411,6 +429,7 @@ async def run_layers_for(db: Session, current_user: User, body: LayersRequest) -
     """POST /diff/layers as the user (also the assistant's diff_layers). Raises HTTPException as the route does."""
     pair = await resolve_pair(db, current_user, body.base, body.other)
     _check_template(pair, body.chat_template)
+    body.texts = await own_texts(db, current_user.id, body.texts)
     texts, name = _texts(body.texts)
     tokens, _ = _text_tokens(pair, texts, body.chat_template)
     _check_run(db, current_user.id, pair, _layers_seconds(pair, len(texts), tokens))
@@ -468,6 +487,7 @@ async def run_directions_for(db: Session, current_user: User, body: DirectionsRe
     _check_template(pair, body.chat_template)
     if body.layer > pair.specs.layers:
         raise HTTPException(status_code=400, detail=f"{pair.base} has residual stream positions 0-{pair.specs.layers}")
+    body.texts = await own_texts(db, current_user.id, body.texts)
     texts, name = _texts(body.texts)
     tokens, _ = _text_tokens(pair, texts, body.chat_template)
     _check_run(db, current_user.id, pair, _directions_seconds(pair, len(texts), tokens))
