@@ -978,7 +978,7 @@ async def get_balance(db: Session, user: User, ctx: ToolContext, args: dict) -> 
         "storage": storage_mb(*usage.used_and_limit(db, user.id)),
         "note": "available_usd is what runs and messages can spend; reserved_usd is held by running jobs. Free messages are "
                 "the assistant's on Claude Haiku 5.5 only. Credits are bought on the Settings page ($5 to $500 a purchase); "
-                "get_transactions reads what was spent on what. storage: what the account's saved runs, saved probes, chats, "
+                "get_transactions reads what was spent on what. storage: what the account's saved runs, saved inputs, saved probes, chats, "
                 "custom model, dataset and uploaded SAE count for against its limit (Settings → Storage lists them)",
     })
 

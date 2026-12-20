@@ -18,7 +18,7 @@ interface DeletionStatus {
   balance_usd: number
 }
 
-const GOES = ['Runs, saved or not', 'Chats, saved probes, hypotheses', 'Custom model, dataset, uploaded SAE', 'Your sign-in']
+const GOES = ['Runs, saved or not', 'Saved inputs, chats, saved probes, hypotheses', 'Custom model, dataset, uploaded SAE', 'Your sign-in']
 const STAYS = ['Record of payments and charges', 'Shared atlases and explanations, with no author']
 
 export function DeleteAccount({ email }: { email: string }) {
