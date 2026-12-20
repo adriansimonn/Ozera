@@ -291,7 +291,12 @@ def test_deleting_an_account_leaves_nothing_of_it_but_the_ledger_and_everything_
         runs = _every_kind(world)
         # One saved, so a pinned tree goes too; the rest are recent
         assert world.client.patch(f"/runs/{runs['sweep']}", json={"saved": True}).status_code == 200
-        made[user_id] = {"runs": runs, **_fill(world, user_id)}
+        # Saved inputs: the rows that sweep uses, and a concept whose run is gone, kept by its name alone
+        rows = world.client.post("/inputs", json={"run_id": runs["sweep"], "name": "My rows"})
+        lone = _run(world, "geometry")[1]["run_id"]
+        concept = world.client.post("/inputs", json={"run_id": lone, "name": "My concept"})
+        assert rows.status_code == 200 and concept.status_code == 200 and world.client.delete(f"/runs/{lone}").status_code == 200
+        made[user_id] = {"runs": runs, "inputs": [rows.json()["id"], concept.json()["id"]], **_fill(world, user_id)}
     # A run that wasn't kept lives in this process's memory
     cache.put(cache.Entry(first, "sweep-unkept00", "sweep", None, {"x": 1}, {}, {}, kept=False, size=10))
     world.saes.put(f"external/{SHARED_SAE}/model.safetensors", b"shared")
@@ -306,6 +311,14 @@ def test_deleting_an_account_leaves_nothing_of_it_but_the_ledger_and_everything_
         "balance": world.db.query(CreditBalance).filter(CreditBalance.user_id == first).one().balance_usd,
     }
     assert _keys(world, first) and all(n > 0 for n in _rows(world, first).values()), "the account holds a row in every table, and objects"
+    from models.database import RunBlob
+
+    def named(user_id: int) -> list[int]:
+        world.db.expire_all()
+        return sorted(i for (i,) in world.db.query(RunBlob.id).filter(RunBlob.user_id == user_id, RunBlob.name.isnot(None)))
+
+    assert named(first) == sorted(made[first]["inputs"]) and named(second) == sorted(made[second]["inputs"])
+    assert sum("/in/" in key for key in _keys(world, first)) >= 2, "each saved input is an object under the account's prefix"
     email = _email(world, first)
     supabase_id = _user(world, first).supabase_user_id
 
@@ -337,6 +350,7 @@ def test_deleting_an_account_leaves_nothing_of_it_but_the_ledger_and_everything_
     assert {name for name, n in _rows(world, first).items() if n} == LEDGER
     assert world.db.query(Run).filter(Run.user_id == first).count() == 0
     assert world.db.query(RunInputRef).filter(RunInputRef.run_id.in_(list(made[first]["runs"].values()))).count() == 0
+    assert world.db.query(RunBlob).filter(RunBlob.user_id == first).count() == 0, "saved inputs go too, the one no run referred to included"
     from models.database import AssistantMessage
 
     assert world.db.query(AssistantMessage).filter(AssistantMessage.chat_id == made[first]["chat"]).count() == 0
@@ -368,6 +382,10 @@ def test_deleting_an_account_leaves_nothing_of_it_but_the_ledger_and_everything_
 
     # The other account: every row, object and file as it was, and still read
     assert _rows(world, second) == before["rows"] and _keys(world, second) == before["keys"]
+    assert named(second) == sorted(made[second]["inputs"])
+    _as(world, second)
+    assert [i["name"] for i in world.client.get("/inputs").json()["inputs"]] == ["My concept", "My rows"]
+    assert all(world.client.get(f"/inputs/{i}").json()["content"] for i in made[second]["inputs"]), "and still read"
     assert {p: d for p, d in world.models.files.items() if not p.startswith(f"{first}/")} == {p: d for p, d in before["models"].items() if not p.startswith(f"{first}/")}
     assert {p: d for p, d in world.datasets.files.items() if not p.startswith(f"{first}/")} == {p: d for p, d in before["datasets"].items() if not p.startswith(f"{first}/")}
     mine = (f"external/upload__u{first}-", f"circuits/graphs/{_job_id(first)}/")
