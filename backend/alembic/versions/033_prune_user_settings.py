@@ -15,8 +15,8 @@ reads the rows whole, and accepts any key back.
 
 Safe to run again. The downgrade is a no-op: what was stripped isn't kept, and nothing reads it.
 
-Revision ID: 032
-Revises: 031
+Revision ID: 033
+Revises: 032
 Create Date: 2026-12-18 00:00:00.000000
 
 """
@@ -24,8 +24,8 @@ from alembic import op
 
 
 # revision identifiers, used by Alembic.
-revision = '032'
-down_revision = '031'
+revision = '033'
+down_revision = '032'
 branch_labels = None
 depends_on = None
 

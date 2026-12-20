@@ -54,11 +54,19 @@ class User(Base):
     last_seen_at = Column(DateTime, nullable=True)
     # Storage granted on top of what the user's purchases give (services/runs/usage.py)
     storage_bonus_bytes = Column(BigInteger, nullable=False, default=0, server_default="0")
+    # Account deletion (services/account.py). deletion_requested_at: the user deleted their
+    # account; from then on the row is a tombstone (inactive, its email replaced) that no
+    # request signs in to. deleted_at: the sweeper has removed the login, the stored objects,
+    # the volume folders and the private rows. The row itself stays, under the ledger.
+    deletion_requested_at = Column(DateTime, nullable=True)
+    deleted_at = Column(DateTime, nullable=True)
 
     # Relationships. Runs have none on purpose: a run owns objects outside the database, so its
     # rows go only through services/runs/store.py, never a cascade. The balance and the
     # transactions don't go with the user either: they are the ledger, and deleting a user who
-    # has them fails (their user_id can't be null, and the database's keys have no ON DELETE)
+    # has them fails (their user_id can't be null, and the database's keys have no ON DELETE).
+    # Atlas jobs, autointerp jobs and generation tests don't cascade: what they made is shared,
+    # and they stay with no author when an account is deleted.
     credit_balance = relationship(
         "CreditBalance", back_populates="user", uselist=False
     )
@@ -77,21 +85,15 @@ class User(Base):
     probes = relationship(
         "Probe", back_populates="user", cascade="all, delete-orphan"
     )
-    atlas_jobs = relationship(
-        "AtlasJob", back_populates="user", cascade="all, delete-orphan"
-    )
+    atlas_jobs = relationship("AtlasJob", back_populates="user")
     circuit_jobs = relationship(
         "CircuitJob", back_populates="user", cascade="all, delete-orphan"
     )
-    autointerp_jobs = relationship(
-        "AutointerpJob", back_populates="user", cascade="all, delete-orphan"
-    )
+    autointerp_jobs = relationship("AutointerpJob", back_populates="user")
     feature_hypotheses = relationship(
         "FeatureHypothesis", back_populates="user", cascade="all, delete-orphan"
     )
-    generation_tests = relationship(
-        "GenerationTest", back_populates="user", cascade="all, delete-orphan"
-    )
+    generation_tests = relationship("GenerationTest", back_populates="user")
     assistant_chats = relationship(
         "AssistantChat", back_populates="user", cascade="all, delete-orphan"
     )
@@ -378,7 +380,8 @@ class AtlasJob(Base):
     __tablename__ = "atlas_jobs"
 
     job_id = Column(String(50), primary_key=True)
-    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    # Who submitted (and paid for) it; None once that account is deleted
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
     model_id = Column(String(255), nullable=False)
     sae = Column(JSON, nullable=False)  # The SAE reference (core.probes.sae.sae_directory)
     sae_name = Column(String(500), nullable=False)
@@ -515,7 +518,8 @@ class AutointerpJob(Base):
     __tablename__ = "autointerp_jobs"
 
     job_id = Column(String(50), primary_key=True)
-    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    # Who submitted (and paid for) it; None once that account is deleted
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
     model_id = Column(String(255), nullable=False)
     sae = Column(JSON, nullable=False)
     sae_name = Column(String(500), nullable=False)
@@ -607,7 +611,8 @@ class GenerationTest(Base):
     __table_args__ = (Index("ix_generation_tests_atlas_feature", "atlas_key", "feature"),)
 
     id = Column(Integer, primary_key=True)
-    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)  # Who ran (and paid for) it
+    # Who ran (and paid for) it; None once that account is deleted (a shared explanation's test stays)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
     atlas_key = Column(String(800), nullable=False)
     sae_key = Column(String(800), nullable=False)
     model_id = Column(String(255), nullable=False)

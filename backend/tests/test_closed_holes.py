@@ -106,7 +106,7 @@ def test_what_a_row_held_from_before_is_neither_read_nor_written_back(app):
     assert app.client.get("/settings").json() == {
         "credits": {"low_balance_alert": 5.0, "show_balance_in_navbar": False}, "ui": {"background": "system", "default_page": "/generate"},
     }
-    assert _stored(app) == old, "reading changes nothing: migration 032 strips the rows"
+    assert _stored(app) == old, "reading changes nothing: migration 033 strips the rows"
     saved = app.client.patch("/settings", json={"settings": {"ui": {"default_page": "/diff"}}})
     assert saved.json()["ui"] == {"background": "system", "default_page": "/diff"}
     assert _stored(app) == {"credits": {"show_balance_in_navbar": False}, "ui": {"default_page": "/diff"}}
