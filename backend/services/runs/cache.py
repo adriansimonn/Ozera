@@ -123,6 +123,13 @@ def drop(user_id: int, public_id: str) -> None:
         _drop((user_id, public_id))
 
 
+def drop_user(user_id: int) -> None:
+    """Forget every run of a user, the ones that are only here included (their account is being deleted)."""
+    with _lock:
+        for key in [k for k in _entries if k[0] == user_id]:
+            _drop(key)
+
+
 def clear() -> None:
     """Forget everything (tests)."""
     global _bytes

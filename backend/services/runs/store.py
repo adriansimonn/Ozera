@@ -105,8 +105,18 @@ class Parent:
 
 # Keys and encoding
 
+def user_prefix(user_id: int) -> str:
+    """
+    Where everything a user has in the store is kept. It ends at a separator, so user 1's
+    prefix is never the start of user 10's keys.
+    """
+    if type(user_id) is not int or user_id <= 0:
+        raise ValueError(f"Not a user ID: {user_id!r}")
+    return f"u/{user_id}/"
+
+
 def run_prefix(user_id: int, run_id: str) -> str:
-    return f"u/{user_id}/r/{run_id}/"
+    return f"{user_prefix(user_id)}r/{run_id}/"
 
 
 def _result_key(user_id: int, run_id: str) -> str:
@@ -116,7 +126,7 @@ def _result_key(user_id: int, run_id: str) -> str:
 def _input_key(user_id: int, sha256: str) -> str:
     # A suffix per stored copy: a blob deleted with its last reference and one uploaded again at
     # the same moment then never share a key, so the delete can't take the new copy
-    return f"u/{user_id}/in/{sha256}-{secrets.token_hex(4)}.json.gz"
+    return f"{user_prefix(user_id)}in/{sha256}-{secrets.token_hex(4)}.json.gz"
 
 
 def _dump(value: Any) -> bytes:
@@ -953,6 +963,87 @@ async def delete(db: Session, user_id: int, public_ids: Optional[list[str]] = No
             logger.exception("Couldn't finish deleting run %s; it will be finished later", run_id)
             db.rollback()
     return deleted
+
+
+def _drop_rows_elsewhere(db: Session, user_id: int, here: str) -> int:
+    """
+    Delete the rows of a user's runs whose parts are in another store than this backend's
+    (their objects can't be reached from here), follow-ups before the runs they follow. A run
+    that a run in this store still follows waits for it. Returns how many rows went.
+    """
+    remaining = {
+        run_id
+        for (run_id,) in db.query(Run.id).filter(Run.user_id == user_id, Run.store.isnot(None), Run.store != here, Run.status != "pending")
+    }
+    dropped = 0
+    while remaining:
+        followed = {parent for (parent,) in db.query(Run.parent_id).filter(Run.parent_id.in_(remaining))}
+        leaves = list(remaining - followed)
+        if not leaves:
+            break
+        db.query(RunInputRef).filter(RunInputRef.run_id.in_(leaves)).delete(synchronize_session=False)
+        db.query(Run).filter(Run.id.in_(leaves), Run.user_id == user_id).delete(synchronize_session=False)
+        db.commit()
+        for run_id in leaves:
+            logger.warning("Run %s of user %s is in another store than this backend's: its row is deleted, its objects aren't", run_id, user_id)
+        dropped += len(leaves)
+        remaining -= set(leaves)
+    _end_read(db)
+    return dropped
+
+
+async def delete_everything(db: Session, user_id: int) -> dict:
+    """
+    Remove everything a user has in the store, for the deletion of their account
+    (services/account.py): every run, saved or not, with its record; every input blob; and
+    whatever else is under the user's prefix (parts no row names). Mark, objects, then rows, as
+    every deletion here. Safe to repeat.
+
+    A generation still in flight (pending) is not touched: it is left for its stream or the
+    sweeper to settle, and counted in what is returned. A run whose parts are in another store
+    than this backend's (kept by a development backend on this database) loses its row here;
+    its objects are out of this backend's reach and are counted, not removed.
+
+    Returns {"runs", "objects", "pending", "elsewhere"}: runs and objects removed, generations
+    still in flight, and runs whose objects are in a store this backend can't reach.
+
+    Raises whatever the store raises: nothing is reported gone that wasn't removed.
+    """
+    prefix = user_prefix(user_id)
+    store = get_blobstore()
+    removed, elsewhere = 0, 0
+    # Twice: what a request still in flight wrote during the first pass goes on the second, and
+    # so does a run in another store that a run in this one followed
+    for _ in range(2):
+        elsewhere += _drop_rows_elsewhere(db, user_id, store.name)
+        tree = [
+            run_id
+            for (run_id,) in db.query(Run.id)
+            .filter(Run.user_id == user_id, Run.status.in_(REMOVABLE + ("deleting",)), or_(Run.store.is_(None), Run.store == store.name))
+            .order_by(Run.parent_id.is_(None), Run.created_at.desc())
+        ]
+        _end_read(db)
+        for run_id in tree:
+            _mark(db, run_id, "deleting", REMOVABLE)
+        for run_id in tree:
+            removed += bool(await finish(db, run_id))
+    cache.drop_user(user_id)
+
+    await collect_blobs(db, user_id)
+    pending = db.query(Run).filter(Run.user_id == user_id, Run.status == "pending").count()
+    left = db.query(Run).filter(Run.user_id == user_id, Run.status != "pending").count()
+    _end_read(db)
+    if left:
+        raise RuntimeError(f"{left} runs of user {user_id} couldn't be removed")
+    objects = 0
+    if not pending:
+        # What no row names: parts of a run that was never registered, blobs whose row is gone
+        keys = [blob.key for blob in await store.list(prefix)]
+        if any(not key.startswith(prefix) for key in keys):
+            raise RuntimeError(f"The store listed keys outside {prefix}")
+        await store.delete(keys)
+        objects = len(keys)
+    return {"runs": removed, "objects": objects, "pending": pending, "elsewhere": elsewhere}
 
 
 async def expire(db: Session, now: Optional[datetime] = None, batch: int = 200) -> int:

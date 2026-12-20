@@ -12,6 +12,7 @@ repeat (its steps are conditional updates), so a lease that runs out mid-task co
 | recount | daily | Sets each user's storage counters from their rows |
 | audit | weekly | Compares the blob store's objects with the rows |
 | collect | weekly | Reports the volumes' folders that no row refers to, and removes them where told to (services/volume_collection.py) |
+| accounts | 10 min | Removes what deleted accounts left: the login, stored runs, volume folders, private rows (services/account.py) |
 
 Every task but `jobs` is storage work: it settles, removes or judges what the database's rows
 hold in the blob store or on the volumes, so only a backend whose store is that database's own runs it
@@ -35,7 +36,7 @@ from sqlalchemy import or_
 from sqlalchemy.exc import IntegrityError
 
 from db import SessionLocal
-from models.database import MaintenanceTask, Run, RunBlob, StorageUsage, TransactionType
+from models.database import MaintenanceTask, Run, RunBlob, StorageUsage, TransactionType, User
 from core.runs import codec
 from services import blobstore
 from services.blobstore import get_blobstore
@@ -318,6 +319,8 @@ async def recount() -> int:
     db = SessionLocal()
     try:
         users = {u for (u,) in db.query(StorageUsage.user_id)} | {u for (u,) in db.query(Run.user_id).distinct()}
+        # A deleted account's counters go with it: recounting one would write its row back
+        users -= {u for (u,) in db.query(User.id).filter(User.deletion_requested_at.isnot(None))}
         db.commit()
         off = 0
         for user_id in sorted(users):
@@ -411,6 +414,13 @@ async def collect() -> dict:
     return await volume_collection.collect()
 
 
+async def delete_accounts() -> dict:
+    """Remove what deleted accounts left (services/account.py). Raises when a step failed for one, so the task's row shows it."""
+    from services import account
+
+    return await account.sweep()
+
+
 TASKS = (
     Task("recover", every=60, lease=120, delay=5, run=recover),
     Task("finish", every=300, lease=600, delay=30, run=finish_removals),
@@ -419,6 +429,7 @@ TASKS = (
     Task("recount", every=86400, lease=3600, delay=180, run=recount),
     Task("audit", every=7 * 86400, lease=3600, delay=600, run=audit),
     Task("collect", every=7 * 86400, lease=3600, delay=900, run=collect),
+    Task("accounts", every=600, lease=1800, delay=90, run=delete_accounts),
 )
 
 

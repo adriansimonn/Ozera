@@ -29,7 +29,7 @@ from typing import Optional
 from sqlalchemy.orm import Session
 
 from core.circuits.store import graph_directory, graph_path
-from models.database import CircuitJob, Run
+from models.database import CircuitJob, Run, User
 from services import atlas_store, blobstore
 from services.custom_models import ModelRef
 from services.runs import kinds, store
@@ -105,6 +105,11 @@ async def move(db: Session, job_id: str) -> Optional[str]:
             return where(db, job)
         if not blobstore.authoritative():
             # Not this backend's to move: its store isn't the one the database's runs are in
+            located = where(db, job)
+            db.rollback()
+            return located
+        if db.query(User.deletion_requested_at).filter(User.id == job.user_id).scalar() is not None:
+            # Its account is being deleted: the graph is removed where it is (services/account.py), not made a run
             located = where(db, job)
             db.rollback()
             return located

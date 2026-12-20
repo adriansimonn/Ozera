@@ -73,7 +73,8 @@ from middleware.rate_limit import limiter, rate_limit_exceeded_handler
 from models.database import TransactionType, User
 from core.tokenizer import get_tokenizer
 from db import get_db, SessionLocal
-from api.error_utils import safe_detail
+from api.account import router as account_router
+from api.error_utils import CodedError, safe_detail
 
 _app_env = os.getenv("APP_ENV", "development")
 
@@ -129,6 +130,14 @@ async def model_changed_handler(request: Request, exc: ModelChanged):
 
 
 app.add_exception_handler(ModelChanged, model_changed_handler)
+
+
+async def coded_error_handler(request: Request, exc: CodedError):
+    """A refusal the frontend tells apart by `code`: `detail` stays a string, with `code` and what goes with it beside it."""
+    return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail, "code": exc.code, **exc.extra})
+
+
+app.add_exception_handler(CodedError, coded_error_handler)
 
 # CORS middleware for frontend
 _cors_origins = [
@@ -200,6 +209,7 @@ app.include_router(autointerp_router)
 app.include_router(settings_router)
 app.include_router(assistant_router)
 app.include_router(runs_router)
+app.include_router(account_router)
 
 
 class GenerateRequest(BaseModel):

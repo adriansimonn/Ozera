@@ -13,6 +13,7 @@ from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.orm import Session
 
+from api.error_utils import CodedError
 from db import get_db
 from models.database import CreditBalance, User
 from services.supabase_auth import verify_supabase_token
@@ -49,6 +50,13 @@ def _seen(db: Session, user: User) -> None:
         logger.exception("Couldn't note when user %s was last seen", user.id)
 
 
+class AccountDeleted(CodedError):
+    """The token is a deleted account's: the frontend signs out on its code."""
+
+    def __init__(self):
+        super().__init__(status.HTTP_403_FORBIDDEN, "ACCOUNT_DELETED", "This account was deleted")
+
+
 def _get_or_create_user(db: Session, supabase_user_id: str, email: str, full_name: Optional[str] = None) -> User:
     """
     Look up or create a local User for the given Supabase identity.
@@ -57,6 +65,12 @@ def _get_or_create_user(db: Session, supabase_user_id: str, email: str, full_nam
       1. Match by supabase_user_id (returning user)
       2. Match by email (pre-migration user) → link supabase_user_id
       3. Create new user + CreditBalance
+
+    A deleted account (services/account.py) keeps its Supabase ID on its tombstone, so a token
+    of its login always stops at step 1 and is refused by the caller: it never reaches step 3
+    and makes a new account. Step 2 never relinks a tombstone (its email is replaced by one no
+    login has, and the query leaves deleted accounts out), so a new login with the same email
+    falls through to step 3 and gets a new, empty account.
     """
     # 1. Existing linked user
     user = db.query(User).filter(User.supabase_user_id == supabase_user_id).first()
@@ -64,7 +78,7 @@ def _get_or_create_user(db: Session, supabase_user_id: str, email: str, full_nam
         return user
 
     # 2. Pre-migration user matched by email — link their account
-    user = db.query(User).filter(User.email == email).first()
+    user = db.query(User).filter(User.email == email, User.deletion_requested_at.is_(None)).first()
     if user is not None:
         user.supabase_user_id = supabase_user_id
         db.commit()
@@ -102,7 +116,8 @@ def get_current_user(
     Records the user on request.state, where the rate limiter reads it (see
     middleware.rate_limit).
 
-    Raises 401 if token is invalid, 403 if user is inactive.
+    Raises 401 if token is invalid, 403 if user is inactive (with the code ACCOUNT_DELETED
+    when the account was deleted).
     """
     payload = verify_supabase_token(credentials.credentials)
 
@@ -130,6 +145,8 @@ def get_current_user(
         full_name=payload.get("user_metadata", {}).get("full_name"),
     )
 
+    if user.deletion_requested_at is not None:
+        raise AccountDeleted()
     if not user.is_active:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
