@@ -5,7 +5,7 @@
  */
 import { create } from 'zustand';
 import { supabase } from '../lib/supabase';
-import { apiClient } from '../api/axios';
+import { accountDeleted, apiClient } from '../api/axios';
 import { useSettingsStore } from './settingsStore';
 
 export interface User {
@@ -93,6 +93,7 @@ export const useAuthStore = create<AuthState>()((set, get) => ({
       await useSettingsStore.getState().fetchSettings(); // the landing page comes from them
     } catch (error: any) {
       set({ isLoading: false });
+      if (accountDeleted(error)) throw new Error('This account was deleted');
       throw new Error(error.message || 'Login failed. Please check your credentials.');
     }
   },

@@ -25,11 +25,16 @@ apiClient.interceptors.request.use(
   (error) => Promise.reject(error),
 );
 
-// Response interceptor — sign out on 401
+/** Whether a response says the token is a deleted account's (the backend's ACCOUNT_DELETED). */
+export function accountDeleted(error: any): boolean {
+  return error?.response?.status === 403 && error.response.data?.code === 'ACCOUNT_DELETED';
+}
+
+// Response interceptor — sign out on 401, and when the account was deleted
 apiClient.interceptors.response.use(
   (response) => response,
   (error) => {
-    if (error.response?.status === 401) {
+    if (error.response?.status === 401 || accountDeleted(error)) {
       supabase.auth.signOut();
     }
     return Promise.reject(error);

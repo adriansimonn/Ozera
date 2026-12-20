@@ -21,6 +21,7 @@ import { Dropdown } from '../components/common/Dropdown'
 import { Spinner } from '../components/common/Spinner'
 import { TransactionHistory } from '../components/payments/TransactionHistory'
 import { StoredRuns } from '../components/runs/StoredRuns'
+import { DeleteAccount } from '../components/account/DeleteAccount'
 import { useAssistantPage } from '../hooks/useAssistantPage'
 import { settingsBridge, type SettingsTab } from '../components/assistant/pages/settings'
 
@@ -326,6 +327,14 @@ export default function SettingsPage() {
                   {passwordStatus === 'saved' && <Check />}
                   Update Password
                 </button>
+              </div>
+            </div>
+
+            {/* Delete the account */}
+            <div className="st-row">
+              <span className="st-name">Delete account</span>
+              <div className="st-control">
+                <DeleteAccount email={user.email} />
               </div>
             </div>
           </div>
