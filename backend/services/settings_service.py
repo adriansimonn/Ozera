@@ -2,7 +2,7 @@
 User settings service with default merging.
 
 Only the keys of the closed schema (api/schemas/settings.py) are read or kept: a row can still
-hold others from when any dict was accepted, until migration 033 strips them.
+hold others from when any dict was accepted, until migration 034 strips them.
 """
 import copy
 

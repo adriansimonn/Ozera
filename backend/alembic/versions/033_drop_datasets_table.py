@@ -8,8 +8,8 @@ one before it still maps the table.
 The downgrade makes the table again as 001 and 009 made it (its indexes, row-level security
 and the owner's read policy), empty: the rows aren't kept.
 
-Revision ID: 032
-Revises: 031
+Revision ID: 033
+Revises: 032
 Create Date: 2026-12-18 00:00:00.000000
 
 """
@@ -18,15 +18,15 @@ import sqlalchemy as sa
 
 
 # revision identifiers, used by Alembic.
-revision = '032'
-down_revision = '031'
+revision = '033'
+down_revision = '032'
 branch_labels = None
 depends_on = None
 
 
 def upgrade() -> None:
     rows = op.get_bind().execute(sa.text("SELECT count(*) FROM datasets")).scalar()
-    print(f"032: dropping datasets ({rows} rows)")
+    print(f"033: dropping datasets ({rows} rows)")
     # Its policy and indexes go with it
     op.drop_table('datasets')
 

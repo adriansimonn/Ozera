@@ -828,10 +828,23 @@ class Run(Base):
 
 
 class RunBlob(Base):
-    """An uploaded input of a user's runs, stored once per user and content (services/runs/store.py)."""
+    """
+    An input of a user's runs (uploaded rows, pairs, texts, a concept of their own), stored once
+    per user and content (services/runs/store.py). Without a name it goes with the last run
+    that refers to it. With one it is a saved input (services/runs/inputs.py): kept until its
+    user deletes it, counted against their storage limit, and offered again by the picker of
+    its kind (dataset, pairs, texts, concept). meta is what a list shows of it without reading
+    it. A user's names are unique within a kind, whatever their case.
+    """
 
     __tablename__ = "run_blobs"
-    __table_args__ = (UniqueConstraint("user_id", "sha256", name="uq_run_blobs_user_sha256"),)
+    __table_args__ = (
+        UniqueConstraint("user_id", "sha256", name="uq_run_blobs_user_sha256"),
+        Index(
+            "uq_run_blobs_user_kind_name", "user_id", "kind", text("lower(name)"),
+            unique=True, postgresql_where=text("name IS NOT NULL"), sqlite_where=text("name IS NOT NULL"),
+        ),
+    )
 
     id = Column(Integer, primary_key=True)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
@@ -839,6 +852,10 @@ class RunBlob(Base):
     bytes = Column(BigInteger, nullable=False)
     key = Column(String(300), nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    name = Column(String(100), nullable=True)
+    kind = Column(String(20), nullable=True)
+    meta = Column(JSONB, nullable=True)
+    named_at = Column(DateTime, nullable=True)
 
 
 class RunInputRef(Base):
