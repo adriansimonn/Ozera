@@ -260,6 +260,38 @@ def test_deleting_a_saved_input_leaves_the_runs_that_used_it(app):
     assert not app.blobs.objects and _blobs(app) == []
 
 
+def test_the_runs_made_from_a_run_take_the_saved_input_too(app):
+    from tests.test_run_kinds import _probe
+
+    # A probe ablation re-sends its sweep's dataset: by its saved ID, it reads the same rows and is kept with the sweep
+    request, _, saved = _saved(app, "dataset")
+    sweep = app.client.post("/probes/train", json={"model": "nano", "dataset": {"saved": saved["id"]}, "seed": 3, "test_fraction": 0.25}).json()
+    sent = {"model": "nano", "probe": _probe(sweep), "dataset": {"saved": saved["id"]}, "test_fraction": 0.25, "seed": 3, "parent_run_id": sweep["run_id"]}
+    ablated = app.client.post("/probes/ablate", json=sent)
+    assert ablated.status_code == 200, ablated.text
+    run, _, inputs = _read_back(app, ablated.json()["run_id"])
+    assert run["parent"] == sweep["run_id"] and ablated.json()["dataset"]["name"] == "Bridges"
+    assert inputs["dataset"]["rows"] == [{"group": None, **row} for row in request["dataset"]["rows"]]
+    marker = app.client.get(f"/runs/{sweep['run_id']}").json()["inputs"]["dataset"]["rows"]
+    assert run["inputs"]["dataset"]["rows"] == marker and set(marker) == {"$blob"}, "the one copy of the rows"
+    assert len(_input_objects(app)) == 2, "the rows, and the probe's weights (an input of the ablation's own)"
+
+    # An exact-patching run names its sweep's pairs: the saved ones are the same pairs, by the sweep's own key
+    _, _, pairs = _saved(app, "pairs")
+    swept = app.client.post("/attribution/run", json={"model": "nano", "pairs": {"saved": pairs["id"]}}).json()
+    verified = app.client.post("/attribution/verify", json={
+        "model": "nano", "pairs": {"saved": pairs["id"]}, "pairs_key": swept["pairs_key"], "parent_run_id": swept["run_id"],
+        "cells": [{"kind": "head", "layer": 0, "head": 0, "estimate": 0.1}, {"kind": "mlp", "layer": 1, "estimate": -0.2}],
+    })
+    assert verified.status_code == 200, verified.text
+    other = app.client.post("/attribution/verify", json={
+        "model": "nano", "pairs": {"task": "ioi", "n": 8, "seed": 0}, "pairs_key": swept["pairs_key"],
+        "cells": [{"kind": "head", "layer": 0, "head": 0, "estimate": 0.1}],
+    })
+    assert other.status_code == 400, "other pairs than the sweep's are refused, as before"
+    assert app.client.get(f"/runs/{verified.json()['run_id']}").json()["parent"] == swept["run_id"]
+
+
 def test_a_small_input_kept_in_its_run_row_is_saved(app):
     request, run = _own_run(app, "concept")
     stored = app.client.get(f"/runs/{run['run_id']}").json()
@@ -497,6 +529,17 @@ def test_a_backend_whose_store_is_not_the_databases_removes_nothing(app):
     assert unreadable.status_code == 503 and unreadable.json() == {"detail": "This saved dataset can't be read right now", "code": "INPUT_UNREADABLE"}
     assert app.client.get(f"/inputs/{saved['id']}").status_code == 503
     assert _blobs(app)[0].name == "Bridges" and app.client.get("/inputs").json()["inputs"][0]["id"] == saved["id"]
+    # Nor can it save an input whose object it can't read: nothing is named, nothing counted
+    short = app.client.post("/probes/train", json={**request, "dataset": {**request["dataset"], "rows": request["dataset"]["rows"][:40], "name": "Short"}}).json()
+    theirs = next(b for b in _blobs(app) if b.name is None)
+    elsewhere = app.blobs.objects.pop(theirs.key)
+    cache.clear()
+    counted = _usage(app).counted_bytes
+    unsaved = _save(app, short["run_id"], "Short")
+    assert unsaved.status_code == 503 and unsaved.json()["code"] == "INPUT_UNREADABLE"
+    assert [b.name for b in _blobs(app)] == ["Bridges", None] and _usage(app).counted_bytes == counted
+    app.blobs.objects[theirs.key] = elsewhere
+    assert app.client.delete(f"/runs/{short['run_id']}").status_code == 200
 
     # Deleting there takes the name off and stops counting; the row and its object are left for the backend whose store it is
     app.blobs.objects[key] = held
