@@ -181,6 +181,49 @@ def text_fields(kind_id: str, inputs: dict) -> list[tuple[dict, str]]:
     return found
 
 
+# Inputs a user can save under a name and pick again (services/runs/inputs.py): for each kind,
+# the kind of run whose request holds one, and where
+@dataclass(frozen=True)
+class InputKind:
+    id: str
+    page: str
+    noun: str  # What messages call one
+    run_kind: str
+    path: tuple[str, ...]  # The request field that is the input
+    name_path: tuple[str, ...]  # The request field that names it
+
+
+INPUT_KINDS: dict[str, InputKind] = {
+    kind.id: kind
+    for kind in (
+        InputKind("dataset", "probes", "dataset", "sweep", ("dataset", "rows"), ("dataset", "name")),
+        InputKind("pairs", "attribution", "pair set", "attribution", ("pairs", "rows"), ("pairs", "name")),
+        InputKind("texts", "diff", "text set", "diff", ("texts", "texts"), ("texts", "name")),
+        InputKind("concept", "geometry", "concept", "geometry", ("concept", "custom"), ("concept", "custom", "name")),
+    )
+}
+_INPUT_OF_RUN = {kind.run_kind: kind for kind in INPUT_KINDS.values()}
+
+
+def field(inputs: Any, path: tuple[str, ...]) -> Any:
+    """A request's field by its path, or None where it isn't set."""
+    for key in path:
+        if not isinstance(inputs, dict):
+            return None
+        inputs = inputs.get(key)
+    return inputs
+
+
+def own_input(kind_id: str, inputs: Any) -> Optional[str]:
+    """
+    The kind of input of the user's own that a run's stored request holds (their rows, pairs,
+    texts or concept, in the row or as an input blob), which can be saved under a name. None
+    for a run on a built-in one, a kind that has none, and an expired run's record.
+    """
+    kind = _INPUT_OF_RUN.get(kind_id)
+    return kind.id if kind is not None and field(inputs, kind.path) else None
+
+
 def record_inputs(kind_id: str, inputs: Optional[dict]) -> Optional[dict]:
     """
     What an expired run's record keeps of its request: its settings (built-in IDs, seeds,

@@ -3,12 +3,12 @@ What each user stores, in bytes, and their limit: one storage_usage row per user
 
 recent_bytes counts unsaved runs, kept 30 days outside any limit. counted_bytes is everything
 that is kept until its owner deletes it, each byte counted at what it costs to keep
-(credit_service.STORAGE_WEIGHT): saved runs (their objects once, their rows 12.5 times), chats
-and saved probes (Postgres: 12.5 times), and the custom model, uploaded SAE and dataset (files:
-once). limit_bytes is what the user's purchases give: SAVED_BYTES_PER_USD for every purchased
+(credit_service.STORAGE_WEIGHT): saved runs (their objects once, their rows 12.5 times), saved
+inputs (the same way), chats and saved probes (Postgres: 12.5 times), and the custom model,
+uploaded SAE and dataset (files: once). limit_bytes is what the user's purchases give: SAVED_BYTES_PER_USD for every purchased
 dollar, at least FREE_ACCOUNT_BYTES, at most SAVED_BYTES_MAX, plus the user's bonus.
 
-What the limit refuses: saving a run, saving a probe, starting a chat, and a model, SAE or
+What the limit refuses: saving a run, an input or a probe, starting a chat, and a model, SAE or
 dataset that wouldn't fit (before any charge). It never refuses or fails a run, and nothing is
 ever deleted to make room: an account over its limit keeps everything, and is told why a save
 is refused and the two ways out (delete something, or buy credits).
@@ -34,6 +34,7 @@ from models.database import (
     JobStatus,
     Probe,
     Run,
+    RunBlob,
     StorageUsage,
     TrainingJob,
     Transaction,
@@ -68,6 +69,8 @@ TRAINED_MODEL_BYTES = {"nano": 49_668_864, "mini": 204_855_296}
 SLOTS = {"model": "model_bytes", "sae": "sae_bytes", "dataset": "dataset_bytes"}
 # What a run's row takes besides its request, summary and inline result
 RUN_ROW_OVERHEAD = 512
+# What a saved input's row takes: its name, its description and its columns
+INPUT_ROW_OVERHEAD = 256
 
 
 def weighted_postgres(n: int) -> int:
@@ -92,7 +95,7 @@ class StorageFull(HTTPException):
         super().__init__(
             status_code=409,
             detail=f"{what} doesn't fit your storage ({_mb(used_bytes)} of {_mb(limit_bytes)} used). "
-                   "Delete saved runs, probes or chats, or add credits: every $1 adds 50 MB.",
+                   "Delete saved runs, inputs, probes or chats, or add credits: every $1 adds 50 MB.",
         )
 
 
@@ -207,6 +210,57 @@ def release_saved(db: Session, user_id: int, counted: int, items: int, recent: i
         ),
         {"counted": int(counted), "items": int(items), "recent": int(recent), "user_id": user_id},
     )
+
+
+# Saved inputs
+
+def input_counted(n: int) -> int:
+    """
+    What a saved input of n stored bytes counts for: its object at its size and its row at
+    Postgres's weight. From its size alone, which never changes, so naming and deleting it move
+    the total by the same amount. It is counted by itself: a saved run that uses the same input
+    counts it too, as two saved runs that share an upload each do.
+    """
+    return int(n) + weighted_postgres(INPUT_ROW_OVERHEAD)
+
+
+def claim_input(db: Session, user_id: int, counted: int) -> bool:
+    """
+    Claim room for an input being saved under a name: `counted` more bytes against the limit,
+    if they fit. One conditional update (not committed: it commits with the name). False:
+    refused, nothing changed.
+    """
+    ensure(db, user_id)
+    claimed = db.execute(
+        text("UPDATE storage_usage SET counted_bytes = counted_bytes + :counted WHERE user_id = :user_id AND counted_bytes + :counted <= limit_bytes"),
+        {"counted": int(counted), "user_id": user_id},
+    ).rowcount
+    return claimed == 1
+
+
+def release_input(db: Session, user_id: int, counted: int) -> None:
+    """A saved input stops counting (its name was deleted). Not committed: it commits with the row that says so."""
+    db.execute(
+        text(
+            "UPDATE storage_usage SET counted_bytes = CASE WHEN counted_bytes > :counted THEN counted_bytes - :counted ELSE 0 END "
+            "WHERE user_id = :user_id"
+        ),
+        {"counted": int(counted), "user_id": user_id},
+    )
+
+
+def inputs_held(db: Session, user_id: int) -> tuple[int, int]:
+    """(how many inputs the user has saved, their stored bytes)."""
+    count, held = (
+        db.query(func.count(RunBlob.id), func.coalesce(func.sum(RunBlob.bytes), 0))
+        .filter(RunBlob.user_id == user_id, RunBlob.name.isnot(None))
+        .one()
+    )
+    return int(count or 0), int(held or 0)
+
+
+def _inputs_counted(count: int, held: int) -> int:
+    return held + count * weighted_postgres(INPUT_ROW_OVERHEAD)
 
 
 # Chats and saved probes (Postgres)
@@ -343,6 +397,7 @@ def recount(db: Session, user_id: int) -> dict:
         .scalar()
     )
     probes = db.query(func.coalesce(func.sum(Probe.bytes), 0)).filter(Probe.user_id == user_id).scalar()
+    inputs = _inputs_counted(*inputs_held(db, user_id))
     model = model_bytes(db, user_id)
     limit = _limit(db, user_id)
     row = _row(db, user_id)
@@ -355,7 +410,7 @@ def recount(db: Session, user_id: int) -> dict:
         "probe_bytes": int(probes or 0), "model_bytes": model,
     }
     truth["counted_bytes"] = (
-        sum(run_counted(r) for r in saved) + weighted_postgres(truth["chat_bytes"] + truth["probe_bytes"])
+        sum(run_counted(r) for r in saved) + inputs + weighted_postgres(truth["chat_bytes"] + truth["probe_bytes"])
         + weighted_volume(model) + weighted_volume(int(row.sae_bytes or 0)) + weighted_volume(int(row.dataset_bytes or 0))
     )
     changed = {}
@@ -370,7 +425,7 @@ def recount(db: Session, user_id: int) -> dict:
 def summary(db: Session, user_id: int) -> dict:
     """
     What the Storage tab shows: used of the limit, and what it is made of. `lines` are the
-    things besides runs, each with its real size and what it counts for; `bytes` and `runs`
+    things besides runs (saved inputs first, with how many), each with its real size and what it counts for; `bytes` and `runs`
     are every stored run's size and count, saved or not.
     """
     row = db.query(StorageUsage).filter(StorageUsage.user_id == user_id).first()
@@ -383,7 +438,9 @@ def summary(db: Session, user_id: int) -> dict:
     def column(name: str) -> int:
         return int(getattr(row, name) or 0) if row is not None else 0
 
+    saved_inputs, input_bytes = inputs_held(db, user_id)
     lines = [
+        {"id": "inputs", "label": "Saved inputs", "bytes": input_bytes, "counted_bytes": _inputs_counted(saved_inputs, input_bytes), "items": saved_inputs},
         {"id": "chats", "label": "Chats", "bytes": column("chat_bytes"), "counted_bytes": weighted_postgres(column("chat_bytes"))},
         {"id": "probes", "label": "Saved probes", "bytes": column("probe_bytes"), "counted_bytes": weighted_postgres(column("probe_bytes"))},
         {"id": "model", "label": "Custom model", "bytes": column("model_bytes"), "counted_bytes": weighted_volume(column("model_bytes"))},

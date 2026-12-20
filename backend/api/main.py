@@ -66,6 +66,7 @@ from api.autointerp import router as autointerp_router
 from api.settings import router as settings_router
 from api.assistant import router as assistant_router
 from api.runs import ModelChanged, gone as run_gone, router as runs_router
+from api.inputs import router as inputs_router
 from api.streaming import SSE_HEADERS, billed_generation_stream, charge_up_front, keep_alive
 from services.generation_control import GENERATION_ID_PATTERN, new_generation_id, request_stop, stop_key
 from middleware.auth_middleware import get_current_user
@@ -209,6 +210,7 @@ app.include_router(autointerp_router)
 app.include_router(settings_router)
 app.include_router(assistant_router)
 app.include_router(runs_router)
+app.include_router(inputs_router)
 app.include_router(account_router)
 
 

@@ -6,7 +6,9 @@ and a record stays RECORD_DAYS.
 Where a run's bytes live: a row in `runs` (what lists show, the request, a summary); the result
 as the exact JSON its route returned, gzipped, in the row when it is small (RUNS_INLINE_MAX_BYTES)
 and otherwise as an object in the blob store; and the user's own rows, texts and prompts as
-input blobs, stored once per user and content, when they are too large for the row.
+input blobs, stored once per user and content, when they are too large for the row. An input
+blob goes with the last run that refers to it, unless its user saved it under a name
+(services/runs/inputs.py).
 
 The rules every path here keeps:
 - A storage failure never fails or refunds a paid run. record() returns the run either way,
@@ -171,6 +173,8 @@ def info(row: Run, versions: Optional[dict[str, str]] = None, parent: Optional[s
         **capture,
         "model_changed": model_changed(row.models, versions),
         "parent": parent,
+        # The kind of input of the user's own it ran on, which can be saved under a name (services/runs/inputs.py)
+        "input": None if expired else kinds.own_input(row.kind, row.inputs),
         "id": row.public_id,
         "kind": row.kind,
         "view": row.view,
@@ -864,9 +868,13 @@ def _mark(db: Session, run_id: str, status: str, where_status: tuple[str, ...], 
 
 
 async def collect_blobs(db: Session, user_id: int) -> int:
-    """Delete the user's input blobs that no run refers to any more: each row, then its object. Returns how many."""
+    """
+    Delete the user's input blobs that no run refers to any more and that have no name (a
+    saved input outlives its runs: services/runs/inputs.py): each row, then its object. Returns
+    how many.
+    """
     unreferenced = text(
-        "SELECT id, key FROM run_blobs b WHERE b.user_id = :user_id "
+        "SELECT id, key FROM run_blobs b WHERE b.user_id = :user_id AND b.name IS NULL "
         "AND NOT EXISTS (SELECT 1 FROM run_input_refs r WHERE r.blob_id = b.id)"
     )
     candidates = db.execute(unreferenced, {"user_id": user_id}).all()
@@ -874,7 +882,10 @@ async def collect_blobs(db: Session, user_id: int) -> int:
     for blob_id, key in candidates:
         try:
             deleted = db.execute(
-                text("DELETE FROM run_blobs WHERE id = :id AND NOT EXISTS (SELECT 1 FROM run_input_refs r WHERE r.blob_id = :id)"),
+                text(
+                    "DELETE FROM run_blobs WHERE id = :id AND name IS NULL "
+                    "AND NOT EXISTS (SELECT 1 FROM run_input_refs r WHERE r.blob_id = :id)"
+                ),
                 {"id": blob_id},
             ).rowcount
             db.commit()
@@ -995,8 +1006,8 @@ def _drop_rows_elsewhere(db: Session, user_id: int, here: str) -> int:
 async def delete_everything(db: Session, user_id: int) -> dict:
     """
     Remove everything a user has in the store, for the deletion of their account
-    (services/account.py): every run, saved or not, with its record; every input blob; and
-    whatever else is under the user's prefix (parts no row names). Mark, objects, then rows, as
+    (services/account.py): every run, saved or not, with its record; every input blob, saved
+    under a name or not; and whatever else is under the user's prefix (parts no row names). Mark, objects, then rows, as
     every deletion here. Safe to repeat.
 
     A generation still in flight (pending) is not touched: it is left for its stream or the
@@ -1029,6 +1040,11 @@ async def delete_everything(db: Session, user_id: int) -> dict:
             removed += bool(await finish(db, run_id))
     cache.drop_user(user_id)
 
+    # Saved inputs lose their names, and go like every other input blob
+    db.query(RunBlob).filter(RunBlob.user_id == user_id, RunBlob.name.isnot(None)).update(
+        {"name": None, "kind": None, "meta": None, "named_at": None}, synchronize_session=False,
+    )
+    db.commit()
     await collect_blobs(db, user_id)
     pending = db.query(Run).filter(Run.user_id == user_id, Run.status == "pending").count()
     left = db.query(Run).filter(Run.user_id == user_id, Run.status != "pending").count()

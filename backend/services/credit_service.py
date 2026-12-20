@@ -221,6 +221,8 @@ SAVED_MONTHS_FUNDED = 36
 # Saved runs per user at most, and what a user's chats may count for (8 MB of chat at Postgres's weight)
 MAX_SAVED_RUNS = 20_000
 CHAT_COUNTED_MAX = 100 * MB
+# Inputs a user may have saved under names at most (each picker lists a kind's whole)
+MAX_SAVED_INPUTS = 500
 # What the backend itself may write to the store per dollar a run was charged (over it, the run isn't kept)
 BACKEND_WRITE_BYTES_PER_USD = 250 * MB
 # What the backend sends one account of its stored parts in a day; larger reads go by presigned URL.
