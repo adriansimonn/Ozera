@@ -1097,7 +1097,7 @@ def test_a_development_backend_leaves_storage_maintenance_alone(app):
 
     _as_development(app)
     results = {task.name: asyncio.run(maintenance.run_task(due_now(task))) for task in maintenance.TASKS}
-    assert results == {"recover": False, "finish": False, "expire": False, "jobs": True, "recount": False, "audit": False, "collect": False}
+    assert results == {"recover": False, "finish": False, "expire": False, "jobs": True, "recount": False, "audit": False, "collect": False, "accounts": False}
     assert ran == ["jobs"], "jobs are settled by every backend, as before there were stored runs"
     app.db.expire_all()
     assert {t.name for t in app.db.query(MaintenanceTask)} == {"jobs"}, "it takes no lease on storage work either"

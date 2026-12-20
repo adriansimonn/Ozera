@@ -51,7 +51,7 @@ def app(monkeypatch, blobs):
     from db import get_db
     from middleware.auth_middleware import get_current_user
     from models.database import Base, CreditBalance, JobStatus, TrainingJob, User
-    from services import assistant, assistant_runs, assistant_tools, credit_service, maintenance, volume_collection
+    from services import account, assistant, assistant_runs, assistant_tools, credit_service, maintenance, volume_collection
 
     postgres = os.getenv("RUNS_TEST_DATABASE_URL")
     if postgres:
@@ -61,7 +61,7 @@ def app(monkeypatch, blobs):
         engine = create_engine("sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False})
     Base.metadata.create_all(engine)
     Session = sessionmaker(bind=engine, autoflush=False)
-    for module in (assistant, assistant_runs, assistant_tools, maintenance, volume_collection, api.streaming):
+    for module in (account, assistant, assistant_runs, assistant_tools, maintenance, volume_collection, api.streaming):
         monkeypatch.setattr(module, "SessionLocal", Session)
     if not postgres:
         # SQLite has no row locks (Postgres's FOR UPDATE and lock_timeout)
@@ -579,7 +579,7 @@ def test_a_task_runs_under_one_lease_at_a_time(app):
     failing = maintenance.Task("failing", every=600, lease=120, delay=0, run=broken)
     assert asyncio.run(maintenance.run_task(failing)) is False
     assert app.db.get(MaintenanceTask, "failing").last_ok_at is None and maintenance._acquire(failing), "a failed run is due at once"
-    assert {t.name for t in maintenance.TASKS} == {"recover", "finish", "expire", "jobs", "recount", "audit", "collect"}
+    assert {t.name for t in maintenance.TASKS} == {"recover", "finish", "expire", "jobs", "recount", "audit", "collect", "accounts"}
     assert [t.name for t in maintenance.TASKS if not t.storage] == ["jobs"]
 
 

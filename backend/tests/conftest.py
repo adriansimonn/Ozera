@@ -1,8 +1,8 @@
 """
-Shared by every test: nothing reaches the production database, the deployed workers, the bucket
-or a Modal volume; stored runs go to a blob store in memory, the SAE, models and datasets
-volumes are stand-ins in memory, and no run is left in the process's cache from one test to the
-next.
+Shared by every test: nothing reaches the production database, the deployed workers, the bucket,
+a Modal volume or Supabase; stored runs go to a blob store in memory, the SAE, models and
+datasets volumes are stand-ins in memory, Supabase's admin API is a stand-in that holds logins
+in memory, and no run is left in the process's cache from one test to the next.
 """
 
 import os
@@ -25,6 +25,8 @@ os.environ.update(
     DATABASE_USER="",
     DATABASE_HOST="",
     INFERENCE_MODE="local",
+    # No test has a key to Supabase's admin API, whatever the environment or .env holds
+    SUPABASE_SERVICE_ROLE_KEY="",
 )
 
 
@@ -199,6 +201,44 @@ def file_volumes(monkeypatch):
     monkeypatch.setattr(modal_volumes, "models_volume", volumes.models)
     monkeypatch.setattr(modal_volumes, "datasets_volume", volumes.datasets)
     yield volumes
+
+
+class FakeAdmin:
+    """
+    Supabase's admin API as account deletion uses it (services/supabase_admin.py), in memory:
+    `logins` are the Supabase user IDs that exist, `deleted` every ID it was asked to remove, in
+    order. With `fail` set it can't be reached.
+    """
+
+    def __init__(self):
+        self.logins: set[str] = set()
+        self.deleted: list[str] = []
+        self.fail = False
+
+    async def delete_user(self, supabase_user_id: str) -> bool:
+        from services.supabase_admin import AdminError
+
+        if self.fail:
+            raise AdminError("Supabase couldn't be reached")
+        self.deleted.append(supabase_user_id)
+        if supabase_user_id in self.logins:
+            self.logins.discard(supabase_user_id)
+            return True
+        return False
+
+
+@pytest.fixture(autouse=True)
+def supabase_logins():
+    """
+    A stand-in for Supabase's admin API, as the one the backend removes logins through: no test
+    reaches Supabase, and none reads a key. Afterwards there is no client at all.
+    """
+    from services import supabase_admin
+
+    admin = FakeAdmin()
+    supabase_admin.set_admin(admin)
+    yield admin
+    supabase_admin.set_admin(None)
 
 
 @pytest.fixture(autouse=True)
