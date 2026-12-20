@@ -571,7 +571,8 @@ async def sweep(now: Optional[datetime] = None) -> dict:
             elif swept.failed:
                 logger.error("Account %s isn't removed yet: %s failed", user_id, ", ".join(swept.failed))
             elif not swept.waiting:
-                logger.info("Account %s is emptied (%s); it is finished once nothing signed in before can still write", user_id, swept.removed)
+                # At warning, like the request and the end: the default logging shows nothing below it
+                logger.warning("Account %s is emptied (%s); it is finished once nothing signed in before can still write", user_id, swept.removed)
     finally:
         db.close()
     if report["failed"]:
