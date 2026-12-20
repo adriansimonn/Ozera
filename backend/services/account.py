@@ -365,11 +365,12 @@ async def _remove_graphs(db: Session, user_id: int) -> int:
 
 
 def _forget_in_memory(db: Session, user_id: int) -> None:
-    """Drop what this process holds of the user in memory (another replica's goes with its own expiry, within hours)."""
+    """
+    Drop what this process holds of the user in memory besides cached runs, which went with the
+    runs (store.delete_everything). Another replica's goes with its own expiry, within hours.
+    """
     from services import assistant, autointerp
-    from services.runs import cache
 
-    cache.drop_user(user_id)
     chats = [chat_id for (chat_id,) in db.query(AssistantChat.id).filter(AssistantChat.user_id == user_id)]
     db.commit()
     for chat_id in chats:
@@ -400,7 +401,9 @@ def _delete_rows(db: Session, user_id: int) -> dict:
     delete("generation_tests", db.query(GenerationTest).filter(GenerationTest.hypothesis_id.in_(hypotheses)))
     delete("generation_tests", db.query(GenerationTest).filter(GenerationTest.explanation_id.in_(own_explanations)))
     delete("generation_tests", db.query(GenerationTest).filter(GenerationTest.sae_key.startswith(upload, autoescape=True)))
-    delete("generation_tests", db.query(GenerationTest).filter(GenerationTest.user_id == user_id, GenerationTest.explanation_id.is_(None)))
+    delete("generation_tests", db.query(GenerationTest).filter(
+        GenerationTest.user_id == user_id, GenerationTest.explanation_id.is_(None), GenerationTest.hypothesis_id.is_(None),
+    ))
     orphan("generation_tests_kept", GenerationTest)
     delete("feature_hypotheses", db.query(FeatureHypothesis).filter(FeatureHypothesis.user_id == user_id))
     delete("feature_explanations", db.query(FeatureExplanation).filter(FeatureExplanation.sae_key.startswith(upload, autoescape=True)))

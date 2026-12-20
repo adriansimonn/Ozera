@@ -20,6 +20,8 @@ import uuid
 from datetime import datetime, timedelta
 from decimal import Decimal
 
+from types import SimpleNamespace
+
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -725,6 +727,19 @@ def test_a_step_that_fails_is_tried_again_and_the_account_is_not_called_deleted(
     unfinished("the SAE volume couldn't be listed")
     world.saes.fail_list = False
 
+    # A removal that answers and leaves the folder there
+    real_remove = world.models.remove_file
+
+    async def removes_nothing(path, recursive=False):
+        return None
+
+    world.models.put(f"{first}/my-model/model.pt", b"m")
+    world.models.remove_file = SimpleNamespace(aio=removes_nothing)
+    _sweep(world, _settled(), fails=True)
+    unfinished("the folder is still on the models volume")
+    assert _files(world.models, f"{first}/") and world.db.query(Probe).filter(Probe.user_id == first).count() == 1
+    world.models.remove_file = real_remove
+
     # The blob store can't delete
     asyncio.run(world.blobs.put(f"u/{first}/r/{uuid.uuid4()}/result.json.gz", b"late", "application/json"))
     real_delete = world.blobs.delete
@@ -861,6 +876,17 @@ def test_background_work_leaves_a_deleted_account_alone(world):
         world.saes.put(f"circuits/graphs/{_job_id(user_id)}/graph.json", b'{"nodes": [], "links": []}')
     world.db.commit()
     _delete(world, first)
+    # The daily recount sets every user's counters from their rows: a deleted account's are on their way out
+    from services.runs import usage
+
+    for user_id in (first, second):
+        usage.ensure(world.db, user_id)
+    world.db.commit()
+    recounted = []
+    real_recount = usage.recount
+    world.monkeypatch.setattr(usage, "recount", lambda db, user_id: recounted.append(user_id) or real_recount(db, user_id))
+    asyncio.run(maintenance.recount())
+    assert first not in recounted and second in recounted
     # The reconciler moves graphs into the store: never a deleted account's
     assert asyncio.run(circuit_graphs.move_pending(world.db)) == 1
     assert world.db.query(Run).filter(Run.user_id == first).count() == 0 and world.db.query(Run).filter(Run.user_id == second).count() == 1
