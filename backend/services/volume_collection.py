@@ -7,10 +7,13 @@ A folder is only ever judged by a rule, and a rule only judges paths its pattern
 
 | Rule | Volume | Folder | An orphan when |
 | models | ozera-models | <user id>/<model name> | no completed training job and no uploaded model of that user has the name, and no job for it is waiting or running |
-| sae_uploads | ozera-saes | external/upload__u<user id>-<name> | no user's SAE list has it, and no atlas or autointerp job is working on it |
+| sae_uploads | ozera-saes | external/upload__u<user id>-<name> | no user's SAE list has it, no stored result uses it, and no atlas or autointerp job is working on it |
 | atlas_tmp | ozera-saes | <sae>/atlas/<model>--<corpus>.tmp | no atlas job is computing that atlas |
 | autointerp_jobs | ozera-saes | <sae>/autointerp_jobs/<job id> | its job ended (completed or failed) over 30 days ago |
-| shared_saes | ozera-saes | external/<any other sae id> | no user's SAE list has it. Reported only, never removed |
+| shared_saes | ozera-saes | external/<any other sae id> | no user's SAE list has it and no stored result uses it. Reported only, never removed |
+
+A stored result is a row every user of the SAE reads: a feature explanation, a community name, a
+generation test, or a finished atlas job. Its sae_key (or atlas_key) names the SAE's folder.
 
 Everything else is left alone: the base models, the built-in SAEs, the circuit graphs and
 transcoders, atlases, the datasets volume and the model cache (never listed), and any path no
@@ -30,8 +33,10 @@ each orphan with its size, age and why it is one. Nothing is removed unless all 
   folder, right before the removal;
 - the rule isn't blocked: when most of the folders a rule judges have no row (MASS_FLOOR or
   more, over MASS_SHARE of them) that is the wrong database or a bug, and none is removed.
-  This is for the rules whose orphans are folders without a row (models, sae_uploads); an
-  unfinished atlas is an orphan by its age alone, and a job's folder only by its own row;
+  This is for the removing rules whose orphans are folders without a row (models,
+  sae_uploads); an unfinished atlas is an orphan by its age alone, a job's folder only by its
+  own row, and shared weights, which nobody's list may hold, are never removed (so a share of
+  them without a row is no alarm);
 - the pass has removed fewer than MAX_DELETES folders.
 
 Volume calls are `.aio` only, and no database transaction is open across one.
@@ -45,10 +50,15 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Optional
 
+from sqlalchemy import func
+
 from db import SessionLocal
 from models.database import (
     AtlasJob,
     AutointerpJob,
+    CommunityName,
+    FeatureExplanation,
+    GenerationTest,
     JobStatus,
     MaintenanceTask,
     TrainingJob,
@@ -269,6 +279,7 @@ class Facts:
     atlases: dict = field(default_factory=dict)  # An atlas's folder on the volume → the job computing it
     working: dict = field(default_factory=dict)  # An SAE's folder on the volume → a job working in it
     autointerp: dict = field(default_factory=dict)  # Job ID → (status, finished_at)
+    results: dict = field(default_factory=dict)  # An SAE's folder on the volume → the stored results that read it, in words
 
 
 def _on_volume(atlas_key: str) -> tuple[str, str]:
@@ -277,6 +288,29 @@ def _on_volume(atlas_key: str) -> tuple[str, str]:
         raise ValueError(f"Not an atlas on the SAE volume: {atlas_key!r}")
     atlas = atlas_key[len(SAES_MOUNT):].strip("/")
     return atlas.split("/atlas/")[0], atlas
+
+
+def _sae_folder(key: str) -> str:
+    """The SAE's folder on the SAE volume from a row's sae_key (/saes/<folder>) or atlas_key (/saes/<folder>/atlas/…). Raises ValueError."""
+    parts = key[len(SAES_MOUNT):].strip("/").split("/") if isinstance(key, str) and key.startswith(SAES_MOUNT) else []
+    if len(parts) < 2 or not all(parts[:2]):
+        raise ValueError(f"Not an SAE on the SAE volume: {key!r}")
+    return "/".join(parts[:2])
+
+
+def _stored_results(db) -> dict[str, str]:
+    """Each SAE folder that a stored result reads (an explanation, a community name, a generation test, a finished atlas), with what, in words."""
+    found: dict[str, list[str]] = {}
+    for model, one, many in (
+        (FeatureExplanation, "a feature explanation", "feature explanations"),
+        (CommunityName, "a community name", "community names"),
+        (GenerationTest, "a generation test", "generation tests"),
+    ):
+        for sae_key, n in db.query(model.sae_key, func.count()).group_by(model.sae_key):
+            found.setdefault(_sae_folder(sae_key), []).append(one if n == 1 else f"{n} {many}")
+    for atlas_key, n in db.query(AtlasJob.atlas_key, func.count()).filter(AtlasJob.status == "completed").group_by(AtlasJob.atlas_key):
+        found.setdefault(_sae_folder(atlas_key), []).append("a finished atlas")
+    return {folder: ", ".join(what) for folder, what in found.items()}
 
 
 def read_facts() -> Facts:
@@ -308,6 +342,7 @@ def read_facts() -> Facts:
             facts.autointerp[job_id] = (status, finished_at)
             if status in autointerp_jobs.ACTIVE:
                 facts.working[_on_volume(atlas_key)[0]] = f"autointerp job {job_id}"
+        facts.results = _stored_results(db)
         db.commit()
     finally:
         db.close()
@@ -345,7 +380,9 @@ def judge(rule: Rule, path: str, facts: Facts, now: datetime) -> tuple[str, str]
             return LIVE, "in a user's SAE list"
         if path in facts.working:
             return BUSY, f"{facts.working[path]} is working on it"
-        return ORPHAN, "no user's SAE list has it" + ("" if rule.name == "sae_uploads" else " (shared weights: reported, never removed)")
+        if path in facts.results:
+            return LIVE, f"in no user's SAE list, but {facts.results[path]} read it"
+        return ORPHAN, "no user's SAE list has it and no stored result reads it" + ("" if rule.name == "sae_uploads" else " (shared weights: reported, never removed)")
 
     if rule.name == "atlas_tmp":
         atlas = path[: -len(".tmp")]
@@ -500,7 +537,8 @@ async def collect(now: Optional[datetime] = None, volumes: Optional[dict] = None
                 found.append((folder, _entry(folder, why, now)))
 
         candidates = len(found) + out["young"]
-        if rule.mass and candidates >= MASS_FLOOR and candidates > MASS_SHARE * (candidates + out["live"] + out["busy"]):
+        # The guard keeps a rule from removing what the wrong database calls orphans: a rule that removes nothing needs none
+        if rule.removes and rule.mass and candidates >= MASS_FLOOR and candidates > MASS_SHARE * (candidates + out["live"] + out["busy"]):
             out["blocked"] = "mass"
             message = (
                 f"{candidates} of the {candidates + out['live'] + out['busy']} {rule.name} folders on {out['volume']} have no row: "

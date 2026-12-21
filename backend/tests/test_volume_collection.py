@@ -125,6 +125,27 @@ def _autointerp_job(world, sae_folder: str, job_id: str = JOB, status: str = "co
     return f"{sae_folder}/autointerp_jobs/{job_id}"
 
 
+def _explanation(world, sae_folder: str, feature: int = 1, sae_key: str = None) -> None:
+    """A stored feature explanation on an SAE (what every user of that SAE reads)."""
+    from models.database import FeatureExplanation
+
+    world.db.add(FeatureExplanation(
+        atlas_key=f"/saes/{sae_folder}/{ATLAS}", sae_key=sae_key or f"/saes/{sae_folder}", model_id="gemma-3-270m", corpus="openwebtext",
+        feature=feature, explainer_model="m", scorer_model="m", prompt_version=1, examples_version=1, status="scored",
+    ))
+    world.db.commit()
+
+
+def _community_name(world, sae_folder: str) -> None:
+    from models.database import CommunityName
+
+    world.db.add(CommunityName(
+        atlas_key=f"/saes/{sae_folder}/{ATLAS}", sae_key=f"/saes/{sae_folder}", model_id="gemma-3-270m", corpus="openwebtext",
+        atlas_created_at="2026-10-01T00:00:00", community=3, name="Numbers", namer_model="m", prompt_version=1, explained=4, size=9,
+    ))
+    world.db.commit()
+
+
 def _orphans(report: dict, rule: str) -> dict:
     return {entry["path"]: entry for entry in report["rules"][rule]["orphans"]}
 
@@ -350,7 +371,7 @@ def test_an_uploaded_sae_without_a_row_is_an_orphan_and_shared_weights_are_only_
     first = _collect(start)
     uploads, shared_rule = first["rules"]["sae_uploads"], first["rules"]["shared_saes"]
     assert set(_orphans(first, "sae_uploads")) == {orphan} and (uploads["live"], uploads["busy"], uploads["young"]) == (1, 2, 1)
-    assert _orphans(first, "sae_uploads")[orphan]["files"] == 4 and _orphans(first, "sae_uploads")[orphan]["reason"] == "no user's SAE list has it"
+    assert _orphans(first, "sae_uploads")[orphan]["files"] == 4 and _orphans(first, "sae_uploads")[orphan]["reason"] == "no user's SAE list has it and no stored result reads it"
     assert set(_orphans(first, "shared_saes")) == {unreferenced, legacy} and shared_rule["live"] == 1 and shared_rule["removes"] is False
     assert set(first["kept"]["ozera-saes"]) == {"nano", "circuits/transcoders", "circuits/graphs"}
     assert [u["path"] for u in first["unknown"]] == ["scratch"]
@@ -380,6 +401,57 @@ def test_shared_weights_are_never_removed_whatever_the_switch_says(world):
     assert _orphans(report, "shared_saes")[unreferenced]["state"] == "reported"
     with pytest.raises(RuntimeError):
         asyncio.run(volume_collection._remove(world.saes, volume_collection.RULES["shared_saes"], unreferenced))
+    assert world.saes.removed == []
+
+
+def test_shared_weights_nobody_lists_raise_no_alarm(world):
+    """Shared weights are often in nobody's list: with no removal to guard, six of six without a row is no "wrong database" error."""
+    shared = [_sae(world, f"external/EleutherAI--sae-SmolLM2-135M-64x__layers_{i}_mlp") for i in range(6)]
+    report = _collect(datetime.utcnow())
+    rule = report["rules"]["shared_saes"]
+    assert report["errors"] == [] and rule["blocked"] is None
+    assert set(_orphans(report, "shared_saes")) == set(shared) and rule["removes"] is False
+
+
+def test_an_sae_that_stored_results_read_is_in_use(world):
+    """An SAE in nobody's list that explanations, community names or a finished atlas read is live, shared or uploaded; the upload nothing reads goes."""
+    _switch(world, "sae_uploads")
+    shared = _sae(world, SHARED)
+    for feature in (1, 2):
+        _explanation(world, shared, feature)
+    named = _sae(world, "external/upload__u2-named")
+    _community_name(world, named)
+    atlas = _sae(world, "external/upload__u2-atlas")
+    _atlas_job(world, atlas, status="completed")
+    plain = _sae(world, "external/upload__u2-plain")
+    lonely = _sae(world, "external/EleutherAI--sae-SmolLM2-135M-64x__layers_3_mlp")
+
+    start = datetime.utcnow()
+    first = _collect(start)
+    assert set(_orphans(first, "shared_saes")) == {lonely} and first["rules"]["shared_saes"]["live"] == 1
+    assert set(_orphans(first, "sae_uploads")) == {plain} and first["rules"]["sae_uploads"]["live"] == 2
+    from services import volume_collection
+
+    facts = volume_collection.read_facts()
+    assert facts.results == {shared: "2 feature explanations", named: "a community name", atlas: "a finished atlas"}
+    assert volume_collection.judge(volume_collection.RULES["shared_saes"], shared, facts, start) == (
+        volume_collection.LIVE, "in no user's SAE list, but 2 feature explanations read it")
+
+    _collect(start + WEEK)
+    assert world.saes.removed == ["/" + plain]
+    for kept in (shared, named, atlas, lonely):
+        assert f"{kept}/model.safetensors" in world.saes.files, kept
+
+
+def test_a_stored_result_whose_sae_cannot_be_placed_removes_nothing(world):
+    """A result row naming its SAE somewhere other than the SAE volume: which folder it reads is unknown, so nothing is removed."""
+    _switch(world, "sae_uploads")
+    plain = _sae(world, "external/upload__u2-plain")
+    start = datetime.utcnow()
+    _collect(start)
+    _explanation(world, plain, sae_key="s3://elsewhere/sae")
+    with pytest.raises(RuntimeError):
+        _collect(start + WEEK)
     assert world.saes.removed == []
 
 
