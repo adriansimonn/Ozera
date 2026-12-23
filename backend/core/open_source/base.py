@@ -9,7 +9,7 @@ import threading
 import torch
 
 from core.activation_limits import ActivationLimitError, max_capture_tokens
-from core.lens import open_source_readouts, top_tokens
+from core.lens import open_source_readouts, top_k_table
 from core.patching.hooks import add_input_hook
 from core.tensor_codec import encode_tensor
 from core.transformer.sampling import FINISH_EOS, FINISH_LENGTH, FINISH_STOP
@@ -665,21 +665,13 @@ class OpenSourceModelLoader(ABC):
             return None
 
         # logits_tensor shape: [1, seq_len, vocab_size]
-        logits = logits_tensor.float()
-        if logits.dim() == 3:
-            logits = logits[0]  # [seq_len, vocab_size]
+        logits = logits_tensor[0] if logits_tensor.dim() == 3 else logits_tensor  # [seq_len, vocab_size]
 
         seq_len, vocab_size = logits.shape
         actual_k = min(k, vocab_size)
 
-        # Top-K on GPU (ties in token ID order, as the logit lens's rows are)
-        top_indices = top_tokens(logits, actual_k)  # [seq_len, k]
-        top_values = torch.gather(logits, 1, top_indices)
-
-        # Softmax probabilities for the top-K values
-        # Use full logits for accurate softmax, then gather top-K probs
-        probs = torch.softmax(logits, dim=-1)
-        top_probs = torch.gather(probs, 1, top_indices)  # [seq_len, k]
+        # Top-K on GPU (ties in token ID order, as the logit lens's rows are), [seq_len, k] each
+        top_indices, top_values, top_probs = top_k_table(logits, actual_k)
 
         # Move to CPU and convert
         top_indices_list = top_indices.cpu().tolist()

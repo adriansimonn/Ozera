@@ -880,22 +880,14 @@ class _InferenceWorker:
         Returns:
             Dict with indices, values, probabilities, and decoded tokens
         """
-        import torch
-
-        logits = logits_tensor.float()
-        if logits.dim() == 3:
-            logits = logits[0]  # [seq_len, vocab_size]
-
+        logits = logits_tensor[0] if logits_tensor.dim() == 3 else logits_tensor  # [seq_len, vocab_size]
         seq_len, vocab_size = logits.shape
         actual_k = min(k, vocab_size)
 
         # Ties in token ID order, as the logit lens's rows are
-        from core.lens import top_tokens
+        from core.lens import top_k_table
 
-        top_indices = top_tokens(logits, actual_k)
-        top_values = torch.gather(logits, 1, top_indices)
-        probs = torch.softmax(logits, dim=-1)
-        top_probs = torch.gather(probs, 1, top_indices)
+        top_indices, top_values, top_probs = top_k_table(logits, actual_k)
 
         top_indices_list = top_indices.cpu().tolist()
         top_values_list = top_values.cpu().tolist()

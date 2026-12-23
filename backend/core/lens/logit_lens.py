@@ -17,6 +17,8 @@ LENS_TOP_K = 5
 
 # Logits held at once while reading a row ([positions, vocab], float32, and its softmax)
 CHUNK_VALUES = 24_000_000
+# And while a table of top tokens is built, where breaking ties takes 36 bytes a value for a moment
+TABLE_CHUNK_VALUES = 2_000_000
 
 
 def top_tokens(logits: torch.Tensor, k: int) -> torch.Tensor:
@@ -46,6 +48,23 @@ def top_tokens(logits: torch.Tensor, k: int) -> torch.Tensor:
         key = order * vocab + (vocab - 1 - torch.arange(vocab, device=logits.device))
         ids[rows] = torch.topk(key, k, dim=-1).indices
     return ids
+
+
+def top_k_table(logits: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """
+    The k highest tokens of every row of logits [n, vocab] (see top_tokens), their logits and their
+    probabilities, [n, min(k, vocab)] each.
+
+    A few rows at a time: over a whole sequence of a large vocabulary the softmax and the ties take
+    gigabytes, which no capture limit counts.
+    """
+    parts = []
+    for rows in logits.split(max(1, TABLE_CHUNK_VALUES // logits.shape[-1])):
+        rows = rows.float()
+        ids = top_tokens(rows, k)
+        parts.append((ids, rows.gather(1, ids), torch.softmax(rows, dim=-1).gather(1, ids)))
+    ids, values, probabilities = (torch.cat(column) for column in zip(*parts))
+    return ids, values, probabilities
 
 
 def _read_logits(

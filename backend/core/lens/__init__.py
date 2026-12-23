@@ -14,14 +14,14 @@ import torch
 from core.tensor_codec import encode_tensor
 
 from .attribution import attribute
-from .logit_lens import LENS_TOP_K, read_rows, top_tokens
+from .logit_lens import LENS_TOP_K, read_rows, top_k_table, top_tokens
 from .model import Capture, LensModel
 from .norms import FrozenNorm, LensError, frozen_norm
 
 __all__ = [
     "Capture", "FrozenNorm", "LensError", "LensModel", "LENS_TOP_K", "READOUTS",
     "attribute", "frozen_norm", "ozera_readouts", "open_source_readouts", "read_rows", "readouts",
-    "top_tokens",
+    "top_k_table", "top_tokens",
 ]
 
 # The keys both are stored under, next to top_k_logits

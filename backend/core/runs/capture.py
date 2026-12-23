@@ -174,20 +174,19 @@ def top_k_logits(logits: torch.Tensor, token_text: Callable[[int], str], k: int 
     {"indices", "values", "probabilities", "decoded_tokens" (each [seq, k]), "k", "seq_len"}.
     Ties are in token ID order, as the logit lens's rows are.
     """
-    from core.lens import top_tokens
+    from core.lens import top_k_table
 
-    values = logits.detach().float()
+    values = logits.detach()
     if values.dim() == 3:
         values = values[0]
     seq_len, vocab_size = values.shape
     k = min(k, vocab_size)
-    indices = top_tokens(values, k)
-    probabilities = torch.softmax(values, dim=-1).gather(1, indices)
+    indices, top_values, probabilities = top_k_table(values, k)
     ids = indices.cpu().tolist()
     texts = {token_id: token_text(token_id) for token_id in {i for row in ids for i in row}}
     return {
         "indices": ids,
-        "values": values.gather(1, indices).cpu().tolist(),
+        "values": top_values.cpu().tolist(),
         "probabilities": probabilities.cpu().tolist(),
         "decoded_tokens": [[texts[i] for i in row] for row in ids],
         "k": k,

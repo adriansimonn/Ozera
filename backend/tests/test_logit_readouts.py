@@ -17,7 +17,7 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from core.lens import Capture, LensError, LensModel, attribute, frozen_norm, ozera_readouts, read_rows, top_tokens  # noqa: E402
+from core.lens import Capture, LensError, LensModel, attribute, frozen_norm, ozera_readouts, read_rows, top_k_table, top_tokens  # noqa: E402
 from core.tensor_codec import to_float32  # noqa: E402
 from core.transformer.config import TransformerConfig  # noqa: E402
 from core.transformer.model_torch import TransformerLM  # noqa: E402
@@ -127,6 +127,43 @@ def test_ties_are_broken_a_few_rows_at_a_time(monkeypatch):
     # And nothing is asked for where nothing ties
     sizes.clear()
     assert top_tokens(torch.arange(30.0).view(3, 10), 2).tolist() == [[9, 8]] * 3 and not sizes
+
+
+def _table_builders() -> dict:
+    """The three places a sequence's table of top tokens is made: {name: logits [1, seq, vocab] -> table}."""
+    import services.modal_inference as mi
+    from core.open_source.smollm import SmolLMLoader
+    from core.runs.capture import top_k_logits
+
+    worker, loader = object.__new__(mi._InferenceWorker), SmolLMLoader("smollm-135m")
+    worker._tokenizer = loader.tokenizer = _Tokenizer()
+    return {
+        "stored": lambda logits: top_k_logits(logits, lambda i: f"<{i}>"),
+        "ozera": lambda logits: worker._logits_to_topk_data(logits, [], k=20),
+        "open": lambda logits: loader._logits_to_topk_data(logits),
+    }
+
+
+def test_a_token_table_is_built_a_few_rows_at_a_time(monkeypatch):
+    logits = torch.randn(64, 2000).to(torch.bfloat16) * 16
+    logits[::7] = 0
+    ids = top_tokens(logits, 20)
+    expected = (ids, logits.float().gather(1, ids), torch.softmax(logits.float(), dim=-1).gather(1, ids))
+    whole = {name: build(logits[None]) for name, build in _table_builders().items()}
+    for table in whole.values():
+        assert table["indices"] == expected[0].tolist() and table["values"] == expected[1].tolist()
+        assert table["probabilities"] == expected[2].tolist() and (table["k"], table["seq_len"]) == (20, 64)
+        assert table["decoded_tokens"][3][0] == f"<{table['indices'][3][0]}>"
+
+    # The softmax of a whole sequence takes gigabytes on a large vocabulary: no table does it at once
+    sizes, softmax = [], torch.softmax
+    monkeypatch.setattr("core.lens.logit_lens.TABLE_CHUNK_VALUES", 10_000)
+    monkeypatch.setattr(torch, "softmax", lambda values, dim: sizes.append(values.numel()) or softmax(values, dim=dim))
+    assert all(torch.equal(a, b) for a, b in zip(top_k_table(logits, 20), expected))
+    for name, build in _table_builders().items():
+        assert build(logits[None]) == whole[name]
+    assert len(sizes) == 4 * 13 and max(sizes) <= 10_000
+    assert [t.shape for t in top_k_table(logits[:2, :7], 20)] == [(2, 7)] * 3
 
 
 def test_frozen_norms():
