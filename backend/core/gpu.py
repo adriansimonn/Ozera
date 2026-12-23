@@ -16,9 +16,9 @@ def free_bytes() -> Optional[float]:
     return free + torch.cuda.memory_reserved() - torch.cuda.memory_allocated()
 
 
-def total_bytes() -> float:
-    """The GPU's memory (where there is one)."""
-    return torch.cuda.mem_get_info()[1]
+def own_bytes() -> float:
+    """What this process can have of the GPU's memory: all of it but CUDA's own share (where there is a GPU)."""
+    return torch.cuda.mem_get_info()[0] + torch.cuda.memory_reserved()
 
 
 def release() -> None:

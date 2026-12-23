@@ -24,6 +24,12 @@ class ActivationLimitError(ValueError):
     """A request would capture more activations than MAX_CAPTURE_BYTES allows."""
 
 
+def capture_bytes(num_layers: int, num_heads: int, hidden_dim: int, bytes_per_value: int) -> tuple[int, int]:
+    """What the activations captured of a sequence take: (bytes per pair of its tokens, bytes per token)."""
+    hidden_states = num_layers * HIDDEN_TENSORS_PER_LAYER + HIDDEN_TENSORS_OUTSIDE_LAYERS
+    return num_layers * num_heads * bytes_per_value, hidden_states * hidden_dim * bytes_per_value
+
+
 def max_capture_tokens(
     num_layers: int,
     num_heads: int,
@@ -37,8 +43,7 @@ def max_capture_tokens(
     Attention weights take num_layers * num_heads * n^2 values for n tokens, and hidden
     states (num_layers * 6 + 3) * hidden_dim * n; solves for the largest n that fits.
     """
-    a = num_layers * num_heads * bytes_per_value
-    b = (num_layers * HIDDEN_TENSORS_PER_LAYER + HIDDEN_TENSORS_OUTSIDE_LAYERS) * hidden_dim * bytes_per_value
+    a, b = capture_bytes(num_layers, num_heads, hidden_dim, bytes_per_value)
     return int((-b + math.sqrt(b * b + 4 * a * max_bytes)) / (2 * a))
 
 

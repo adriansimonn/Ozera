@@ -2027,7 +2027,7 @@ class _InferenceWorker:
         from core.diff.budget import DiffInputError
 
         free = gpu.free_bytes()
-        if free is not None and free < needed_bytes <= gpu.total_bytes():
+        if free is not None and free < needed_bytes <= gpu.own_bytes():
             self._forget_models()  # The run holds its own models
             free = gpu.free_bytes()
         if free is not None and free < needed_bytes:

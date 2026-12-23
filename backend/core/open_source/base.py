@@ -8,11 +8,12 @@ from typing import Callable, Optional
 import math
 import os
 import threading
+import time
 import torch
 from torch.overrides import TorchFunctionMode
 
 from core import gpu
-from core.activation_limits import ActivationLimitError, max_capture_tokens
+from core.activation_limits import ActivationLimitError, capture_bytes, max_capture_tokens
 from core.input_guard import RunRefused, finite_logits
 from core.lens import open_source_readouts, top_k_table
 from core.patching.hooks import add_input_hook
@@ -22,10 +23,15 @@ from .hooks import create_input_capture_hook
 from .registry import OPEN_SOURCE_MODELS, OpenSourceModelConfig
 
 
-# What a pass over a whole sequence takes on the GPU at its peak: eager attention, bytes for each head and pair of
-# tokens in one layer at a time (measured: 10.4, and 10.7 on Gemma 3), and what else comes with it
-ATTENTION_BYTES = 10.4
+# What a pass over a whole sequence takes on the GPU at its peak, for each pair of its tokens: eager attention, in one
+# layer at a time, bytes a head; and the masks (Gemma 3 has two). Measured with transformers' own models
+ATTENTION_BYTES = 10
+MASK_BYTES = 6
+# The logit lens and the table of top tokens, made a few rows at a time
+READOUT_BYTES = 0.5e9
 ROOM_MARGIN = 1.05
+# How long what was free after the other models had gone counts as the most there is
+ROOM_SECONDS = 60
 
 
 def get_hf_token() -> Optional[str]:
@@ -120,6 +126,8 @@ class OpenSourceModelLoader(ABC):
         self.lock = threading.RLock()
         # Gives GPU memory back for a long text (a worker lets go of the models nobody is running, too)
         self.make_room: Callable[[], None] = gpu.release
+        # When that was last done for a text's sake, and what was free then
+        self._most_room = (-math.inf, math.inf)
 
     @contextmanager
     def turn(self, should_stop: Optional[Callable[[], bool]] = None):
@@ -243,10 +251,13 @@ class OpenSourceModelLoader(ABC):
             self._eos_token_ids = list(dict.fromkeys(ids))
         return self._eos_token_ids
 
-    def _check_room(self, prompt_tokens: int, new_tokens: int, use_cache: bool) -> None:
+    def _check_room(self, prompt_tokens: int, new_tokens: int, use_cache: bool, captured: bool) -> None:
         """
         Refuse a generation that doesn't fit on the GPU, before it takes the memory that the
         container's other requests need.
+
+        Args:
+            captured: Its activations are captured afterwards, in a pass over the whole sequence
 
         Raises:
             RunRefused: with the length that fits
@@ -256,15 +267,30 @@ class OpenSourceModelLoader(ABC):
             return
         c = self.config
         head_dim = getattr(self.model.config, "head_dim", None) or c.hidden_dim // c.num_heads
-        # Per pair of tokens in the pass, and per token in the key/value cache (half precision, every layer)
-        pair, token = ATTENTION_BYTES * ROOM_MARGIN * c.num_heads, 4.0 * ROOM_MARGIN * c.num_layers * c.num_kv_heads * head_dim
-        # With the cache the prompt goes through whole, once; without it the sequence does at every step
-        longest = prompt_tokens if use_cache else prompt_tokens + new_tokens
-        needed = max(pair * longest ** 2 + token * longest, token * (prompt_tokens + new_tokens))
-        if needed > free:
-            own = sum(p.numel() * p.element_size() for p in self.model.parameters())
-            # The other models only go for a text that fits without them
-            (self.make_room if needed <= gpu.total_bytes() - own else gpu.release)()
+        whole = prompt_tokens + new_tokens
+        # With the cache the prompt goes through in one pass, without it the whole sequence does at every step
+        longest = prompt_tokens if use_cache else whole
+        # Bytes for each pair of a pass's tokens, and for each token in the key/value cache (two half-precision values
+        # for each of a head's dimensions, in every layer)
+        pair = ROOM_MARGIN * (ATTENTION_BYTES * c.num_heads + MASK_BYTES)
+        token = ROOM_MARGIN * 4 * c.num_layers * c.num_kv_heads * head_dim
+        needed = pair * longest ** 2 + token * longest
+        # What comes after the first pass if it writes all it may: most texts end long before, so it is made room for
+        # but none is refused for it
+        later = token * whole
+        if captured:
+            pairs, tokens = capture_bytes(c.num_layers, c.num_heads, c.hidden_dim, 2)
+            later = max(later, (pair + pairs) * whole ** 2 + (tokens + 2 * c.vocab_size) * whole + READOUT_BYTES)
+        if max(needed, later) > free:
+            weights = sum(p.numel() * p.element_size() for p in self.model.parameters())
+            now, (looked, most) = time.monotonic(), self._most_room
+            # The other models only go for a text that fits without them, and not again and again for one that didn't
+            # because of what is running
+            if needed <= min(gpu.own_bytes() - weights, most if now - looked < ROOM_SECONDS else math.inf):
+                self.make_room()
+                self._most_room = (now, gpu.free_bytes())
+            else:
+                gpu.release()
             free = gpu.free_bytes()
         if needed > free:
             fits = int((math.sqrt(token ** 2 + 4 * pair * max(free, 0)) - token) / (2 * pair)) - (longest - prompt_tokens)
@@ -286,6 +312,7 @@ class OpenSourceModelLoader(ABC):
         should_stop: Optional[Callable[[], bool]],
         streamer=None,
         use_cache: bool = True,
+        captured: bool = False,
     ) -> tuple[torch.Tensor, str]:
         """
         Run model.generate() for one prompt (caller holds self.lock).
@@ -296,6 +323,7 @@ class OpenSourceModelLoader(ABC):
                 regardless of them
             should_stop: Checked after each token; generation ends once it returns True
             streamer: Optional transformers streamer that receives tokens as they're generated
+            captured: Its activations will be captured afterwards: there has to be room for that, too
 
         Returns:
             (the sequence's token IDs including the prompt, the finish reason)
@@ -304,7 +332,7 @@ class OpenSourceModelLoader(ABC):
             RunRefused: the GPU has no room for it
         """
         prompt_tokens = inputs.input_ids.shape[1]
-        self._check_room(prompt_tokens, max_new_tokens, use_cache)
+        self._check_room(prompt_tokens, max_new_tokens, use_cache, captured)
 
         # Temperature <= 0 or very close to 0 should use greedy decoding
         if temperature <= 0.01:
@@ -352,7 +380,8 @@ class OpenSourceModelLoader(ABC):
                 raise
             # Leaving this block lets go of the error, and with it of every tensor its frames hold
         if generated_ids is None:
-            gpu.release()
+            # (there was room for it by the reckoning above, so this isn't one that never fits)
+            self.make_room()
             raise RunRefused(
                 f"{self.config.display_name}'s GPU has no memory left for this text right now. "
                 "Use a shorter one, or try again in a few minutes."
@@ -524,7 +553,7 @@ class OpenSourceModelLoader(ABC):
             # Step 1: Generate tokens.
             generated_ids, finish_reason = self._generate(
                 inputs, max_new_tokens, temperature, top_k, top_p, do_sample,
-                stop_at_eos, should_stop, streamer=streamer,
+                stop_at_eos, should_stop, streamer=streamer, captured=True,
             )
 
             total_tokens = generated_ids.shape[0]
