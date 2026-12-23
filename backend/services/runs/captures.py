@@ -38,7 +38,7 @@ logger = logging.getLogger(__name__)
 
 # What a capture serves by name besides its flow and attention
 TENSOR_NAMES = ("top_k_logits", "logit_lens", "logit_attribution")
-# Attention URLs signed for a model whose layer count isn't known (an uploaded model whose file couldn't be read)
+# Attention URLs signed at most, and for a model whose layer count isn't known (an uploaded model whose file couldn't be read)
 MAX_SIGNED_LAYERS = 64
 # A worker's write URLs outlast a cold start, a queue and the longest generation
 PUT_URL_SECONDS = 3600
@@ -106,7 +106,7 @@ def _signed_parts(user_id: int, run_id: str, num_layers: Optional[int]) -> Optio
     if presign is None or not getattr(blobstore, "presign", True):
         return None
     prefix = store.run_prefix(user_id, run_id)
-    names = [codec.CORE] + [codec.attention_part(layer) for layer in range(num_layers or MAX_SIGNED_LAYERS)]
+    names = [codec.CORE] + [codec.attention_part(layer) for layer in range(min(num_layers or MAX_SIGNED_LAYERS, MAX_SIGNED_LAYERS))]
     return {name: presign(prefix + codec.part_file(name), codec.part_type(name), codec.ENCODING, expires=PUT_URL_SECONDS) for name in names}
 
 
