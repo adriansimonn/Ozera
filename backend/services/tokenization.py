@@ -10,8 +10,8 @@ the file can't be fetched (no network, a gated model without HF_TOKEN), there's 
 for that model and callers fall back to what they did before: estimating from characters, and
 letting the worker check.
 
-Every route tokenizes in the threads kept for it here (tokenize, ozera_counts), and reads an
-uploaded file in one of its own (read_file).
+Every route reads its texts, and an uploaded file of them, in the threads kept for that here
+(tokenize, ozera_counts).
 """
 
 import asyncio
@@ -38,28 +38,23 @@ _failed: dict[str, float] = {}
 _lock = asyncio.Lock()
 
 # The threads texts are read in: neither the event loop's nor those that others share (FastAPI's,
-# where a sign-in is checked, and asyncio's, where runs are stored)
-_threads = ThreadPoolExecutor(max_workers=2, thread_name_prefix="tokenize")
-# Uploaded files are read one at a time: a file takes seconds, and many times its size in memory
-_file_thread = ThreadPoolExecutor(max_workers=1, thread_name_prefix="read-file")
+# where a sign-in is checked, and asyncio's, where runs are stored). By their size, so that none
+# waits behind much longer ones: a prompt takes a few milliseconds, the texts of a run up to a
+# second, and an uploaded file seconds, and many times its size in memory.
+SHORT, LONG = 20_000, 10_000_000
+_short = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tokenize-short")
+_long = ThreadPoolExecutor(max_workers=2, thread_name_prefix="tokenize-long")
+_longest = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tokenize-longest")
 
 T = TypeVar("T")
 
 
-async def _wait(threads: ThreadPoolExecutor, db: Session, work: Callable[..., T], *args) -> T:
+async def tokenize(db: Session, size: int, work: Callable[..., T], *args) -> T:
+    """What work(*args) returns, which reads (tokenizes, parses) a request's texts of `size` characters together."""
     # The request's database connection goes back first: a queue here must not hold those that others need
     db.commit()
+    threads = _short if size <= SHORT else _long if size <= LONG else _longest
     return await asyncio.get_running_loop().run_in_executor(threads, work, *args)
-
-
-async def tokenize(db: Session, work: Callable[..., T], *args) -> T:
-    """What work(*args) returns, which tokenizes a request's texts."""
-    return await _wait(_threads, db, work, *args)
-
-
-async def read_file(db: Session, work: Callable[..., T], *args) -> T:
-    """What work(*args) returns, which reads (parses, counts) an uploaded file."""
-    return await _wait(_file_thread, db, work, *args)
 
 
 async def ozera_counts(db: Session, texts: Sequence[str]) -> list[int]:
@@ -68,7 +63,7 @@ async def ozera_counts(db: Session, texts: Sequence[str]) -> list[int]:
         tokenizer = get_tokenizer()
         return [tokenizer.count(text) for text in texts]
 
-    return await tokenize(db, count)
+    return await tokenize(db, sum(len(text) for text in texts), count)
 
 
 class HubVocabulary:
@@ -100,12 +95,14 @@ def _load(model_id: str):
     return Tokenizer.from_pretrained(OPEN_SOURCE_MODELS[model_id].hf_id, token=os.getenv("HF_TOKEN") or None)
 
 
-async def ensure(model_id: str) -> bool:
+async def ensure(db: Session, model_id: str) -> bool:
     """Load an open-weight model's tokenizer if it isn't yet; whether it's there to use. Ozera models' always is."""
     if model_id not in OPEN_SOURCE_MODELS or model_id in _tokenizers:
         return True
     if time.time() - _failed.get(model_id, 0.0) < RETRY_SECONDS:
         return False
+    # (a download: the database connection goes back first, as in tokenize)
+    db.commit()
     async with _lock:
         if model_id in _tokenizers:
             return True

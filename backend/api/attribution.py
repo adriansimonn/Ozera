@@ -16,7 +16,7 @@ from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
 from sqlalchemy.orm import Session
 
 from api.error_utils import safe_detail
-from api.probes import _check_least, _is_instruct, _model_specs, _wire
+from api.probes import _check_least, _is_instruct, _model_specs, _read_rows, _wire
 from api.schemas.attribution import (
     AblateRequest,
     AblateResponse,
@@ -46,7 +46,6 @@ from core.attribution.pairs import prepare
 from core.attribution.tasks import INDUCTION_LENGTH, TASKS, build_pairs, normalize_rows, parse_upload, task_summary
 from core.open_source import OPEN_SOURCE_MODELS, get_gpu_tier
 from core.probes.budget import MAX_RUN_SECONDS
-from core.probes.datasets import DatasetParseError
 from db import get_db
 from middleware.auth_middleware import get_current_user, get_optional_current_user
 from middleware.rate_limit import limiter
@@ -98,11 +97,7 @@ async def parse_pairs(
 
     Nothing is stored: the rows are sent back to be used in a run.
     """
-    try:
-        parsed = await tokenization.read_file(db, parse_upload, file.filename or "", await file.read())
-    except DatasetParseError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    return {"filename": file.filename or "", **parsed}
+    return await _read_rows(db, file, parse_upload)
 
 
 @router.get("/models", response_model=list[AttributionModelInfo])
@@ -219,8 +214,9 @@ async def _sizes(db: Session, model_id: str, specs: ModelSpecs, spec: dict) -> _
         vocabulary = tokenization.vocabulary(model_id, specs.max_seq_len, specs.vocab_size)
         return prepare(vocabulary, spec) if vocabulary is not None else None
 
+    chars = sum(len(row["clean"]) + len(row["corrupted"]) for row in spec.get("rows") or [])
     try:
-        prepared = await tokenization.tokenize(db, read)
+        prepared = await tokenization.tokenize(db, chars, read)
     except AttributionInputError as e:
         raise HTTPException(status_code=400, detail=str(e))
     if prepared is not None:
@@ -283,7 +279,7 @@ async def estimate_for(db: Session, current_user: User, body: EstimateRequest) -
     specs = await _model_specs(db, current_user.id, body.model)
     body.pairs = await own_pairs(db, current_user.id, body.pairs)
     spec, _ = _worker_spec(body.pairs)
-    await tokenization.ensure(body.model)
+    await tokenization.ensure(db, body.model)
     sizes = await _sizes(db, body.model, specs, spec)
     cells = body.cells or []
     seconds = _seconds(body.kind, body.model, specs, sizes, _cell_tokens(cells, sizes), body.methods or ABLATION_METHODS)
@@ -348,7 +344,7 @@ async def run_sweep_for(db: Session, current_user: User, body: SweepRequest) -> 
     body.pairs = await own_pairs(db, current_user.id, body.pairs)
     spec, name = _worker_spec(body.pairs)
     _check_least(db, current_user.id, body.model)
-    await tokenization.ensure(body.model)
+    await tokenization.ensure(db, body.model)
     _check_run(db, current_user.id, body.model, _seconds("sweep", body.model, specs, await _sizes(db, body.model, specs, spec)))
 
     try:
@@ -413,7 +409,7 @@ async def verify_for(db: Session, current_user: User, body: VerifyRequest) -> di
     _check_shape(specs, [cell.layer for cell in body.cells], [cell.head for cell in body.cells])
     parent = parent_of(db, current_user.id, body.parent_run_id, "attribution_verify", body.model)
     _check_least(db, current_user.id, body.model)
-    await tokenization.ensure(body.model)
+    await tokenization.ensure(db, body.model)
     sizes = await _sizes(db, body.model, specs, spec)
     _check_run(db, current_user.id, body.model, _seconds("verify", body.model, specs, sizes, _cell_tokens(body.cells, sizes)))
 
@@ -487,7 +483,7 @@ async def ablate_for(db: Session, current_user: User, body: AblateRequest) -> di
     parent = parent_of(db, current_user.id, body.parent_run_id, "attribution_ablate", body.model)
     methods = [method for method in ABLATION_METHODS if method in body.methods]
     _check_least(db, current_user.id, body.model)
-    await tokenization.ensure(body.model)
+    await tokenization.ensure(db, body.model)
     sizes = await _sizes(db, body.model, specs, spec)
     _check_run(db, current_user.id, body.model, _seconds("ablate", body.model, specs, sizes, methods=methods))
 

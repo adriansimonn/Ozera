@@ -1,8 +1,8 @@
 """
 Tokenizing (core/tokenizer, services/tokenization.py): a long text is encoded in pieces, which
-changes no token and takes time in proportion to it; a request's texts are tokenized in threads
-of their own, after the checks that need no tokens, and uploaded files are read in another, one
-at a time; and a generation's prompt is one its model can read.
+changes no token and takes time in proportion to it; a request's texts and uploaded files are
+read in threads of their own, short ones apart from long ones, after the checks that need no
+tokens; and a generation's prompt is one its model can read.
 Run from backend/: python -m pytest tests/test_tokenizer.py
 """
 
@@ -143,7 +143,7 @@ class _Session:
         self.commits += 1
 
 
-def test_texts_are_tokenized_in_threads_of_their_own():
+def test_texts_are_read_in_threads_of_their_own_by_their_size():
     from services import tokenization
 
     async def main():
@@ -151,20 +151,22 @@ def test_texts_are_tokenized_in_threads_of_their_own():
 
         def work():
             assert go.wait(20)
-            return threading.current_thread().name
+            return threading.current_thread().name.rpartition("_")[0]
 
-        jobs = [asyncio.create_task(tokenization.tokenize(db, work)) for _ in range(40)]
-        file = asyncio.create_task(tokenization.read_file(db, work))
+        sizes = [size for size in (tokenization.SHORT + 1, tokenization.LONG, tokenization.LONG + 1) for _ in range(20)]
+        jobs = [asyncio.create_task(tokenization.tokenize(db, size, work)) for size in sizes]
         await asyncio.sleep(0.05)
         # Meanwhile nothing others need is held: not the event loop, nor the threads they share, nor a database connection
-        assert db.commits == 41 and not any(job.done() for job in [*jobs, file])
+        assert db.commits == 60 and not any(job.done() for job in jobs)
         assert await asyncio.wait_for(asyncio.to_thread(lambda: "free"), 5) == "free"
+        # And no text waits behind much longer ones
+        for size in (0, tokenization.SHORT):
+            assert await asyncio.wait_for(tokenization.tokenize(db, size, lambda: threading.current_thread().name), 5) == "tokenize-short_0"
         go.set()
-        names = set(await asyncio.gather(*jobs))
-        assert len(names) == 2 and all(name.startswith("tokenize") for name in names)
-        assert (await file).startswith("read-file")
+        assert await asyncio.gather(*jobs) == ["tokenize-long"] * 40 + ["tokenize-longest"] * 20
+        assert (tokenization._long._max_workers, tokenization._longest._max_workers) == (2, 1)
         with pytest.raises(ZeroDivisionError):
-            await tokenization.tokenize(db, lambda: 1 / 0)
+            await tokenization.tokenize(db, 1, lambda: 1 / 0)
 
     # Two event loops, one after the other
     asyncio.run(main())
@@ -187,6 +189,22 @@ def test_the_tokenizer_is_first_loaded_in_its_threads(app):  # noqa: F811
     assert app.client.get(f"/models/{CUSTOM}").json()["vocab_size"] == 50257 and not loaded
 
 
+SIGNED_IN = {"Authorization": "Bearer token"}
+
+
+def _sign_in(app) -> None:  # noqa: F811
+    """Requests with SIGNED_IN go through the real sign-in as the fixture's user: its session is then the route's, as it is in production."""
+    import api.main as main
+    from middleware import auth_middleware
+    from models.database import User
+
+    main.app.dependency_overrides.pop(auth_middleware.get_current_user)
+    user = app.db.get(User, app.users[0])
+    user.supabase_user_id, user.last_seen_at = "login-1", datetime.utcnow()
+    app.db.commit()
+    app.monkeypatch.setattr(auth_middleware, "verify_supabase_token", lambda token: {"sub": "login-1", "email": "runs@example.com"})
+
+
 WAITING = {
     "a visualized generation": lambda client: client.post("/generate/with-activations/stream", json={"model": CUSTOM, "prompt": "word " * 70, "max_tokens": 5}),
     "a price for Model Diff": lambda client: client.post("/diff/estimate", json={"base": "nano", "other": CUSTOM, "kind": "patch", "prompt": "One two three"}),
@@ -205,16 +223,9 @@ def test_a_request_waiting_for_its_turn_holds_no_connection(app, file_volumes, n
     from sqlalchemy.pool import Pool
 
     import api.main as main
-    from middleware import auth_middleware
-    from models.database import User
     from services import tokenization
 
-    # The real sign-in, whose session is the route's
-    main.app.dependency_overrides.pop(auth_middleware.get_current_user)
-    user = app.db.get(User, app.users[0])
-    user.supabase_user_id, user.last_seen_at = "login-1", datetime.utcnow()
-    app.db.commit()
-    app.monkeypatch.setattr(auth_middleware, "verify_supabase_token", lambda token: {"sub": "login-1", "email": "runs@example.com"})
+    _sign_in(app)
     held, go = [], threading.Event()
 
     def taken(connection, record, proxy):
@@ -223,18 +234,24 @@ def test_a_request_waiting_for_its_turn_holds_no_connection(app, file_volumes, n
     def returned(connection, record):
         held.remove(record)
 
+    threads = (tokenization._short, tokenization._long, tokenization._longest)
+
     async def run():
-        signed_in = {"Authorization": "Bearer token"}
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://test", headers=signed_in) as client:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://test", headers=SIGNED_IN) as client:
             request = asyncio.create_task(WAITING[name](client))
-            await asyncio.sleep(0.4)
+            for _ in range(500):
+                await asyncio.sleep(0.01)
+                if request.done() or any(pool._work_queue.qsize() for pool in threads):
+                    break
             assert not request.done() and not held
             go.set()
             return await request
 
     event.listen(Pool, "checkout", taken)
     event.listen(Pool, "checkin", returned)
-    busy = [threads.submit(go.wait, 20) for threads in (tokenization._threads, tokenization._threads, tokenization._file_thread)]
+    busy = [pool.submit(go.wait, 20) for pool in threads for _ in range(pool._max_workers)]
+    while any(pool._work_queue.qsize() for pool in threads):
+        time.sleep(0.01)
     try:
         assert asyncio.run(run()).status_code in (200, 400)
     finally:
@@ -244,44 +261,81 @@ def test_a_request_waiting_for_its_turn_holds_no_connection(app, file_volumes, n
     assert all(work.result(5) for work in busy)
 
 
-def test_uploaded_files_are_read_off_the_event_loop_one_at_a_time(app, file_volumes):  # noqa: F811
+def test_long_uploads_take_turns_and_nobody_else_waits_for_them(app, file_volumes):  # noqa: F811
     import httpx
 
     import api.main as main
+    from services import tokenization
 
     text = "The quick brown fox jumps over the lazy dog. " * 700
-    seen, go, count = [], threading.Event(), bpe_tokenizer.BPETokenizer.count
+    seen, go, count = [], threading.Semaphore(0), bpe_tokenizer.BPETokenizer.count
 
     def slow(self, given):
         if given == text:
             seen.append(threading.current_thread().name)
-            assert go.wait(20)
+            assert go.acquire(timeout=20)
         return count(self, given)
 
     app.monkeypatch.setattr(bpe_tokenizer.BPETokenizer, "count", slow)
+    app.monkeypatch.setattr(tokenization, "LONG", len(text) - 1)
 
     async def run():
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://test") as client:
-            uploads = [
-                asyncio.create_task(client.post("/datasets/upload", files={"file": (f"{i}.txt", text.encode(), "text/plain")})) for i in range(3)
-            ]
-            for _ in range(200):
-                await asyncio.sleep(0.01)
-                if seen:
-                    break
-            rows = asyncio.create_task(client.post("/probes/datasets/parse", files={"file": ("rows.csv", b"text,label\na,1\nb,0\n", "text/csv")}))
-            await asyncio.sleep(0.1)
-            # Meanwhile the site answers and prompts are tokenized, and the other files wait for their turn
-            assert (await client.get("/robots.txt")).status_code == 200 and len(seen) == 1 and not rows.done()
+            # One after the other (the SQLite of these tests has one connection for all), each until it's in its thread or waits for it
+            uploads = []
+            for i in range(3):
+                uploads.append(asyncio.create_task(client.post("/datasets/upload", files={"file": (f"{i}.txt", text.encode(), "text/plain")})))
+                for _ in range(500):
+                    await asyncio.sleep(0.01)
+                    if len(seen) + tokenization._longest._work_queue.qsize() > i:
+                        break
+            # Meanwhile the site answers, prompts are priced and small files are read
+            assert (await client.get("/robots.txt")).status_code == 200
+            rows = await client.post("/probes/datasets/parse", files={"file": ("rows.csv", b"text,label\na,1\nb,0\n", "text/csv")})
+            assert rows.status_code == 200 and len(rows.json()["rows"]) == 2
             priced = await client.post("/diff/estimate", json={"base": "nano", "other": CUSTOM, "kind": "patch", "prompt": "One two three"})
             assert priced.status_code == 200 and priced.json()["estimated_tokens"] == 3
-            go.set()
-            return await asyncio.gather(rows, *uploads)
+            assert len(seen) == 1 and not any(upload.done() for upload in uploads)
+            answers = []
+            for upload in uploads:
+                go.release()
+                answers.append(await upload)
+            return answers
 
-    rows, *answers = asyncio.run(run())
-    assert len(rows.json()["rows"]) == 2 and [answer.status_code for answer in answers] == [200] * 3
+    answers = asyncio.run(run())
+    assert [answer.status_code for answer in answers] == [200] * 3
     assert {answer.json()["num_tokens"] for answer in answers} == {len(_plain(text))}
-    assert len(seen) == 3 and all(name.startswith("read-file") for name in seen)
+    assert len(seen) == 3 and all(name.startswith("tokenize-longest") for name in seen)
+
+
+@pytest.mark.parametrize("path, header, row", [("/probes/datasets/parse", "text,label", "a{},1"), ("/attribution/tasks/parse", "clean,corrupted", "a{},b")])
+def test_a_file_of_rows_is_read_in_its_turn_and_no_further_than_its_limit(app, path, header, row):  # noqa: F811
+    from starlette.datastructures import UploadFile
+
+    from core.probes.datasets import MAX_UPLOAD_BYTES
+    from services import tokenization
+
+    async def too_early(self, size=-1):
+        raise AssertionError("read before its turn")
+
+    app.monkeypatch.setattr(UploadFile, "read", too_early)
+    read, run = [], tokenization.tokenize
+
+    async def noted(db, size, work):
+        file = next(cell.cell_contents for cell in work.__closure__ if isinstance(cell.cell_contents, UploadFile))
+        assert file.file.tell() == 0
+        try:
+            return await run(db, size, work)
+        finally:
+            read.append((size, file.file.tell()))
+
+    app.monkeypatch.setattr(tokenization, "tokenize", noted)
+    lines = [header, *(row.format(i) for i in range(10))]
+    data = "\n".join(lines).encode() + b"\n"
+    assert app.client.post(path, files={"file": ("rows.csv", data.replace(b"a3,1", b"a3,0"), "text/csv")}).status_code == 200
+    refused = app.client.post(path, files={"file": ("rows.csv", b"x" * (MAX_UPLOAD_BYTES + 100_000), "text/csv")})
+    assert refused.status_code == 400 and refused.json()["detail"] == "The file is larger than 4MB"
+    assert read == [(len(data), len(data)), (MAX_UPLOAD_BYTES, MAX_UPLOAD_BYTES + 1)]
 
 
 def test_an_uploaded_dataset_without_spaces_is_taken(app, file_volumes):  # noqa: F811

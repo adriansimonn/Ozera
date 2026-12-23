@@ -13,7 +13,7 @@ probe goes with the generation endpoints in api/main.py (see monitor_probe).
 
 import json
 import logging
-from typing import Optional
+from typing import Callable, Optional
 
 import numpy as np
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
@@ -76,7 +76,7 @@ from core.probes.budget import (
     estimate_sae_seconds,
     estimate_tokens,
 )
-from core.probes.datasets import DatasetParseError, builtin_datasets, dataset_summary, parse_upload
+from core.probes.datasets import MAX_UPLOAD_BYTES, DatasetParseError, builtin_datasets, dataset_summary, parse_upload
 from core.probes.sae import OZERA_SAE_MODELS, external_residual_layer
 from core.probes.split import group_ids, split_indices
 from core.tensor_codec import RAW_ENCODING, to_wire
@@ -148,6 +148,21 @@ def _check_least(db: Session, user_id: int, model_id: str) -> None:
     """Refuse (402) a user who couldn't pay for the smallest run on a model, before a run's texts are tokenized to price it."""
     if not check_sufficient_balance(db, user_id, min_gpu_request_charge(model_id)):
         raise HTTPException(status_code=402, detail="INSUFFICIENT_CREDITS")
+
+
+async def _read_rows(db: Session, file: UploadFile, parse: Callable[[str, bytes], dict]) -> dict:
+    """
+    An uploaded file of rows as `parse` reads it, with its name. It's read when its turn comes
+    (until then it stays where it was received), and a byte over the limit is enough to refuse it.
+    """
+    name = file.filename or ""
+    try:
+        parsed = await tokenization.tokenize(
+            db, min(file.size or 0, MAX_UPLOAD_BYTES), lambda: parse(name, file.file.read(MAX_UPLOAD_BYTES + 1)),
+        )
+    except DatasetParseError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"filename": name, **parsed}
 
 
 async def _ozera_token_counts(db: Session, texts: list[str], specs: ModelSpecs) -> list[int]:
@@ -223,13 +238,10 @@ async def parse_dataset(
 
     Nothing is stored: the rows are sent back to be used in a training request.
     """
-    try:
-        parsed = await tokenization.read_file(db, parse_upload, file.filename or "", await file.read())
-    except DatasetParseError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+    parsed = await _read_rows(db, file, parse_upload)
     if len(parsed["rows"]) > MAX_EXAMPLES:
         raise HTTPException(status_code=400, detail=f"Datasets can have at most {MAX_EXAMPLES} rows")
-    return {"filename": file.filename or "", **parsed}
+    return parsed
 
 
 # Models
