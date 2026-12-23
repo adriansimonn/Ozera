@@ -228,21 +228,25 @@ def test_a_context_window_is_as_long_as_the_models_other_sizes_let_it():
 
 
 def test_a_model_has_parameters_for_the_layers_heads_and_neurons_it_names():
+    from core.attribution.budget import MAX_PROMPT_TOKENS
     from core.probes.budget import MAX_SEQUENCE_TOKENS
-    from core.transformer.checkpoint import LONGEST_TEXT
+    from core.transformer.checkpoint import VALUES_PER_TOKEN
 
-    assert LONGEST_TEXT == MAX_SEQUENCE_TOKENS
+    assert list(VALUES_PER_TOKEN) == [MAX_PROMPT_TOKENS, MAX_SEQUENCE_TOKENS]
     # The largest numbers of layers and heads, in a model with the parameters for them; then nano with more of either
     assert _sized(num_layers=64, num_heads=64, d_model=640, d_ff=2560, max_seq_len=128)["num_layers"] == 64
     assert _sized(num_layers=12, num_heads=12, d_model=768, d_ff=3072, max_seq_len=1024)["num_heads"] == 12
     for layers, heads in ((12, 6), (6, 12)):
         assert _sized(num_layers=layers, num_heads=heads, d_model=192, d_ff=768, max_seq_len=1024)["num_layers"] == layers
+    # Small models need none for a few: here TinyStories' 1M and 3M
+    for width in (64, 128):
+        assert _sized(num_layers=8, num_heads=16, d_model=width, d_ff=4 * width, max_seq_len=1024)["num_heads"] == 16
     # Others have them for a shorter window only, or for none
-    small = {"num_layers": 8, "num_heads": 8, "d_model": 64, "d_ff": 256}
-    with pytest.raises(InvalidCheckpointError, match="max_seq_len can be 404 at most for a model with these layers, heads and neurons and 3,647,168 parameters"):
-        _sized(**small, max_seq_len=512)
-    assert _sized(**small, max_seq_len=404)["max_seq_len"] == 404
-    for sizes, longest in (({"num_layers": 64, "num_heads": 64}, 7), ({"num_layers": 7, "num_heads": 64}, 57), ({"num_layers": 64, "d_ff": 32_768, "d_model": 2}, 0)):
+    wide = {"num_layers": 12, "num_heads": 16, "d_model": 256, "d_ff": 1024}
+    with pytest.raises(InvalidCheckpointError, match="max_seq_len can be 837 at most for a model with these layers, heads and neurons and 2[\\d,]+ parameters"):
+        _sized(**wide, max_seq_len=1024)
+    assert _sized(**wide, max_seq_len=837)["max_seq_len"] == 837
+    for sizes, longest in (({"num_layers": 64, "num_heads": 64}, 7), ({"num_layers": 7, "num_heads": 64}, 95), ({"num_layers": 64, "d_ff": 32_768, "d_model": 2}, 0)):
         with pytest.raises(InvalidCheckpointError, match=f"max_seq_len can be {longest} at most"):
             _sized(**sizes, max_seq_len=128)
 

@@ -20,11 +20,11 @@ MAX_HEADER_BYTES = 1024 * 1024
 MAX_SIZES = {"vocab_size": 300_000, "d_model": 8192, "num_layers": 64, "num_heads": 64, "d_ff": 65_536, "max_seq_len": 4096}
 # Values a pass over a model's whole context window may compute: 2 GB as float32 (mini's, at 1,024 positions: 0.6 GB)
 MAX_PASS_VALUES = 2**29
-# Parameters a model has at least for each value its layers compute for one token of a text (nano 290, mini 600). The
-# labs price and limit a run by the parameters alone, and with fewer the values would take most of the GPU's time.
+# Values a model's layers may compute for one token of a text of this many: the longest that Attribution reads and that any
+# lab does (core/attribution/budget.py, core/probes/budget.py). mini computes 28,000 and 86,000
+VALUES_PER_TOKEN = {128: 45_000, 1024: 140_000}
+# More take this many parameters each, by which the labs estimate how long a run takes (nano has 290 for each, mini 600)
 PARAMETERS_PER_VALUE = 128
-# The longest text the labs read (core/probes/budget.py), in tokens
-LONGEST_TEXT = 1024
 
 # Used when neither the metadata nor the tensor shapes give a value (nano-like)
 DEFAULT_VOCAB_SIZE = 50257
@@ -205,8 +205,8 @@ def config_from_checkpoint(
         """Whether a model of these sizes may have this long a context window."""
         if positions * (config.vocab_size + per_token(positions)) > MAX_PASS_VALUES:
             return False
-        of_these = parameters - (config.max_seq_len - positions) * config.d_model
-        return PARAMETERS_PER_VALUE * per_token(min(positions, LONGEST_TEXT)) <= of_these
+        enough = (parameters - (config.max_seq_len - positions) * config.d_model) // PARAMETERS_PER_VALUE
+        return all(per_token(min(positions, tokens)) <= max(values, enough) for tokens, values in VALUES_PER_TOKEN.items())
 
     longest = next((positions for positions in range(config.max_seq_len, 0, -1) if fits(positions)), 0)
     if longest < config.max_seq_len:
