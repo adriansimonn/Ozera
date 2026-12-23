@@ -432,18 +432,19 @@ def _check_balance(db: Session, user_id: int, body: GenerateRequest) -> None:
         )
 
 
-async def _check_visualizable(db: Session, user_id: int, body: GenerateRequest) -> None:
+async def _visualized_window(db: Session, user_id: int, body: GenerateRequest) -> Optional[int]:
+    """The context window a visualization has to fit in: an Ozera model's, if it's known."""
+    return None if body.model in OPEN_SOURCE_MODELS else (await model_specs(db, user_id, body.model)).max_seq_len
+
+
+async def _check_visualizable(db: Session, body: GenerateRequest, context_len: Optional[int]) -> None:
     """
-    Refuse a visualization the user couldn't pay for, then one of an Ozera model that can't
-    fit its context window.
+    Refuse a visualization of an Ozera model that can't fit its context window (_visualized_window).
 
     Ozera models are only visualized within their context window. The worker checks too;
     checking here first starts no GPU for a request that would fail. Open-ended generation
     (stop_at_eos) is fitted to the window instead, so only the prompt has to leave room.
     """
-    context_len = None if body.model in OPEN_SOURCE_MODELS else (await model_specs(db, user_id, body.model)).max_seq_len
-    # Before the prompt is tokenized
-    _check_balance(db, user_id, body)
     if context_len is None:
         return
     [prompt_tokens] = await tokenization.ozera_counts(db, [body.prompt])
@@ -505,7 +506,9 @@ async def generate_with_activations_for(db: Session, current_user: User, body: G
     user_id = current_user.id
     model = resolve_model(db, user_id, body.model)
     await _check_prompt_length(db, user_id, body)
-    await _check_visualizable(db, user_id, body)
+    context_len = await _visualized_window(db, user_id, body)
+    _check_balance(db, user_id, body)
+    await _check_visualizable(db, body, context_len)
 
     plan = captures.plan(model, body)
     run_id = run_store.open_stream(db, user_id, body.model, None, capture=plan)
@@ -608,7 +611,10 @@ async def generate_with_activations_stream(
     model = resolve_model(db, user_id, body.model)
     await _check_prompt_length(db, user_id, body)
     probe = await monitor_probe(db, user_id, body.probe_id, body.model) if body.probe_id is not None else None
-    await _check_visualizable(db, user_id, body)
+    context_len = await _visualized_window(db, user_id, body)
+    # What is read is read, and the balance checked, before the prompt is tokenized
+    _check_balance(db, user_id, body)
+    await _check_visualizable(db, body, context_len)
     plan = captures.plan(model, body)
     charged_usd, hold_id = _charge_before_streaming(db, user_id, body, capture=plan)
     job = await _capture_job(db, user_id, body, hold_id, plan)

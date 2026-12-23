@@ -130,10 +130,10 @@ def _generate_request(db: Session, user: User, args: dict):
 
 
 async def quote_generate(db: Session, user: User, ctx: ToolContext, args: dict) -> RunQuote:
-    from api.main import _check_visualizable, generation_estimate
+    from api.main import _check_visualizable, _visualized_window, generation_estimate
 
     body = _generate_request(db, user, args)
-    await _check_visualizable(db, user.id, body)
+    await _check_visualizable(db, body, await _visualized_window(db, user.id, body))
     estimate = generation_estimate(body)
     tokens = f"until end of sequence, at most {body.max_tokens}" if body.stop_at_eos else f"{body.max_tokens}"
     return RunQuote(
