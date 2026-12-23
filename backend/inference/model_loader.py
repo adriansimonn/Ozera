@@ -14,7 +14,7 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
-from core.transformer.model_torch import TransformerLM
+from core.transformer.model_torch import TransformerLM, load_checkpoint
 from core.transformer.config import TransformerConfig
 
 
@@ -80,11 +80,7 @@ class ModelLoader:
             model.eval()
         else:
             # Load .pt format (legacy)
-            checkpoint = torch.load(
-                checkpoint_path,
-                map_location=device,
-                weights_only=False
-            )
+            checkpoint = load_checkpoint(checkpoint_path, device)
 
             config = checkpoint['config']
 

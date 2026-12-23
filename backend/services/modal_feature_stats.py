@@ -95,8 +95,6 @@ VOLUMES = {"/models": models_volume, "/hf_cache": hf_volume, "/saes": saes_volum
 
 def _load_target(model_id: str):
     """The model as core.probes reads it: Ozera's base nano and mini, or an open-source model."""
-    import torch
-
     from core.input_guard import check_model_input
     from core.open_source import OPEN_SOURCE_MODELS, get_loader_for_model
     from core.probes.runner import OpenSourceTarget, OzeraTarget
@@ -111,9 +109,9 @@ def _load_target(model_id: str):
         raise ValueError(f"Atlas jobs read Ozera's base models or open-source models, not {model_id}")
 
     from core.tokenizer import get_tokenizer
-    from core.transformer.model_torch import TransformerLM
+    from core.transformer.model_torch import TransformerLM, load_checkpoint
 
-    checkpoint = torch.load(BASE_MODEL_PATHS[model_id], map_location="cuda", weights_only=False)
+    checkpoint = load_checkpoint(BASE_MODEL_PATHS[model_id], "cuda")
     config = checkpoint["config"]
     model = TransformerLM(config).to("cuda")
     model.load_state_dict(checkpoint["model_state_dict"])

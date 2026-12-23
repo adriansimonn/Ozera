@@ -444,3 +444,92 @@ def test_layer_info_is_limited_for_each_user(app, monkeypatch):  # noqa: F811
         assert ask(second) == ask() == 200, "one user's requests don't count against another's, or a visitor's"
     finally:
         main.limiter.reset()
+
+
+# Ozera's own checkpoints (.pt)
+
+def _checkpoint(path, **more) -> TransformerLM:
+    """A checkpoint as training writes nano's and mini's, its optimizer included."""
+    torch.manual_seed(0)
+    model = TransformerLM(SMALL)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    model(torch.tensor([[1, 2, 3]]))[0].sum().backward()
+    optimizer.step()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    torch.save({
+        "epoch": 3, "model_state_dict": model.state_dict(), "optimizer_state_dict": optimizer.state_dict(), "config": SMALL,
+        "train_loss": 4.2, "val_loss": 4.5, "tokenizer": "bpe", **more,
+    }, path)
+    return model.eval()
+
+
+planted = []
+
+
+class _Planted:
+    """What a swapped file could hold: a call made while it is read."""
+
+    def __reduce__(self):
+        return planted.append, ("run",)
+
+
+def test_ozeras_own_checkpoints_hold_weights_and_their_config(monkeypatch, tmp_path):
+    """Every place that loads one takes what training wrote, and nothing that would run."""
+    import services.modal_feature_stats as stats
+    import services.modal_inference as mi
+    from inference.model_loader import ModelLoader
+
+    # The workers' code names its device
+    monkeypatch.setattr(TransformerLM, "to", lambda self, device: self)
+    load = torch.load
+    monkeypatch.setattr(torch, "load", lambda path, map_location, **kwargs: load(path, map_location="cpu", **kwargs))
+    path = tmp_path / "base" / "ozera-nano" / "model.pt"
+    for module in (mi, stats):
+        monkeypatch.setitem(module.BASE_MODEL_PATHS, "nano", str(path))
+
+    def worker():
+        made = object.__new__(mi._InferenceWorker)
+        mi._InferenceWorker.__dict__["setup"]._get_raw_f()(made)
+        return made._get_model("nano")[0]
+
+    def local():
+        loader = ModelLoader(str(tmp_path))
+        monkeypatch.setattr(loader, "_get_checkpoint_path", lambda *args: str(path))
+        return loader.load_model("nano", device="cpu")[0]
+
+    places = {"the inference worker": worker, "an atlas job": lambda: stats._load_target("nano").model, "the SAE service and local mode": local}
+    ids = torch.tensor([[5, 9, 2, 700]])
+    model = _checkpoint(path)
+    for name, loaded in places.items():
+        with torch.no_grad():
+            assert torch.equal(loaded()(ids)[0], model(ids)[0]), name
+    _checkpoint(path, extra=_Planted())
+    for name, loaded in places.items():
+        with pytest.raises(Exception, match="Weights only load failed"):
+            loaded()
+        assert not planted, name
+
+
+def test_an_saes_checkpoint_holds_weights_only(tmp_path):
+    from core.sae.checkpoints import load_sae_checkpoint, load_training_state, save_sae_checkpoint
+    from core.sae.config import SAEConfig
+    from core.sae.model_torch import SparseAutoencoderTorch
+
+    config = SAEConfig(d_input=8, expansion_factor=2)
+    sae = SparseAutoencoderTorch(config)
+    save_sae_checkpoint(model=sae, path=tmp_path, config=config, training_state={"step": 3, "history": {"loss": [1.0]}}, metadata={}, use_safetensors=False)
+    loaded, _, _ = load_sae_checkpoint(tmp_path, device="cpu")
+    assert torch.equal(loaded.W_dec, sae.W_dec) and load_training_state(tmp_path, device="cpu") == {"step": 3, "history": {"loss": [1.0]}}
+    for name, load in (("model.pt", load_sae_checkpoint), ("training_state.pt", load_training_state)):
+        torch.save({"W_dec": _Planted()}, tmp_path / name)
+        with pytest.raises(Exception, match="Weights only load failed"):
+            load(tmp_path, device="cpu")
+    assert not planted
+
+
+def test_no_worker_loads_a_file_that_could_run_something():
+    from pathlib import Path
+
+    backend = Path(__file__).resolve().parents[1]
+    loads = [line for folder in ("api", "core", "inference", "services") for path in (backend / folder).rglob("*.py") for line in path.read_text().splitlines() if "torch.load(" in line]
+    assert len(loads) == 3 and all("weights_only=True" in line for line in loads)

@@ -352,8 +352,6 @@ class _InferenceWorker:
 
     def _load_model(self, model_id: str, owner_id: Optional[int], version: Optional[str]):
         """Load an Ozera model into the cache (caller holds _load_lock)."""
-        import torch
-
         # Determine checkpoint path
         if owner_id is None:
             if model_id not in BASE_MODEL_PATHS:
@@ -368,14 +366,14 @@ class _InferenceWorker:
         print(f"Loading model '{model_id}' from {checkpoint_path}")
 
         from core.input_guard import check_model_input
-        from core.transformer.model_torch import TransformerLM
+        from core.transformer.model_torch import TransformerLM, load_checkpoint
 
         if checkpoint_path.endswith(".safetensors"):
             # Load safetensors format (uploaded models)
             model, config = self._load_safetensors_model(checkpoint_path)
         else:
             # Load .pt format (trained models)
-            checkpoint = torch.load(checkpoint_path, map_location="cuda", weights_only=False)
+            checkpoint = load_checkpoint(checkpoint_path, "cuda")
             config = checkpoint["config"]
             model = TransformerLM(config).to("cuda")
             model.load_state_dict(checkpoint["model_state_dict"])

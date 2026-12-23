@@ -161,6 +161,18 @@ class TransformerBlock(nn.Module):
         return x, attn_weights, activations
 
 
+def load_checkpoint(path: str, device: str) -> dict:
+    """
+    A .pt file that Ozera's own training wrote (nano, mini and the first custom models): its "config",
+    "model_state_dict", "val_loss" and so on.
+
+    A pickle can name anything to be called as it is read. These hold tensors, plain values and
+    their TransformerConfig: nothing else is read from one.
+    """
+    with torch.serialization.safe_globals([TransformerConfig]):
+        return torch.load(path, map_location=device, weights_only=True)
+
+
 class TransformerLM(nn.Module):
     """
     PyTorch Transformer Language Model.
