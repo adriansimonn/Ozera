@@ -149,9 +149,9 @@ def encode(kind_id: str, view: Optional[str], response: dict) -> dict:
     """
     A route's result as the JSON its response is (through the route's own response model), so
     what is read back is what the page was sent. Without `stored`, which describes this storing.
-    A kind stored raw, and a text-only generation (the store builds its document), go as they are.
+    A kind stored raw goes as it is.
     """
-    if KINDS[kind_id].raw or kind_id == "generation":
+    if KINDS[kind_id].raw:
         doc = dict(response)
     else:
         doc = _response_model(kind_id, view).model_validate(response).model_dump(mode="json")
@@ -354,11 +354,6 @@ def describe(kind_id: str, view: Optional[str], doc: dict, inputs: Optional[dict
         tokens = doc.get("num_tokens")
         record_line = _count(int(tokens or 0), "token") if tokens is not None else ("every layer" if view == "layers" else "")
         return f"Compare · {a} vs {b}"[:160], None, _with_prompt({"a": a, "b": b, "tokens": tokens}, inputs.get("text"), record_line)
-    if kind_id == "generation":
-        # A text-only generation (the store builds its document)
-        model = doc.get("model")
-        opening = generation_opening(inputs.get("prompt") or "")
-        return generation_title(model), model, generation_summary(opening, doc["prompt_tokens"], doc["generated_tokens"], doc.get("finish_reason"))
     if kind_id == "sweep":
         dataset = doc["dataset"]
         examples = dataset["n_train"] + dataset["n_test"]

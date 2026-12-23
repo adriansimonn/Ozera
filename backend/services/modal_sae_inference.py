@@ -94,12 +94,10 @@ EXTERNAL_SAES_ROOT = "/saes/external"
 MODEL_CONFIGS = {
     "nano": {
         "num_layers": 6,
-        "d_model": 192,
         "sae_d_hidden": 1536,  # 8x expansion
     },
     "mini": {
         "num_layers": 8,
-        "d_model": 512,
         "sae_d_hidden": 4096,  # 8x expansion
     },
 }

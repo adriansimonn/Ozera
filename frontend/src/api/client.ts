@@ -257,10 +257,6 @@ export interface DatasetMetadata {
   created_at: string
 }
 
-export interface DatasetDetail extends DatasetMetadata {
-  preview: string
-}
-
 export interface GenericDatasetInfo {
   id: string  // e.g., "generic:tinystories"
   name: string  // e.g., "Tinystories"
@@ -451,7 +447,6 @@ export interface GenerationDone {
 interface StreamEvent extends GenerationDone {
   type: 'start' | 'token' | 'status' | 'probe' | 'done' | 'error'
   text?: string
-  prompt?: string
   generation_id?: string
   status?: 'capturing'
   message?: string
@@ -2219,7 +2214,6 @@ export interface SAEListResponse {
       }>
     }
   }
-  external_saes?: ExternalSAEInfo[]
   total_saes: number
 }
 
