@@ -44,7 +44,6 @@ from services.credit_service import (
     InsufficientBalanceError,
     calculate_inference_cost,
     charge_uncommitted,
-    check_sufficient_balance,
     settle_inference_uncommitted,
 )
 from services.generation_control import request_stop
@@ -96,8 +95,6 @@ def charge_up_front(
     """
     prompt_tokens = len(prompt.split()) * 2  # Rough estimate
     cost = calculate_inference_cost(prompt_tokens=prompt_tokens, generated_tokens=max_tokens, model_id=model_id)
-    if not check_sufficient_balance(db, user_id, cost):
-        raise HTTPException(status_code=402, detail="Insufficient credits. Please add more credits to continue.")
     try:
         transaction = charge_uncommitted(
             db, user_id, cost, TransactionType.INFERENCE_CHARGE,

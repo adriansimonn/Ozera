@@ -407,6 +407,41 @@ def test_a_run_nobody_can_pay_for_is_refused_before_its_texts_are_tokenized(app,
     assert threads and threads[0].startswith("tokenize")
 
 
+@pytest.mark.parametrize("path", [*RUNS, "/generate/stream"])
+def test_a_runs_checks_take_one_connection(app, path):  # noqa: F811
+    """Taking a connection again costs two more trips to the database and back, which everyone waits for."""
+    import api.attribution
+    import api.diff
+    import api.geometry
+    import api.main as main
+    import api.probes
+    from fastapi import HTTPException
+    from sqlalchemy import event
+    from sqlalchemy.pool import Pool
+
+    taken, checks = [], []
+
+    def checked(*args, **kwargs):
+        # Here a generation would be charged, and the GPU of another run start
+        checks.append(len(taken))
+        raise HTTPException(status_code=418)
+
+    for module in (api.attribution, api.diff, api.geometry, api.probes):
+        app.monkeypatch.setattr(module, "_get_inference_worker", checked)
+    app.monkeypatch.setattr(main, "charge_up_front", checked)
+    _sign_in(app)
+
+    def note(connection, record, proxy):
+        taken.append(record)
+
+    event.listen(Pool, "checkout", note)
+    try:
+        answer = app.client.post(path, json=RUNS.get(path) or {"model": "nano", "prompt": LONG, "max_tokens": 5}, headers=SIGNED_IN)
+    finally:
+        event.remove(Pool, "checkout", note)
+    assert answer.status_code in (418, 500) and checks == [1], answer.text
+
+
 # How long a prompt may be
 
 def test_a_prompt_is_one_its_model_can_read(text_gen, monkeypatch):  # noqa: F811

@@ -10,13 +10,14 @@ applied (the page's continuation view) is api/patching.py.
 
 import base64
 import logging
+from decimal import Decimal
 from typing import Optional
 
 from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
 from sqlalchemy.orm import Session
 
 from api.error_utils import safe_detail
-from api.probes import _check_least, _is_instruct, _model_specs, _read_rows, _wire
+from api.probes import _check_least, _check_price, _is_instruct, _model_specs, _read_rows, _wire
 from api.schemas.attribution import (
     AblateRequest,
     AblateResponse,
@@ -59,7 +60,6 @@ from services.credit_service import (
     InsufficientBalanceError,
     calculate_attribution_cost,
     charge_flat,
-    check_sufficient_balance,
 )
 from services.custom_models import list_custom_model_names, resolve_model
 from services.model_specs import BASE_MODEL_CONFIGS, ModelSpecs, model_specs
@@ -249,14 +249,13 @@ def _seconds(kind: str, model_id: str, specs: ModelSpecs, sizes: _Sizes, cell_to
     return estimate_sweep_seconds(tier, specs.parameters, sizes.num_pairs, sizes.total_tokens)
 
 
-def _check_run(db: Session, user_id: int, model_id: str, seconds: float) -> None:
+def _check_run(balance: Decimal, model_id: str, seconds: float) -> None:
     """Refuse a run that's too long for its worker (400) or that the user can't pay for (402)."""
     try:
         check_run_size(get_gpu_tier(model_id), model_id, seconds)
     except AttributionInputError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    if not check_sufficient_balance(db, user_id, calculate_attribution_cost(model_id, seconds)):
-        raise HTTPException(status_code=402, detail="INSUFFICIENT_CREDITS")
+    _check_price(balance, calculate_attribution_cost(model_id, seconds))
 
 
 @router.post("/estimate", response_model=AttributionEstimate)
@@ -343,9 +342,9 @@ async def run_sweep_for(db: Session, current_user: User, body: SweepRequest) -> 
     specs = await _model_specs(db, current_user.id, body.model)
     body.pairs = await own_pairs(db, current_user.id, body.pairs)
     spec, name = _worker_spec(body.pairs)
-    _check_least(db, current_user.id, body.model)
+    balance = _check_least(db, current_user.id, body.model)
     await tokenization.ensure(db, body.model)
-    _check_run(db, current_user.id, body.model, _seconds("sweep", body.model, specs, await _sizes(db, body.model, specs, spec)))
+    _check_run(balance, body.model, _seconds("sweep", body.model, specs, await _sizes(db, body.model, specs, spec)))
 
     try:
         result = await _get_inference_worker(body.model)().attribution_sweep.remote.aio(
@@ -408,10 +407,10 @@ async def verify_for(db: Session, current_user: User, body: VerifyRequest) -> di
     spec, _ = _worker_spec(body.pairs)
     _check_shape(specs, [cell.layer for cell in body.cells], [cell.head for cell in body.cells])
     parent = parent_of(db, current_user.id, body.parent_run_id, "attribution_verify", body.model)
-    _check_least(db, current_user.id, body.model)
+    balance = _check_least(db, current_user.id, body.model)
     await tokenization.ensure(db, body.model)
     sizes = await _sizes(db, body.model, specs, spec)
-    _check_run(db, current_user.id, body.model, _seconds("verify", body.model, specs, sizes, _cell_tokens(body.cells, sizes)))
+    _check_run(balance, body.model, _seconds("verify", body.model, specs, sizes, _cell_tokens(body.cells, sizes)))
 
     try:
         result = await _get_inference_worker(body.model)().attribution_verify.remote.aio(
@@ -482,10 +481,10 @@ async def ablate_for(db: Session, current_user: User, body: AblateRequest) -> di
         raise HTTPException(status_code=400, detail="A head component names its head")
     parent = parent_of(db, current_user.id, body.parent_run_id, "attribution_ablate", body.model)
     methods = [method for method in ABLATION_METHODS if method in body.methods]
-    _check_least(db, current_user.id, body.model)
+    balance = _check_least(db, current_user.id, body.model)
     await tokenization.ensure(db, body.model)
     sizes = await _sizes(db, body.model, specs, spec)
-    _check_run(db, current_user.id, body.model, _seconds("ablate", body.model, specs, sizes, methods=methods))
+    _check_run(balance, body.model, _seconds("ablate", body.model, specs, sizes, methods=methods))
 
     try:
         result = await _get_inference_worker(body.model)().attribution_ablate.remote.aio(

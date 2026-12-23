@@ -10,6 +10,7 @@ and is free.
 """
 
 import logging
+from decimal import Decimal
 from dataclasses import dataclass
 from typing import Optional
 
@@ -17,7 +18,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy.orm import Session
 
 from api.error_utils import safe_detail
-from api.probes import _check_least, _model_specs, _wire
+from api.probes import _check_least, _check_price, _model_specs, _wire
 from api.schemas.diff import (
     DiffEstimate,
     DirectionsRequest,
@@ -55,7 +56,6 @@ from services.credit_service import (
     InsufficientBalanceError,
     calculate_diff_cost,
     charge_flat,
-    check_sufficient_balance,
 )
 from services.custom_models import ModelRef, list_custom_model_names, resolve_model
 from services.model_specs import BASE_MODEL_CONFIGS, ModelSpecs, model_specs
@@ -305,14 +305,13 @@ async def _prompt_tokens(db: Session, pair: Pair, prompt: str, chat_template: bo
     return tokens, True
 
 
-def _check_run(db: Session, user_id: int, pair: Pair, seconds: float) -> None:
+def _check_run(balance: Decimal, pair: Pair, seconds: float) -> None:
     """Refuse a run that's too long for its worker (400) or that the user can't pay for (402)."""
     try:
         check_run_size(pair.tier, pair.base, seconds)
     except DiffInputError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    if not check_sufficient_balance(db, user_id, calculate_diff_cost(pair.base, seconds)):
-        raise HTTPException(status_code=402, detail="INSUFFICIENT_CREDITS")
+    _check_price(balance, calculate_diff_cost(pair.base, seconds))
 
 
 def _layers_seconds(pair: Pair, num_texts: int, tokens: int) -> float:
@@ -427,9 +426,9 @@ async def run_layers_for(db: Session, current_user: User, body: LayersRequest) -
     _check_template(pair, body.chat_template)
     body.texts = await own_texts(db, current_user.id, body.texts)
     texts, name = _texts(body.texts)
-    _check_least(db, current_user.id, pair.base)
+    balance = _check_least(db, current_user.id, pair.base)
     tokens, _ = await _text_tokens(db, pair, texts, body.chat_template)
-    _check_run(db, current_user.id, pair, _layers_seconds(pair, len(texts), tokens))
+    _check_run(balance, pair, _layers_seconds(pair, len(texts), tokens))
 
     try:
         result = await _get_inference_worker(pair.base)().diff_layers.remote.aio(
@@ -486,9 +485,9 @@ async def run_directions_for(db: Session, current_user: User, body: DirectionsRe
         raise HTTPException(status_code=400, detail=f"{pair.base} has residual stream positions 0-{pair.specs.layers}")
     body.texts = await own_texts(db, current_user.id, body.texts)
     texts, name = _texts(body.texts)
-    _check_least(db, current_user.id, pair.base)
+    balance = _check_least(db, current_user.id, pair.base)
     tokens, _ = await _text_tokens(db, pair, texts, body.chat_template)
-    _check_run(db, current_user.id, pair, _directions_seconds(pair, len(texts), tokens))
+    _check_run(balance, pair, _directions_seconds(pair, len(texts), tokens))
 
     try:
         result = await _get_inference_worker(pair.base)().diff_directions.remote.aio(
@@ -546,9 +545,9 @@ async def run_patch_for(db: Session, current_user: User, body: PatchRequest) -> 
     prompt = body.prompt.rstrip()
     if not prompt.strip():
         raise HTTPException(status_code=400, detail="Give a prompt")
-    _check_least(db, current_user.id, pair.base)
+    balance = _check_least(db, current_user.id, pair.base)
     tokens, _ = await _prompt_tokens(db, pair, prompt, body.chat_template)
-    _check_run(db, current_user.id, pair, _patch_seconds(pair, tokens))
+    _check_run(balance, pair, _patch_seconds(pair, tokens))
 
     try:
         result = await _get_inference_worker(pair.base)().diff_patch.remote.aio(

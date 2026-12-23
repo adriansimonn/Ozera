@@ -347,11 +347,13 @@ async def generate_stream(
     be kept). If the backend restarts mid-stream, a generation whose worker finished is
     charged for its tokens and kept; otherwise the charge is refunded.
     """
-    model = resolve_model(db, current_user.id, body.model)
-    await _check_prompt_length(db, current_user.id, body)
-    probe = await monitor_probe(db, current_user.id, body.probe_id, body.model) if body.probe_id is not None else None
+    user_id = current_user.id
+    model = resolve_model(db, user_id, body.model)
+    await _check_prompt_length(db, user_id, body)
+    probe = await monitor_probe(db, user_id, body.probe_id, body.model) if body.probe_id is not None else None
+    _check_balance(db, user_id, body)
     plan = run_store.text_plan(model, body)
-    charged_usd, hold_id = _charge_before_streaming(db, current_user.id, body, text=plan)
+    charged_usd, hold_id = _charge_before_streaming(db, user_id, body, text=plan)
 
     generation_id = body.generation_id or new_generation_id()
     chunks = inference_router.generate_stream(
@@ -362,14 +364,14 @@ async def generate_stream(
         top_k=body.top_k,
         top_p=body.top_p,
         stop_at_eos=body.stop_at_eos,
-        stop_key=stop_key(current_user.id, generation_id),
+        stop_key=stop_key(user_id, generation_id),
         probe=probe,
         # The worker records the text under the run's ID, for the sweeper if this process dies
         outcome_key=hold_id,
     )
     return StreamingResponse(
         billed_generation_stream(
-            chunks, body.prompt, current_user.id, body.model, charged_usd, generation_id, hold_id=hold_id,
+            chunks, body.prompt, user_id, body.model, charged_usd, generation_id, hold_id=hold_id,
             text={**plan, "prompt": body.prompt},
         ),
         media_type="text/event-stream; charset=utf-8",
@@ -430,15 +432,16 @@ def _check_balance(db: Session, user_id: int, body: GenerateRequest) -> None:
 
 async def _check_visualizable(db: Session, user_id: int, body: GenerateRequest) -> None:
     """
-    Refuse a visualization of an Ozera model that can't fit its context window.
+    Refuse a visualization the user couldn't pay for, then one of an Ozera model that can't
+    fit its context window.
 
     Ozera models are only visualized within their context window. The worker checks too;
     checking here first starts no GPU for a request that would fail. Open-ended generation
     (stop_at_eos) is fitted to the window instead, so only the prompt has to leave room.
     """
-    if body.model in OPEN_SOURCE_MODELS:
-        return
-    context_len = (await model_specs(db, user_id, body.model)).max_seq_len
+    context_len = None if body.model in OPEN_SOURCE_MODELS else (await model_specs(db, user_id, body.model)).max_seq_len
+    # Before the prompt is tokenized
+    _check_balance(db, user_id, body)
     if context_len is None:
         return
     [prompt_tokens] = await tokenization.ozera_counts(db, [body.prompt])
@@ -497,12 +500,11 @@ async def generate_with_activations_for(db: Session, current_user: User, body: G
     Raises:
         HTTPException: as a route reports it
     """
-    model = resolve_model(db, current_user.id, body.model)
-    await _check_prompt_length(db, current_user.id, body)
-    _check_balance(db, current_user.id, body)
-    await _check_visualizable(db, current_user.id, body)
-
     user_id = current_user.id
+    model = resolve_model(db, user_id, body.model)
+    await _check_prompt_length(db, user_id, body)
+    await _check_visualizable(db, user_id, body)
+
     plan = captures.plan(model, body)
     run_id = run_store.open_stream(db, user_id, body.model, None, capture=plan)
     db.commit()
@@ -600,12 +602,11 @@ async def generate_with_activations_stream(
     backend restarts mid-stream, a generation whose worker finished is charged for its tokens
     and kept; otherwise the charge is refunded.
     """
-    model = resolve_model(db, current_user.id, body.model)
-    await _check_prompt_length(db, current_user.id, body)
-    _check_balance(db, current_user.id, body)
-    await _check_visualizable(db, current_user.id, body)
-    probe = await monitor_probe(db, current_user.id, body.probe_id, body.model) if body.probe_id is not None else None
     user_id = current_user.id
+    model = resolve_model(db, user_id, body.model)
+    await _check_prompt_length(db, user_id, body)
+    probe = await monitor_probe(db, user_id, body.probe_id, body.model) if body.probe_id is not None else None
+    await _check_visualizable(db, user_id, body)
     plan = captures.plan(model, body)
     charged_usd, hold_id = _charge_before_streaming(db, user_id, body, capture=plan)
     job = await _capture_job(db, user_id, body, hold_id, plan)

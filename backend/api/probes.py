@@ -13,6 +13,7 @@ probe goes with the generation endpoints in api/main.py (see monitor_probe).
 
 import json
 import logging
+from decimal import Decimal
 from typing import Callable, Optional
 
 import numpy as np
@@ -86,6 +87,7 @@ from middleware.rate_limit import limiter
 from models.database import Probe, TransactionType, User, UserExternalSAE
 from services.credit_service import (
     InsufficientBalanceError,
+    available_balance,
     calculate_probe_ablation_cost,
     calculate_probe_cost,
     calculate_probe_matrix_cost,
@@ -144,9 +146,19 @@ def _check_chat_template(model_id: str, chat_template: bool) -> None:
         raise HTTPException(status_code=400, detail="Only instruct models have a chat template to read texts in")
 
 
-def _check_least(db: Session, user_id: int, model_id: str) -> None:
-    """Refuse (402) a user who couldn't pay for the smallest run on a model, before a run's texts are tokenized to price it."""
-    if not check_sufficient_balance(db, user_id, min_gpu_request_charge(model_id)):
+def _check_least(db: Session, user_id: int, model_id: str) -> Decimal:
+    """
+    What the user can spend, read once, before a run's texts are tokenized to price it (its price
+    is then checked with _check_price). Refuses (402) one who couldn't pay for the model's smallest run.
+    """
+    balance = available_balance(db, user_id)
+    _check_price(balance, min_gpu_request_charge(model_id))
+    return balance
+
+
+def _check_price(balance: Decimal, cost: float) -> None:
+    """Refuse (402) a run the balance doesn't cover."""
+    if balance < cost:
         raise HTTPException(status_code=402, detail="INSUFFICIENT_CREDITS")
 
 
@@ -435,18 +447,17 @@ async def train_probes_for(db: Session, current_user: User, body: TrainProbesReq
     run_labels = [labels[i] for i in order] + [int(row["label"]) for row in ood_rows]
     n_train, n_test = len(train_idx), len(test_idx)
 
+    balance = _check_least(db, current_user.id, body.model)
     if body.model in OPEN_SOURCE_MODELS:
         tokens = estimate_tokens(sum(len(t) for t in run_texts), len(run_texts), body.chat_template)
     else:
-        _check_least(db, current_user.id, body.model)
         tokens = sum(await _ozera_token_counts(db, run_texts, specs))
     seconds, estimated_cost = _estimate(body.model, specs, len(run_texts), tokens)
     try:
         check_run_size(get_gpu_tier(body.model), body.model, seconds)
     except ProbeInputError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    if not check_sufficient_balance(db, current_user.id, estimated_cost):
-        raise HTTPException(status_code=402, detail="INSUFFICIENT_CREDITS")
+    _check_price(balance, estimated_cost)
 
     try:
         result = await _get_inference_worker(body.model)().train_probes.remote.aio(
@@ -725,10 +736,10 @@ async def steer_probe_for(db: Session, current_user: User, body: SteerProbeReque
         raise HTTPException(status_code=400, detail="Choose a nonzero steering strength, or ablate the direction")
     generations = 1 + len(alphas) * (1 + body.controls) + int(body.ablate)
 
+    balance = _check_least(db, current_user.id, model_id)
     if model_id in OPEN_SOURCE_MODELS:
         prompt_tokens = _steering_prompt_tokens(model_id, specs, len(body.prompt))
     else:
-        _check_least(db, current_user.id, model_id)
         # Ozera models only steer within their context window (the patching engine's limit)
         [prompt_tokens] = await tokenization.ozera_counts(db, [body.prompt])
         if specs.max_seq_len is not None and prompt_tokens + body.max_tokens > specs.max_seq_len:
@@ -737,9 +748,7 @@ async def steer_probe_for(db: Session, current_user: User, body: SteerProbeReque
                 detail=f"{model_id}'s context window is {specs.max_seq_len} tokens (prompt plus generated). "
                        f"This prompt has {prompt_tokens}, so generate at most {max(specs.max_seq_len - prompt_tokens, 0)} tokens.",
             )
-    estimated_cost = calculate_steering_cost(model_id, prompt_tokens, generations * body.max_tokens, generations)
-    if not check_sufficient_balance(db, current_user.id, estimated_cost):
-        raise HTTPException(status_code=402, detail="INSUFFICIENT_CREDITS")
+    _check_price(balance, calculate_steering_cost(model_id, prompt_tokens, generations * body.max_tokens, generations))
 
     try:
         result = await _get_inference_worker(model_id)().steer_probe.remote.aio(
@@ -844,10 +853,10 @@ async def ablate_probe_for(db: Session, current_user: User, body: AblateProbeReq
     run_labels = [labels[i] for i in order]
     n_train, n_test = len(train_idx), len(test_idx)
 
+    balance = _check_least(db, current_user.id, model_id)
     if model_id in OPEN_SOURCE_MODELS:
         tokens = estimate_tokens(sum(len(t) for t in run_texts), len(run_texts), probe.chat_template)
     else:
-        _check_least(db, current_user.id, model_id)
         tokens = sum(await _ozera_token_counts(db, run_texts, specs))
     tier = get_gpu_tier(model_id)
     seconds = estimate_ablation_seconds(
@@ -857,11 +866,9 @@ async def ablate_probe_for(db: Session, current_user: User, body: AblateProbeReq
         check_run_size(tier, model_id, seconds)
     except ProbeInputError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    estimated_cost = calculate_probe_ablation_cost(
+    _check_price(balance, calculate_probe_ablation_cost(
         model_id, specs.parameters, specs.layers, specs.hidden_dim, len(run_texts), tokens, probe.method,
-    )
-    if not check_sufficient_balance(db, current_user.id, estimated_cost):
-        raise HTTPException(status_code=402, detail="INSUFFICIENT_CREDITS")
+    ))
 
     try:
         result = await _get_inference_worker(model_id)().ablate_probe.remote.aio(
@@ -998,10 +1005,9 @@ def _matrix_dataset(spec: MatrixDatasetSpec, index: int) -> tuple[list[dict], di
     }
 
 
-async def _matrix_tokens(db: Session, user_id: int, models: list[str], specs: ModelSpecs, texts: list[str], chat_template: bool) -> int:
+async def _matrix_tokens(db: Session, models: list[str], specs: ModelSpecs, texts: list[str], chat_template: bool) -> int:
     """Tokens over every model's pass over the texts (exact for Ozera models, else estimated)."""
     if models[0] not in OPEN_SOURCE_MODELS:
-        _check_least(db, user_id, models[0])
         return sum(await _ozera_token_counts(db, texts, specs))
     chars = sum(len(text) for text in texts)
     return sum(estimate_tokens(chars, len(texts), chat_template and _is_instruct(m)) for m in models)
@@ -1113,13 +1119,13 @@ async def generalize_probes_for(db: Session, current_user: User, body: Generaliz
     tier = get_gpu_tier(body.model)
     train_sizes = [d["n_train"] for d in worker_datasets]
     sizes = (specs.parameters, specs.layers, specs.hidden_dim, train_sizes, len(models), len(texts))
-    tokens = await _matrix_tokens(db, current_user.id, models, specs, texts, body.chat_template)
+    balance = _check_least(db, current_user.id, body.model)
+    tokens = await _matrix_tokens(db, models, specs, texts, body.chat_template)
     try:
         check_run_size(tier, body.model, estimate_matrix_seconds(tier, *sizes, tokens))
     except ProbeInputError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    if not check_sufficient_balance(db, current_user.id, calculate_probe_matrix_cost(body.model, *sizes, tokens)):
-        raise HTTPException(status_code=402, detail="INSUFFICIENT_CREDITS")
+    _check_price(balance, calculate_probe_matrix_cost(body.model, *sizes, tokens))
 
     try:
         result = await _get_inference_worker(body.model)().generalize_probes.remote.aio(
@@ -1334,10 +1340,10 @@ async def sae_probe_for(db: Session, current_user: User, body: SaeProbeRequest) 
     run_labels = [labels[i] for i in order] + [int(row["label"]) for row in ood_rows]
     n_train, n_test = len(train_idx), len(test_idx)
 
+    balance = _check_least(db, current_user.id, model_id)
     if model_id in OPEN_SOURCE_MODELS:
         tokens = estimate_tokens(sum(len(t) for t in run_texts), len(run_texts), probe.chat_template)
     else:
-        _check_least(db, current_user.id, model_id)
         tokens = sum(await _ozera_token_counts(db, run_texts, specs))
     tier = get_gpu_tier(model_id)
     width = info.width or MAX_SAE_LATENTS
@@ -1346,8 +1352,7 @@ async def sae_probe_for(db: Session, current_user: User, body: SaeProbeRequest) 
         check_run_size(tier, model_id, estimate_sae_seconds(tier, *sizes, tokens, width))
     except ProbeInputError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    if not check_sufficient_balance(db, current_user.id, calculate_probe_sae_cost(model_id, *sizes, tokens, width)):
-        raise HTTPException(status_code=402, detail="INSUFFICIENT_CREDITS")
+    _check_price(balance, calculate_probe_sae_cost(model_id, *sizes, tokens, width))
 
     try:
         result = await _get_inference_worker(model_id)().sae_probe.remote.aio(

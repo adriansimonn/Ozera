@@ -24,7 +24,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from sqlalchemy.orm import Session
 
 from api.error_utils import safe_detail
-from api.probes import _check_chat_template, _check_least, _model_specs, _ozera_token_counts, _resolve_sae, _wire
+from api.probes import _check_chat_template, _check_least, _check_price, _model_specs, _ozera_token_counts, _resolve_sae, _wire
 from api.schemas.probes import ProbeSaeInfo
 from api.schemas.geometry import (
     MAX_COMPARE_POSITIONS,
@@ -99,7 +99,6 @@ from services.credit_service import (
     calculate_geometry_sae_cost,
     calculate_geometry_steer_cost,
     charge_flat,
-    check_sufficient_balance,
 )
 from services.custom_models import resolve_model
 from services.modal_volumes import check_generic_dataset_exists
@@ -279,15 +278,14 @@ async def run_geometry_for(db: Session, current_user: User, body: GeometryRunReq
     concept, builtin_id = _concept(body.concept)
     num_examples = len(concept_texts(concept))
 
-    _check_least(db, current_user.id, body.model)
+    balance = _check_least(db, current_user.id, body.model)
     tokens = await _tokens(db, body.model, specs, concept, body.chat_template)
     seconds, estimated_cost = _estimate(body.model, specs, concept, tokens)
     try:
         check_run_size(get_gpu_tier(body.model), body.model, seconds)
     except GeometryInputError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    if not check_sufficient_balance(db, current_user.id, estimated_cost):
-        raise HTTPException(status_code=402, detail="INSUFFICIENT_CREDITS")
+    _check_price(balance, estimated_cost)
 
     try:
         result = await _get_inference_worker(body.model)().concept_geometry.remote.aio(
@@ -502,15 +500,14 @@ async def steer_for(db: Session, current_user: User, body: SteerRequest) -> dict
     eval_template = _check_steer(body, concept, specs)
     parent = parent_of(db, current_user.id, body.parent_run_id, "geometry_steer", body.model)
 
-    _check_least(db, current_user.id, body.model)
+    balance = _check_least(db, current_user.id, body.model)
     concept_tokens, passes, eval_tokens = await _steer_tokens(db, body.model, specs, concept, body, eval_template)
     seconds, estimated_cost = _steer_estimate(body.model, specs, concept, concept_tokens, passes, eval_tokens)
     try:
         check_run_size(get_gpu_tier(body.model), body.model, seconds)
     except GeometryInputError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    if not check_sufficient_balance(db, current_user.id, estimated_cost):
-        raise HTTPException(status_code=402, detail="INSUFFICIENT_CREDITS")
+    _check_price(balance, estimated_cost)
 
     values = concept["values"]
     try:
@@ -647,7 +644,7 @@ async def sae_geometry_for(db: Session, current_user: User, body: GeometrySaeReq
     parent = parent_of(db, current_user.id, body.parent_run_id, "geometry_sae", body.model)
     num_examples = len(concept_texts(concept))
 
-    _check_least(db, current_user.id, body.model)
+    balance = _check_least(db, current_user.id, body.model)
     tokens = await _tokens(db, body.model, specs, concept, body.chat_template)
     span = estimate_span_tokens(concept["values"], len(concept["templates"]), body.read)
     seconds, estimated_cost = _sae_estimate(body.model, specs, concept, tokens, span, info.width or MAX_SAE_LATENTS)
@@ -655,8 +652,7 @@ async def sae_geometry_for(db: Session, current_user: User, body: GeometrySaeReq
         check_run_size(get_gpu_tier(body.model), body.model, seconds)
     except GeometryInputError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    if not check_sufficient_balance(db, current_user.id, estimated_cost):
-        raise HTTPException(status_code=402, detail="INSUFFICIENT_CREDITS")
+    _check_price(balance, estimated_cost)
 
     try:
         result = await _get_inference_worker(body.model)().sae_geometry.remote.aio(

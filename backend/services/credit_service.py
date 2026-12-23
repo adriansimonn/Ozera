@@ -670,18 +670,23 @@ def _deduct(
     return transaction
 
 
-def check_sufficient_balance(db: Session, user_id: int, required_amount: float) -> bool:
+def available_balance(db: Session, user_id: int) -> Decimal:
     """
-    Check if user has sufficient available balance.
+    What the user can spend: the balance without what is reserved for training jobs.
 
     A plain read, after which the session's transaction is ended (committed) so nothing is
     held open across the GPU call that usually follows. The charge_* functions lock the row
     and re-check the balance when they charge.
     """
     credit_balance = get_credit_balance(db, user_id)
-    available = credit_balance.available_balance if credit_balance else None
+    available = credit_balance.available_balance if credit_balance else Decimal(0)
     db.commit()
-    return available is not None and available >= required_amount
+    return available
+
+
+def check_sufficient_balance(db: Session, user_id: int, required_amount: float) -> bool:
+    """Check if user has sufficient available balance (a plain read, see available_balance)."""
+    return available_balance(db, user_id) >= required_amount
 
 
 # Base inference pricing (per 1000 tokens, 30% markup on Modal GPU costs)
