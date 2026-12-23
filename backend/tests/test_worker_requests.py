@@ -764,6 +764,7 @@ def test_a_text_with_no_room_is_refused_with_the_length_that_fits(card):
         fits.ask(9000)
     room = int(str(refused.value).split("room for about ")[1].split(" ")[0].replace(",", ""))
     assert "9,000 tokens long, and Qwen3 4B" in str(refused.value) and made_room == [True] and fits.passes == [3000]
+    assert str(refused.value).endswith("Use a shorter one."), "waiting wouldn't help"
     # The length it names is one that works, and not much less than what does
     assert 6000 < room < 7000 and fits.ask(room) and fits.passes[-1] == room
     with pytest.raises(RunRefused):
@@ -787,8 +788,13 @@ def test_room_is_made_for_what_comes_after_a_text(card):
         others.clear()
     # Beside a run that takes nearly all of it the answer is tried, all the same
     running = card.put(_Loader(), card.free() - 0.2 * GB)
-    fits.loader.make_room = lambda: None
-    assert fits.ask(100, new=2000) and running and weights
+    fits.loader.make_room = lambda: pytest.fail("nothing is won by it")
+    fits.loader._most_room = (float("inf"), 0.2 * GB)
+    assert fits.ask(100, new=2000) and running
+    del running
+    others = card.put(_Loader(), card.free() - 2 * GB)
+    fits.loader._most_room = (-float("inf"), float("inf"))
+    assert fits.ask(100, new=6000, captured=True) and others and weights
 
 
 def test_nobody_makes_the_others_models_go_again_and_again(card, monkeypatch):
@@ -805,7 +811,7 @@ def test_nobody_makes_the_others_models_go_again_and_again(card, monkeypatch):
         now[0] += seconds
         idle.clear()
         idle.append(card.put(_Loader(), 6.15 * GB))
-        with pytest.raises(RunRefused):
+        with pytest.raises(RunRefused, match="or try again in a few minutes"):
             fits.ask(5900)
         assert len(went) == times, seconds
     # A text that fits beside what is running isn't held up by it

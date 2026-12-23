@@ -292,11 +292,12 @@ class OpenSourceModelLoader(ABC):
             pairs, tokens = capture_bytes(c.num_layers, c.num_heads, c.hidden_dim, 2)
             later = max(later, (pair + pairs) * whole ** 2 + (tokens + 2 * c.vocab_size) * whole + READOUT_BYTES)
         if max(needed, later) > free:
-            weights = sum(p.numel() * p.element_size() for p in self.model.parameters())
+            alone = gpu.own_bytes() - sum(p.numel() * p.element_size() for p in self.model.parameters())
             now, (looked, most) = time.monotonic(), self._most_room
-            # The other models only go for a text that fits without them, and not again and again for one that didn't
+            most = min(alone, most if now - looked < ROOM_SECONDS else math.inf)
+            # The other models only go for what fits without them, and not again and again for one that didn't
             # because of what is running
-            if needed <= min(gpu.own_bytes() - weights, most if now - looked < ROOM_SECONDS else math.inf):
+            if needed <= most and (needed > free or later <= most):
                 self.make_room()
                 self._most_room = (now, gpu.free_bytes())
             else:
@@ -305,6 +306,7 @@ class OpenSourceModelLoader(ABC):
         if needed > free:
             fits = int((math.sqrt(token ** 2 + 4 * pair * max(free, 0)) - token) / (2 * pair)) - (longest - prompt_tokens)
             room = f"has room for about {fits:,}" if fits > 0 else "has no room for it"
+            again = ", or try again in a few minutes" if needed <= alone else ""
             raise RunRefused(
                 f"This text is {prompt_tokens:,} tokens long, and {c.display_name} {room} on its GPU right now. "
                 "Use a shorter one, or try again in a few minutes."
