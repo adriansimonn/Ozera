@@ -531,6 +531,86 @@ def test_runs_that_start_together_leave_connections_to_others(app, tmp_path, wha
     assert sum(on_loop) <= (0 if what == "priced" else 12), "in a thread, but for a run's last, when its GPU is done"
 
 
+@pytest.mark.parametrize("mode", ["manual", "auto"])
+def test_a_reply_holds_no_connection_while_it_waits(app, tmp_path, mode):  # noqa: F811
+    """For Claude, for the prices of its runs, or for a GPU."""
+    pytest.importorskip("anthropic")
+    import httpx
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    import api.main as main
+    import db as database
+    from middleware import auth_middleware
+    from models.database import Base, CreditBalance, User
+    from services import assistant, assistant_runs, assistant_tools, tokenization
+    from tests.test_assistant_modes import Client, reply, use
+
+    engine = create_engine(os.getenv("RUNS_TEST_DATABASE_URL") or f"sqlite:///{tmp_path}/one.db")
+    Base.metadata.create_all(engine)
+    Session = sessionmaker(bind=engine, autoflush=False)
+    for module in (database, assistant, assistant_runs, assistant_tools):
+        app.monkeypatch.setattr(module, "SessionLocal", Session)
+    main.app.dependency_overrides.clear()
+    with Session() as db:
+        user = User(email="reply@example.com", is_active=True, supabase_user_id="login-1", last_seen_at=datetime.utcnow())
+        db.add(user)
+        db.flush()
+        db.add(CreditBalance(user_id=user.id, balance_usd=100, reserved_usd=0))
+        db.commit()
+    app.monkeypatch.setattr(auth_middleware, "verify_supabase_token", lambda token: {"sub": "login-1", "email": "reply@example.com"})
+
+    held, count, call = [], tokenization.ozera_counts, {**CALL, "model": "nano"}
+
+    async def waits(what: str) -> None:
+        """Note how many connections are held all the while (another run may have one for a moment)."""
+        seen = []
+        for _ in range(10):
+            await asyncio.sleep(0.01)
+            seen.append(engine.pool.checkedout())
+        held.append((what, min(seen)))
+
+    async def counted(db, texts):
+        db.commit()
+        await waits("prices")
+        return await count(db, texts)
+
+    async def generated(model, prompt, **kwargs):
+        await waits("a GPU")
+        return {"text": prompt, "prompt": prompt, "model": model.name, "prompt_tokens": 4, "generated_tokens": 5, "total_tokens": 9, "finish_reason": "length"}
+
+    class Claude(Client):
+        def stream(self, **params):
+            held.append(("Claude", engine.pool.checkedout()))
+            return super().stream(**params)
+
+    asks = (use("a", "generate", call), use("b", "generate", call)) if mode == "manual" else (
+        use("a", "estimate", {"runs": [{"action": "generate", "input": call}] * 2}),
+        use("b", "set_inputs", {"page": "generate", "fields": [{"control": "prompt", "value": "Once upon a time"}, {"control": "model", "value": "nano"}]}))
+    app.monkeypatch.setenv("ANTHROPIC_API_KEY", "none")
+    app.monkeypatch.setattr(assistant, "_client", Claude(reply(*asks, stop="tool_use"), reply({"type": "text", "text": "Done"})))
+    app.monkeypatch.setattr(assistant, "_prefix_written", {})
+    app.monkeypatch.setattr("core.assistant.loop._static_tokens", {})
+    app.monkeypatch.setattr(tokenization, "ozera_counts", counted)
+    app.monkeypatch.setattr(main.inference_router, "generate_with_activations", generated)
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://test", headers=SIGNED_IN, timeout=30) as client:
+            chat = (await client.post("/assistant/chats", json={"model": "claude-haiku-5-5", "mode": mode})).json()["id"]
+            answers = [await client.post(f"/assistant/chats/{chat}/messages", json={"text": "Go", "snapshot": {"route": "/generate"}})]
+            if mode == "manual":
+                answers.append(await client.post(f"/assistant/chats/{chat}/approvals", json={"decisions": {"a": "run", "b": "run"}}))
+            return answers
+
+    answers = asyncio.run(run())
+    engine.dispose()
+    assert all(answer.status_code == 200 and '"status": "error"' not in answer.text for answer in answers) and '"status": "done"' in answers[-1].text
+    # Two prices for the card, two at the Allow, and two prompts counted by the runs; or two of an estimate and the page's
+    waits_for = {what: sum(name == what for name, _ in held) for what in ("Claude", "prices", "a GPU")}
+    assert waits_for == ({"Claude": 2, "prices": 6, "a GPU": 2} if mode == "manual" else {"Claude": 2, "prices": 3, "a GPU": 0})
+    assert not any(connections for _, connections in held), held
+
+
 def test_a_tokenizer_is_fetched_with_the_connection_given_back(monkeypatch):
     from services import tokenization
 

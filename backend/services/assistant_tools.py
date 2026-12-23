@@ -961,7 +961,9 @@ def _available(db: Session, user: User) -> float:
     from services.credit_service import get_credit_balance
 
     balance = get_credit_balance(db, user.id)
-    return float(balance.available_balance) if balance else 0.0
+    available = float(balance.available_balance) if balance else 0.0
+    db.commit()  # no connection is kept while the prices wait for theirs
+    return available
 
 
 async def get_balance(db: Session, user: User, ctx: ToolContext, args: dict) -> ToolOutcome:
@@ -1562,6 +1564,7 @@ async def _page_price(db: Session, user: User, ctx: ToolContext, page, snapshot:
         problem = check_input(spec, run_args)
         if problem:
             return {"button": label, "not_priced": problem}
+        db.commit()  # no connection is kept while the price waits for its own
         quoted = await assistant_runs.quote(name, ctx, run_args)
     except Exception:
         logger.exception("Couldn't price the %s page's run after a fill", page.id)

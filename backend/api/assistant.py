@@ -205,6 +205,7 @@ async def send_message(
         assistant.release_turn(chat.id)
         raise
 
+    db.close()  # the turn opens sessions of its own; this one isn't kept while Claude writes
     return _stream_turn(chat_id, turn)
 
 
@@ -265,6 +266,7 @@ async def approve(
         db.commit()
         assistant.release_turn(chat.id, "awaiting_approval")
         raise
+    db.close()
     return _stream_turn(chat_id, turn, (pending, decisions, errors, skipped))
 
 
