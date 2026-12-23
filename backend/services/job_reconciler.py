@@ -75,6 +75,12 @@ async def _call_outcome(modal_call_id: str) -> Optional[CallOutcome]:
         result = await call.get.aio(timeout=0)
     except modal.exception.OutputExpiredError:
         return CallOutcome("failed", "Lost track of the training job", expired=True)
+    except modal.exception.DeserializationError:
+        # It came, but it isn't what a worker sends (services/worker_answers.py): asking again won't change that
+        logger.exception("Couldn't read the answer of call %s", modal_call_id)
+        result = None
+    if not isinstance(result, dict):
+        return CallOutcome("failed", "The training job's result couldn't be read")
 
     if result.get("status") == "completed":
         return CallOutcome("completed", result.get("error_message"), result.get("actual_minutes"))

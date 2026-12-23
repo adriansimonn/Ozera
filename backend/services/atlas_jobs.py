@@ -139,6 +139,12 @@ async def call_outcome(modal_call_id: str) -> Optional[Outcome]:
         result = await call.get.aio(timeout=0)
     except modal.exception.OutputExpiredError:
         return Outcome("failed", "Lost track of the job")
+    except modal.exception.DeserializationError:
+        # It came, but it isn't what a worker sends (services/worker_answers.py): asking again won't change that
+        logger.exception("Couldn't read the answer of call %s", modal_call_id)
+        result = None
+    if not isinstance(result, dict):
+        return Outcome("failed", "The job's result couldn't be read")
     return Outcome(result.get("status", "failed"), result.get("error"), result.get("seconds"))
 
 

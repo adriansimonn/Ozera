@@ -315,9 +315,16 @@ async def call_outcome(modal_call_id: str) -> Optional[dict]:
     if status != InputStatus.SUCCESS:
         return {"status": "failed", "error": "The job stopped unexpectedly", "seconds": None, "report": None}
     try:
-        return await call.get.aio(timeout=0)
+        result = await call.get.aio(timeout=0)
     except modal.exception.OutputExpiredError:
         return {"status": "failed", "error": "Lost track of the job", "seconds": None, "report": None}
+    except modal.exception.DeserializationError:
+        # It came, but it isn't what a worker sends (services/worker_answers.py): asking again won't change that
+        logger.exception("Couldn't read the answer of call %s", modal_call_id)
+        result = None
+    if not isinstance(result, dict):
+        return {"status": "failed", "error": "The job's result couldn't be read", "seconds": None, "report": None}
+    return result
 
 
 def _seconds_since(iso: Optional[str], default: datetime) -> float:
