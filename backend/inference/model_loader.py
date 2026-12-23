@@ -112,7 +112,7 @@ class ModelLoader:
         with safe_open(checkpoint_path, framework="pt") as f:
             metadata = f.metadata() or {}
             shapes = {key: f.get_slice(key).get_shape() for key in f.keys()}
-        return config_from_checkpoint(metadata, shapes)
+        return config_from_checkpoint(metadata, shapes, os.path.getsize(checkpoint_path))
 
     def _ensure_custom_model_available(
         self, model_name: str, owner_id: int, version: Optional[str]

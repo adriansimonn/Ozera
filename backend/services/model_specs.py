@@ -16,7 +16,6 @@ from core.tokenizer import get_tokenizer
 from core.transformer.checkpoint import (
     InvalidCheckpointError,
     config_from_checkpoint,
-    count_parameters,
     read_safetensors_header,
 )
 from core.transformer.config import TransformerConfig, get_config
@@ -77,20 +76,16 @@ def trained_model_config(job: TrainingJob) -> TransformerConfig:
     )
 
 
-def uploaded_model_fields(metadata: dict, shapes: dict) -> dict:
+def uploaded_model_fields(metadata: dict, shapes: dict, file_bytes: int) -> dict:
     """
-    UploadedModel columns for a safetensors file, from its header.
+    UploadedModel columns for a safetensors file of file_bytes, from its header.
 
     Raises:
         InvalidCheckpointError: the file can't be built into an Ozera model
     """
-    config = config_from_checkpoint(metadata, shapes)
-    try:
-        num_parameters = int(metadata["parameters"])
-    except (KeyError, TypeError, ValueError):
-        num_parameters = count_parameters(shapes)
+    config = config_from_checkpoint(metadata, shapes, file_bytes)
     return {
-        "num_parameters": num_parameters,
+        "num_parameters": config.count_parameters(),
         "num_layers": config.num_layers,
         "num_heads": config.num_heads,
         "hidden_dim": config.d_model,
@@ -110,7 +105,7 @@ async def _fill_uploaded_model_specs(db: Session, model: UploadedModel) -> None:
 
     try:
         metadata, shapes = read_safetensors_header(await read_model_header_from_volume(model.user_id, model.name))
-        fields = uploaded_model_fields(metadata, shapes)
+        fields = uploaded_model_fields(metadata, shapes, model.file_size_bytes)
     except (FileNotFoundError, InvalidCheckpointError) as e:
         logger.warning("Can't read the specs of uploaded model %r of user %s: %s", model.name, model.user_id, e)
         return

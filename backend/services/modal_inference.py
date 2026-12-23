@@ -306,7 +306,8 @@ class _InferenceWorker:
             metadata = f.metadata() or {}
 
         # The backend reports the model's specs from the same config (see core.transformer.checkpoint)
-        config = config_from_checkpoint(metadata, {key: list(t.shape) for key, t in state_dict.items()})
+        shapes = {key: list(t.shape) for key, t in state_dict.items()}
+        config = config_from_checkpoint(metadata, shapes, os.path.getsize(checkpoint_path))
 
         # Create model and load state dict
         model = TransformerLM(config).to("cuda")

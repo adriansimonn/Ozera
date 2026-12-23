@@ -745,7 +745,7 @@ async def upload_model(
     # model from it, so they're known without loading the model on a GPU
     try:
         metadata, shapes = read_safetensors_header(content)
-        specs = uploaded_model_fields(metadata, shapes)
+        specs = uploaded_model_fields(metadata, shapes, file_size)
     except InvalidCheckpointError as e:
         raise HTTPException(status_code=400, detail=f"Invalid model file: {e}")
 

@@ -13,7 +13,13 @@ from core.transformer.config import TransformerConfig
 
 # Safetensors files start with the header's size (little-endian uint64), then the header
 HEADER_SIZE_BYTES = 8
-MAX_HEADER_BYTES = 100 * 1024 * 1024
+# nano's and mini's headers take 9 and 12 KB
+MAX_HEADER_BYTES = 1024 * 1024
+
+# The largest sizes a model may have (training makes at most 8 layers, 8 heads and 1,024 positions)
+MAX_SIZES = {"vocab_size": 300_000, "d_model": 8192, "num_layers": 64, "num_heads": 64, "d_ff": 65_536, "max_seq_len": 4096}
+# Values a pass over a model's whole context window may compute: 2 GB as float32 (mini's, at 1,024 positions: 0.6 GB)
+MAX_PASS_VALUES = 2**29
 
 # Used when neither the metadata nor the tensor shapes give a value (nano-like)
 DEFAULT_VOCAB_SIZE = 50257
@@ -50,29 +56,24 @@ def read_safetensors_header(data: bytes) -> tuple[dict[str, str], dict[str, list
 
     try:
         header = json.loads(data[HEADER_SIZE_BYTES:end].decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
+    except (ValueError, RecursionError):
+        # Not UTF-8, not JSON, or JSON that Python won't read
         raise InvalidCheckpointError("unreadable safetensors header")
     if not isinstance(header, dict):
         raise InvalidCheckpointError("unreadable safetensors header")
 
     metadata = header.pop("__metadata__", None) or {}
+    if not isinstance(metadata, dict) or not all(isinstance(value, str) for value in metadata.values()):
+        raise InvalidCheckpointError("unreadable safetensors metadata")
     shapes = {
         key: info["shape"]
         for key, info in header.items()
         if isinstance(info, dict) and isinstance(info.get("shape"), list)
     }
-    return metadata, shapes
-
-
-def count_parameters(shapes: Mapping[str, Sequence[int]]) -> int:
-    """Number of values stored in a checkpoint's tensors."""
-    total = 0
     for shape in shapes.values():
-        count = 1
-        for dim in shape:
-            count *= dim
-        total += count
-    return total
+        if len(shape) > 8 or not all(type(size) is int and 0 <= size < 2**31 for size in shape):
+            raise InvalidCheckpointError("a tensor's shape isn't a list of sizes")
+    return metadata, shapes
 
 
 def _metadata_int(metadata: Mapping[str, str], *keys: str) -> Optional[int]:
@@ -86,11 +87,12 @@ def _metadata_int(metadata: Mapping[str, str], *keys: str) -> Optional[int]:
 
 def _num_layers_from_keys(keys) -> Optional[int]:
     """Number of layers: Ozera's blocks.N, else the largest layer-like index in any key."""
-    indices = {int(key.split(".")[1]) for key in keys if key.startswith("blocks.") and key.split(".")[1].isdigit()}
+    # (a number of more than nine digits isn't a layer's)
+    indices = {int(n) for n in (key.split(".")[1] for key in keys if key.startswith("blocks.")) if n.isdecimal() and len(n) < 10}
     if not indices:
         for key in keys:
             for part in key.split("."):
-                if part.isdigit():
+                if part.isdecimal() and len(part) < 10:
                     indices.add(int(part))
                 elif part.startswith("layer"):
                     try:
@@ -103,6 +105,7 @@ def _num_layers_from_keys(keys) -> Optional[int]:
 def config_from_checkpoint(
     metadata: Mapping[str, str],
     shapes: Mapping[str, Sequence[int]],
+    file_bytes: int,
 ) -> TransformerConfig:
     """
     The config to build a checkpoint's model with.
@@ -114,9 +117,10 @@ def config_from_checkpoint(
     Args:
         metadata: The safetensors metadata
         shapes: Tensor shapes by name
+        file_bytes: The file's size, which bounds the model's
 
     Raises:
-        InvalidCheckpointError: the values don't make a valid config
+        InvalidCheckpointError: the values don't make a valid config, or make too large a model
     """
     def shape(key: str) -> Optional[Sequence[int]]:
         return shapes.get(key)
@@ -156,15 +160,27 @@ def config_from_checkpoint(
         dropout_rate = 0.0
 
     try:
-        return TransformerConfig(
+        config = TransformerConfig(
             vocab_size=shape_vocab or _metadata_int(metadata, "vocab_size") or DEFAULT_VOCAB_SIZE,
             d_model=d_model,
             num_layers=_num_layers_from_keys(shapes) or _metadata_int(metadata, "num_layers") or DEFAULT_NUM_LAYERS,
             num_heads=num_heads or DEFAULT_NUM_HEADS,
             d_ff=shape_d_ff or _metadata_int(metadata, "d_ff") or d_model * 4,
             max_seq_len=shape_max_seq_len or _metadata_int(metadata, "max_seq_len") or DEFAULT_MAX_SEQ_LEN,
-            dropout_rate=dropout_rate,
+            dropout_rate=dropout_rate if 0 <= dropout_rate <= 1 else 0.0,
         )
     except AssertionError as e:
         # e.g. d_model not divisible by num_heads
         raise InvalidCheckpointError(str(e))
+
+    for name, most in MAX_SIZES.items():
+        if not 1 <= getattr(config, name) <= most:
+            raise InvalidCheckpointError(f"{name} has to be from 1 to {most:,}")
+    # Every value takes at least a byte of the file
+    if config.count_parameters() > file_bytes:
+        raise InvalidCheckpointError("the file is too small for the model it describes")
+    # Logits, and each layer's attention weights, neurons and residual stream
+    per_layer = config.num_heads * config.max_seq_len + config.d_ff + config.d_model
+    if config.max_seq_len * (config.vocab_size + config.num_layers * per_layer) > MAX_PASS_VALUES:
+        raise InvalidCheckpointError(f"max_seq_len ({config.max_seq_len:,}) is too long for the model's other sizes")
+    return config
