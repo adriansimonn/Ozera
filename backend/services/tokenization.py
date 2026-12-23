@@ -17,6 +17,7 @@ Every route reads its texts, and an uploaded file of them, in the threads kept f
 import asyncio
 import logging
 import os
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, Optional, Sequence, TypeVar
@@ -45,6 +46,10 @@ SHORT, LONG = 20_000, 10_000_000
 _short = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tokenize-short")
 _long = ThreadPoolExecutor(max_workers=2, thread_name_prefix="tokenize-long")
 _longest = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tokenize-longest")
+# JSON as deeply nested as Python reads it takes 2.5 MB of its thread's stack. Linux gives a thread 8, as
+# the main one has, but only 2 where a container sets no limit: every thread started from here on has 8
+STACK_BYTES = 8 * 1024 * 1024
+threading.stack_size(STACK_BYTES)
 
 T = TypeVar("T")
 

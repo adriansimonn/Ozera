@@ -150,7 +150,7 @@ def test_texts_are_read_in_threads_of_their_own_by_their_size():
         db, go = _Session(), threading.Event()
 
         def work():
-            assert go.wait(20)
+            assert threading.current_thread() is not threading.main_thread() and go.wait(20)
             return threading.current_thread().name.rpartition("_")[0]
 
         sizes = [size for size in (tokenization.SHORT + 1, tokenization.LONG, tokenization.LONG + 1) for _ in range(20)]
@@ -165,6 +165,8 @@ def test_texts_are_read_in_threads_of_their_own_by_their_size():
         go.set()
         assert await asyncio.gather(*jobs) == ["tokenize-long"] * 40 + ["tokenize-longest"] * 20
         assert (tokenization._long._max_workers, tokenization._longest._max_workers) == (2, 1)
+        # Setting it gives the size it had (asking for it would set it to the system's own)
+        assert threading.stack_size(tokenization.STACK_BYTES) == tokenization.STACK_BYTES >= 8 * 1024 * 1024
         with pytest.raises(ZeroDivisionError):
             await tokenization.tokenize(db, 1, lambda: 1 / 0)
 
