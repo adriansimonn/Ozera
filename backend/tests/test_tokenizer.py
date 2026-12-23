@@ -192,6 +192,16 @@ def test_the_tokenizer_is_first_loaded_in_its_threads(app):  # noqa: F811
     assert app.client.get(f"/models/{CUSTOM}").json()["vocab_size"] == 50257 and not loaded
 
 
+def test_the_assistants_token_counter_reads_in_the_threads_too(app):  # noqa: F811
+    from models.database import User
+    from services.assistant_tools import ToolContext, count_tokens
+
+    threads, get = [], bpe_tokenizer.BPETokenizer.encode
+    app.monkeypatch.setattr(bpe_tokenizer.BPETokenizer, "encode", lambda self, text: threads.append(threading.current_thread().name) or get(self, text))
+    counted = asyncio.run(count_tokens(app.db, app.db.get(User, app.users[0]), ToolContext(app.users[0]), {"model": "nano", "texts": ["One two three"]}))
+    assert counted.content["texts"][0]["tokens"] == 3 and threads and all(name.startswith("tokenize") for name in threads)
+
+
 SIGNED_IN = {"Authorization": "Bearer token"}
 
 
@@ -347,6 +357,11 @@ def test_long_uploads_take_turns_and_nobody_else_waits_for_them(app, file_volume
     app.monkeypatch.setattr(bpe_tokenizer.BPETokenizer, "count", slow)
     app.monkeypatch.setattr(tokenization, "LONG", len(text) - 1)
 
+    async def too_early(self, size=-1):
+        raise AssertionError("read before its turn")
+
+    app.monkeypatch.setattr("starlette.datastructures.UploadFile.read", too_early)
+
     async def run():
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://test") as client:
             # One after the other (the SQLite of these tests has one connection for all), each until it's in its thread or waits for it
@@ -424,6 +439,7 @@ SEASONS = {"custom": {
     "name": "Seasons", "structure": "cyclic", "values": ["spring", "summer", "autumn", "winter", "monsoon"],
     "templates": [f"{LONG[:200]} {i} {{x}}." for i in range(30)],
 }}
+PAIRS = {"rows": [{"clean": f"{i} {LONG[:300]} one", "corrupted": f"{i} {LONG[:300]} two"} for i in range(30)]}
 PROBE = {"layer": 1, "weights": [0.5] * 192, "bias": 0.0, "pooling": "mean", "method": "logreg", "class_gap": 1.0}
 RUNS = {
     "/generate/with-activations/stream": {"model": "nano", "prompt": LONG, "max_tokens": 5},
@@ -434,7 +450,11 @@ RUNS = {
     "/probes/sae": {"model": "nano", "probe": PROBE, "dataset": {"rows": ROWS}, "sae": {"kind": "ozera", "model": "nano", "layer": 1}},
     "/probes/generalize": {"model": "nano", "pooling": "mean", "datasets": [{"rows": ROWS}, {"rows": ROWS[::-1]}]},
     "/geometry/run": {"model": "nano", "concept": SEASONS},
-    "/attribution/run": {"model": "nano", "pairs": {"rows": [{"clean": f"{i} {LONG[:300]} one", "corrupted": f"{i} {LONG[:300]} two"} for i in range(30)]}},
+    "/geometry/steer": {"model": "nano", "concept": SEASONS, "position": 3, "dims": 2, "source": 0, "target": 2, "steps": 4, "eval_template": LONG[:200] + " {x}"},
+    "/geometry/sae": {"model": "nano", "concept": SEASONS, "sae": {"kind": "ozera", "model": "nano", "layer": 1}},
+    "/attribution/run": {"model": "nano", "pairs": PAIRS},
+    "/attribution/verify": {"model": "nano", "pairs": PAIRS, "cells": [{"kind": "mlp", "layer": 1}]},
+    "/attribution/ablate": {"model": "nano", "pairs": PAIRS, "components": [{"kind": "mlp", "layer": 1}]},
     "/diff/layers": {"base": "nano", "other": CUSTOM, "texts": {"texts": TEXTS}},
     "/diff/directions": {"base": "nano", "other": CUSTOM, "layer": 2, "texts": {"texts": TEXTS}},
     "/diff/patch": {"base": "nano", "other": CUSTOM, "prompt": LONG[:200]},
@@ -597,6 +617,11 @@ def test_a_visualized_prompt_past_the_context_window_is_refused_with_its_tokens(
 
 
 # The workers count as the backend does
+
+def test_the_backends_image_carries_the_tokenizers_files():
+    image = _read("Dockerfile")
+    assert re.search(r"^ENV TIKTOKEN_CACHE_DIR=\S+\nRUN python -c \"import tiktoken; tiktoken.get_encoding\('gpt2'\)\"$", image, re.M)
+
 
 def test_every_worker_has_the_backends_tokenizer():
     version = re.search(r"^tiktoken==(\S+)$", _read("requirements-deploy.txt"), re.M)[1]

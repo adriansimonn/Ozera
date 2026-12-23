@@ -427,6 +427,21 @@ def test_a_failing_store_never_fails_or_refunds_a_paid_generation(gen):
     assert _get(gen, "/runs")["total"] == 0
 
 
+def test_a_generation_nobody_can_pay_for_is_refused_before_its_prompt_is_tokenized(gen, monkeypatch):
+    from fastapi import HTTPException
+
+    from models.database import CreditBalance, Run
+    from services import tokenization
+
+    counted = []
+    monkeypatch.setattr(tokenization, "ozera_counts", lambda db, texts: counted.append(texts))
+    gen.db.query(CreditBalance).update({"balance_usd": 0})
+    gen.db.commit()
+    with pytest.raises(HTTPException) as refused:
+        _generate_at_once(gen, max_tokens=5)
+    assert refused.value.status_code == 402 and not counted and gen.db.query(Run).count() == 0
+
+
 def test_a_capture_over_what_its_charge_pays_to_write_is_not_kept(gen, monkeypatch):
     from services.runs import captures
 

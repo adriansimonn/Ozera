@@ -19,6 +19,18 @@ from tests.test_runs import app  # noqa: E402, F401
 PAGE = {"Origin": "http://localhost:3000"}
 
 
+def test_these_are_the_versions_that_run():
+    """What is tested here is what production installs from its file (and a developer from the other)."""
+    from importlib.metadata import version
+
+    folder = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    for name in ("requirements-deploy.txt", "requirements.txt"):
+        with open(os.path.join(folder, name)) as f:
+            pins = dict(line.split("#")[0].strip().split("==") for line in f if "==" in line and not line.startswith("#"))
+        for library in ("fastapi", "starlette", "python-multipart", "slowapi", "tiktoken"):
+            assert pins[library] == version(library), (name, library)
+
+
 # When the session of Depends(get_db) closes
 
 @pytest.fixture()
