@@ -145,7 +145,7 @@ class OpenSourceModelLoader(ABC):
                     if self._line[0] is place:
                         held = self.lock.acquire(timeout=0.25)
                     else:
-                        time.sleep(0.25)
+                        time.sleep(0.05)
             finally:
                 self._line.remove(place)
         try:
