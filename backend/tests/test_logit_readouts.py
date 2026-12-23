@@ -124,6 +124,9 @@ def test_ties_are_broken_a_few_rows_at_a_time(monkeypatch):
     monkeypatch.setattr("core.lens.logit_lens.CHUNK_VALUES", 10_000)
     monkeypatch.setattr(torch, "where", lambda condition, *values: sizes.append(condition.numel()) or where(condition, *values))
     assert torch.equal(top_tokens(logits, 5), whole) and len(sizes) > 2 and max(sizes) <= 10_000
+    # And nothing is asked for where nothing ties
+    sizes.clear()
+    assert top_tokens(torch.arange(30.0).view(3, 10), 2).tolist() == [[9, 8]] * 3 and not sizes
 
 
 def test_frozen_norms():
