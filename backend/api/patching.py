@@ -7,6 +7,7 @@ from fastapi import APIRouter, HTTPException, Depends, Request
 from api.error_utils import safe_detail
 from sqlalchemy.orm import Session
 from typing import Optional
+import logging
 
 from core.activation_limits import ActivationLimitError
 from core.open_source import OPEN_SOURCE_MODELS, get_gpu_tier
@@ -33,6 +34,8 @@ from services.credit_service import (
     charge_patching,
     check_sufficient_balance,
 )
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/patching", tags=["Activation Patching"])
 
@@ -218,6 +221,7 @@ async def run_patching_experiment(
     except HTTPException:
         raise
     except Exception:
+        logger.exception("Patching experiment failed")
         raise HTTPException(status_code=500, detail="Patching experiment failed")
 
     # Kept in the user's account, with its prompts and patches and the model's version
