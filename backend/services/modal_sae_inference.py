@@ -138,6 +138,11 @@ class _ModelCache:
 
         self._max_bytes = max_bytes
         self._entries = OrderedDict()  # key -> (value, bytes), least recently used first
+def _tokens_read(model, most: int = 256) -> int:
+    """How many of a text's tokens a HuggingFace model reads here: no more than it has positions for."""
+    return min(most, getattr(model.config, "max_position_embeddings", None) or most)
+
+
 
     def get(self, key: str, load):
         """The cached value for key, loading it with load() if it isn't cached."""
@@ -293,6 +298,9 @@ class SAEInferenceService:
 
         return self._models.get(f"hf_{model_name}_{device}", load)
 
+            sys.path.insert(0, "/app/backend")
+
+            from core.input_guard import check_model_input
     def get_hf_activations(self, model, input_ids, hookpoint: str, metadata: dict):
         """
         Capture activations from a HuggingFace model at the specified hookpoint.
@@ -305,6 +313,7 @@ class SAEInferenceService:
         # Resolve the module path for the forward hook
         module_path = self._resolve_hookpoint(model, hookpoint, metadata)
         target_module = model
+            check_model_input(model.get_input_embeddings(), model_name)
         for attr in module_path.split("."):
             target_module = getattr(target_module, attr)
 
@@ -731,8 +740,7 @@ def compare_saes_endpoint(request: CompareSAEsRequest) -> dict:
         hf_model, hf_tokenizer = service.load_hf_model(base_model, device)
         encoding = hf_tokenizer(text_str, return_tensors="pt")
         input_ids = encoding["input_ids"].to(device)
-        if input_ids.shape[1] > max_seq_len:
-            input_ids = input_ids[:, :max_seq_len]
+        input_ids = input_ids[:, :_tokens_read(hf_model)]
 
         token_ids = input_ids[0].cpu().tolist()
         tokens = [hf_tokenizer.decode([tid]) for tid in token_ids]
@@ -932,8 +940,7 @@ def compare_layers(request: CompareLayersRequest) -> dict:
         # Tokenize with the HF tokenizer
         encoding = hf_tokenizer(text, return_tensors="pt")
         input_ids = encoding["input_ids"].to(device)
-        if input_ids.shape[1] > max_seq_len:
-            input_ids = input_ids[:, :max_seq_len]
+        input_ids = input_ids[:, :_tokens_read(hf_model)]
         num_tokens = input_ids.shape[1]
 
         # Determine hookpoint pattern for iterating layers
@@ -1146,9 +1153,7 @@ def analyze_external_sae(request: ExternalAnalyzeRequest) -> dict:
         input_ids = encoding["input_ids"].to(device)
 
         # Limit sequence length
-        max_seq_len = 256
-        if input_ids.shape[1] > max_seq_len:
-            input_ids = input_ids[:, :max_seq_len]
+        input_ids = input_ids[:, :_tokens_read(hf_model)]
 
         token_ids = input_ids[0].cpu().tolist()
         tokens = [hf_tokenizer.decode([tid]) for tid in token_ids]

@@ -245,6 +245,7 @@ class _InferenceWorker:
             # Return None for model/config - caller should use _get_open_source_loader
             raise ValueError(f"Use _get_open_source_loader for open-source model: {model_id}")
 
+        from core.input_guard import check_model_input
         key = (model_id, owner_id, version)
         if key in self._models:
             return self._models[key]
@@ -257,6 +258,7 @@ class _InferenceWorker:
     def _load_model(self, model_id: str, owner_id: Optional[int], version: Optional[str]):
         """Load an Ozera model into the cache (caller holds _load_lock)."""
         import torch
+        check_model_input(loader.model.get_input_embeddings(), config.display_name)
 
         # Determine checkpoint path
         if owner_id is None:
@@ -302,6 +304,7 @@ class _InferenceWorker:
         from core.transformer.checkpoint import check_tensors, config_from_checkpoint, model_tensors
 
         state_dict = load_file(checkpoint_path)
+        from core.input_guard import check_model_input
         with safe_open(checkpoint_path, framework="pt") as f:
             metadata = f.metadata() or {}
 
@@ -315,6 +318,7 @@ class _InferenceWorker:
         check_tensors({key: list(t.shape) for key, t in mapped_state_dict.items()}, tensors)
 
         # Create model and load state dict
+        check_model_input(model.token_embedding, model_id, config.max_seq_len)
         model = TransformerLM(config).to("cuda")
         model.load_state_dict(mapped_state_dict, strict=False)
 

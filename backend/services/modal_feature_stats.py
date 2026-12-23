@@ -90,6 +90,7 @@ def _load_target(model_id: str):
     """The model as core.probes reads it: Ozera's base nano and mini, or an open-source model."""
     import torch
 
+    from core.input_guard import check_model_input
     from core.open_source import OPEN_SOURCE_MODELS, get_loader_for_model
     from core.probes.runner import OpenSourceTarget, OzeraTarget
 
@@ -97,6 +98,7 @@ def _load_target(model_id: str):
         config = OPEN_SOURCE_MODELS[model_id]
         loader = get_loader_for_model(model_id)
         loader.load(f"/hf_cache/{config.hf_id.replace('/', '--')}")
+        check_model_input(loader.model.get_input_embeddings(), config.display_name)
         return OpenSourceTarget(loader)
     if model_id not in BASE_MODEL_PATHS:
         raise ValueError(f"Atlas jobs read Ozera's base models or open-source models, not {model_id}")
@@ -109,6 +111,7 @@ def _load_target(model_id: str):
     model = TransformerLM(config).to("cuda")
     model.load_state_dict(checkpoint["model_state_dict"])
     model.eval()
+    check_model_input(model.token_embedding, model_id, config.max_seq_len)
     return OzeraTarget(model, config, get_tokenizer())
 
 
