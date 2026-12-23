@@ -43,6 +43,7 @@ from services.credit_service import (
     get_credit_balance,
     InsufficientBalanceError,
 )
+from services import tokenization
 from services.runs import captures, store as run_store
 from api.datasets import router as datasets_router
 from api.training import router as training_router
@@ -68,7 +69,6 @@ from services.generation_control import GENERATION_ID_PATTERN, new_generation_id
 from middleware.auth_middleware import get_current_user
 from middleware.rate_limit import limiter, rate_limit_exceeded_handler
 from models.database import TransactionType, User
-from core.tokenizer import get_tokenizer
 from db import get_db
 from api.account import router as account_router
 from api.error_utils import CodedError, safe_detail
@@ -348,6 +348,7 @@ async def generate_stream(
     charged for its tokens and kept; otherwise the charge is refunded.
     """
     model = resolve_model(db, current_user.id, body.model)
+    await _check_prompt_length(db, current_user.id, body)
     probe = await monitor_probe(db, current_user.id, body.probe_id, body.model) if body.probe_id is not None else None
     plan = run_store.text_plan(model, body)
     charged_usd, hold_id = _charge_before_streaming(db, current_user.id, body, text=plan)
@@ -399,6 +400,34 @@ async def stop_generation(
     return {"status": "stopping", "generation_id": generation_id}
 
 
+# The longest prompt a generation takes, in characters: this many for each token of the model's
+# context window (English has about four to a token), and on every model as many as the other pages take
+PROMPT_CHARS_PER_TOKEN = 16
+MIN_PROMPT_LIMIT = 20_000
+
+
+async def _check_prompt_length(db: Session, user_id: int, body: GenerateRequest) -> None:
+    """Refuse a prompt many times longer than the model can read, before anything is spent on it."""
+    if len(body.prompt) <= MIN_PROMPT_LIMIT:
+        return
+    context_len = (await model_specs(db, user_id, body.model)).max_seq_len or 0
+    limit = max(PROMPT_CHARS_PER_TOKEN * context_len, MIN_PROMPT_LIMIT)
+    if len(body.prompt) > limit:
+        raise HTTPException(
+            status_code=400,
+            detail=f"This prompt has {len(body.prompt):,} characters; {body.model} takes at most {limit:,}. Shorten it.",
+        )
+
+
+def _check_balance(db: Session, user_id: int, body: GenerateRequest) -> None:
+    """Refuse a generation the user couldn't pay for (estimated from max_tokens, with model-based pricing)."""
+    if not check_sufficient_balance(db, user_id, generation_estimate(body)):
+        raise HTTPException(
+            status_code=402,
+            detail="Insufficient credits. Please add more credits to continue."
+        )
+
+
 async def _check_visualizable(db: Session, user_id: int, body: GenerateRequest) -> None:
     """
     Refuse a visualization of an Ozera model that can't fit its context window.
@@ -412,7 +441,7 @@ async def _check_visualizable(db: Session, user_id: int, body: GenerateRequest) 
     context_len = (await model_specs(db, user_id, body.model)).max_seq_len
     if context_len is None:
         return
-    prompt_tokens = len(get_tokenizer().encode(body.prompt))
+    [prompt_tokens] = await tokenization.ozera_counts(db, [body.prompt])
     max_tokens = min(body.max_tokens, max(context_len - prompt_tokens, 1)) if body.stop_at_eos else body.max_tokens
     try:
         check_fits_context(body.model, prompt_tokens, max_tokens, context_len)
@@ -469,14 +498,9 @@ async def generate_with_activations_for(db: Session, current_user: User, body: G
         HTTPException: as a route reports it
     """
     model = resolve_model(db, current_user.id, body.model)
+    await _check_prompt_length(db, current_user.id, body)
+    _check_balance(db, current_user.id, body)
     await _check_visualizable(db, current_user.id, body)
-
-    # Check if user has sufficient balance (estimate based on max_tokens, with model-based pricing)
-    if not check_sufficient_balance(db, current_user.id, generation_estimate(body)):
-        raise HTTPException(
-            status_code=402,
-            detail="Insufficient credits. Please add more credits to continue."
-        )
 
     user_id = current_user.id
     plan = captures.plan(model, body)
@@ -577,6 +601,8 @@ async def generate_with_activations_stream(
     and kept; otherwise the charge is refunded.
     """
     model = resolve_model(db, current_user.id, body.model)
+    await _check_prompt_length(db, current_user.id, body)
+    _check_balance(db, current_user.id, body)
     await _check_visualizable(db, current_user.id, body)
     probe = await monitor_probe(db, current_user.id, body.probe_id, body.model) if body.probe_id is not None else None
     user_id = current_user.id
