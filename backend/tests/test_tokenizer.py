@@ -421,7 +421,7 @@ def test_an_allow_holds_no_connection_while_its_run_is_priced(app):  # noqa: F81
     assert [on_loop for after, on_loop in again if after] == [False] * 2, "for the second run and at the end, taken again in a thread"
 
 
-@pytest.mark.parametrize("change", ["the balance falls", "the budget is lowered", "another tab answers", "another tab is at a new card"])
+@pytest.mark.parametrize("change", ["the balance falls", "the budget is lowered", "another tab answers", "another tab is at a new card", "another tab deletes the chat"])
 def test_an_allow_goes_by_what_is_so_once_its_run_is_priced(app, change):  # noqa: F811
     from models.database import AssistantChat, CreditBalance
     from services import assistant, tokenization
@@ -437,13 +437,15 @@ def test_an_allow_goes_by_what_is_so_once_its_run_is_priced(app, change):  # noq
         "the budget is lowered": {"budget_usd": 0.05},
         "another tab answers": {"status": "idle", "pending": None},
         "another tab is at a new card": {"pending": {**card, "order": ["b"], "chips": {"b": {}}, "runs": [{**card["runs"][0], "id": "b"}]}},
+        "another tab deletes the chat": None,
     }[change]
     count = tokenization.ozera_counts
 
     async def meanwhile(db, texts):
         db.commit()
         with app.Session() as other:
-            other.query(CreditBalance if "balance" in change else AssistantChat).update(there)
+            row = other.query(CreditBalance if "balance" in change else AssistantChat)
+            row.update(there) if there else row.delete()
             other.commit()
         return await count(db, texts)
 
@@ -451,9 +453,10 @@ def test_an_allow_goes_by_what_is_so_once_its_run_is_priced(app, change):  # noq
     refusal = assistant.BalanceShort if "balance" in change else assistant.OverBudget if "budget" in change else assistant.NothingPending
     with pytest.raises(refusal):
         asyncio.run(assistant.check_approval(app.db, chat, app.users[0], {"a": "run"}))
-    app.db.expire_all()
+    app.db.rollback()
     # The card stays, or what the other tab made of the chat
-    assert (chat.status, chat.pending) == (there.get("status", "awaiting_approval"), there.get("pending", card))
+    left = app.db.query(AssistantChat.status, AssistantChat.pending).one_or_none()
+    assert left == (there and (there.get("status", "awaiting_approval"), there.get("pending", card)))
 
 
 def test_without_a_connection_after_a_wait_nothing_is_charged(app):  # noqa: F811

@@ -50,6 +50,7 @@ from typing import Any, Optional
 
 from sqlalchemy import func, or_, text
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.exc import ObjectDeletedError
 
 from core.assistant import models as am
 from core.assistant.loop import (
@@ -890,8 +891,12 @@ async def check_approval(db: Session, chat: AssistantChat, user_id: int, decisio
                 errors[entry["id"]] = (fresh.content or {}).get("error") if isinstance(fresh.content, dict) else str(fresh.content)
         runs.append(entry)
     await tokenization.reconnect(db)
-    if chat.status != "awaiting_approval" or {r["id"] for r in (chat.pending or {}).get("runs", [])} != ids:
-        # Answered meanwhile, in another tab
+    try:
+        waiting = {r["id"] for r in (chat.pending or {}).get("runs", [])}
+    except ObjectDeletedError:
+        waiting = None
+    if waiting != ids:
+        # Another tab has answered meanwhile, or deleted the chat
         raise NothingPending()
     if changed:
         chat.pending = {**pending, "runs": runs}
