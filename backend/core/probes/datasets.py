@@ -28,7 +28,7 @@ MAX_UPLOAD_ROWS = 100_000
 _FALSE_LABELS = {"0", "false", "no", "negative", "neg"}
 _TRUE_LABELS = {"1", "true", "yes", "positive", "pos"}
 
-# The columns read from an uploaded CSV: a dataset's, and a prompt pair's (core/attribution/tasks.py)
+# The columns read from an uploaded file: a dataset's, and a prompt pair's (core/attribution/tasks.py)
 _COLUMNS = {"text", "label", "group", "clean", "corrupted", "correct", "incorrect"}
 
 
@@ -83,7 +83,7 @@ def _label_mapping(raw_labels: list[str]) -> tuple[dict[str, int], list[str]]:
 
 def _read_records(filename: str, content: str, limit: str) -> list[dict]:
     """
-    A file's records as dicts with lowercase keys, from JSONL/JSON or CSV (its _COLUMNS only).
+    A file's records as dicts of its _COLUMNS (their names in lowercase), from JSONL/JSON or CSV.
     limit: how many a run takes, for the refusal of a file with over MAX_UPLOAD_ROWS.
     """
     too_many = f"The file has over {MAX_UPLOAD_ROWS:,} rows; {limit}"
@@ -110,7 +110,10 @@ def _read_records(filename: str, content: str, limit: str) -> list[dict]:
             raise DatasetParseError(too_many)
         if not all(isinstance(r, dict) for r in records):
             raise DatasetParseError("Each JSON record must be an object with \"text\" and \"label\"")
-        return [{str(k).lower(): v for k, v in r.items()} for r in records]
+        rows = [{name: value for key, value in r.items() if (name := str(key).lower()) in _COLUMNS} for r in records]
+        if any(isinstance(value, (list, dict)) for row in rows for value in row.values()):
+            raise DatasetParseError("Each field is a text or a number, not a list or an object")
+        return rows
 
     if name.endswith((".csv", ".tsv")):
         dialect = "excel-tab" if name.endswith(".tsv") else "excel"
@@ -121,11 +124,11 @@ def _read_records(filename: str, content: str, limit: str) -> list[dict]:
         # Where each column is, by its name (the last one of a name counts)
         places = {column.strip().lower(): i for i, column in enumerate(header)}
         columns = {column: i for column, i in places.items() if column in _COLUMNS}
-        records, empty, rows = [], dict.fromkeys(columns), 0
+        records, empty, filled = [], dict.fromkeys(columns), 0
         for row in reader:
             if any(row):
-                rows += 1
-                if rows > MAX_UPLOAD_ROWS:
+                filled += 1
+                if filled > MAX_UPLOAD_ROWS:
                     raise DatasetParseError(too_many)
                 # What a row shorter than the header leaves out is None
                 records.append({column: row[i] if i < len(row) else None for column, i in columns.items()})

@@ -4,6 +4,7 @@ file of rows is read by the columns it needs, up to a number of rows.
 Run from backend/: python -m pytest tests/test_request_costs.py
 """
 
+import json
 import os
 import sys
 
@@ -106,6 +107,24 @@ def test_a_file_is_read_up_to_a_number_of_rows(name, header, row):
     for parse, limit in ((parse_upload, "a dataset can have at most 2,000"), (parse_pairs, "a run takes at most 200 pairs")):
         with pytest.raises(DatasetParseError, match=f"The file has over 100,000 rows; {limit}"):
             parse(name, data)
+
+
+@pytest.mark.parametrize("name", ["rows.json", "rows.jsonl"])
+def test_a_json_field_is_a_text_or_a_number(name):
+    from core.attribution.tasks import parse_upload as parse_pairs
+    from core.probes.datasets import DatasetParseError, parse_upload
+
+    def data(*records) -> bytes:
+        return (json.dumps(records) if name == "rows.json" else "\n".join(map(json.dumps, records))).encode()
+
+    # Other fields may hold anything, and labels be numbers or true and false
+    parsed = parse_upload(name, data({"Text": "a", "label": True, "tags": [["x"]]}, {"text": 7, "label": False, "meta": {"of": ["b"]}}))
+    assert [(row["text"], row["label"]) for row in parsed["rows"]] == [("a", 1), ("7", 0)]
+    pair = {"clean": "One two", "corrupted": "Two one"}
+    assert len(parse_pairs(name, data({**pair, "notes": [1]}))["rows"]) == 1
+    for parse, record in ((parse_upload, {"text": ["a"], "label": 1}), (parse_upload, {"text": "a", "label": {"is": 1}}), (parse_pairs, {**pair, "group": [["g"]]})):
+        with pytest.raises(DatasetParseError, match="Each field is a text or a number"):
+            parse(name, data(record))
 
 
 def test_a_spreadsheets_empty_rows_dont_count():
