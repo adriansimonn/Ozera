@@ -720,6 +720,7 @@ class TransformerLM(nn.Module):
         temperature: float = 1.0,
         top_k: Optional[int] = None,
         top_p: Optional[float] = None,
+        generator: Optional[torch.Generator] = None,
     ) -> Tuple[torch.Tensor, Optional[list]]:
         """
         Generate tokens with activation patches applied.
@@ -731,6 +732,7 @@ class TransformerLM(nn.Module):
             temperature: Sampling temperature
             top_k: Top-k sampling
             top_p: Nucleus sampling
+            generator: What to draw from (None: the generator the whole process draws from)
 
         Returns:
             generated_ids: Generated token IDs
@@ -753,7 +755,7 @@ class TransformerLM(nn.Module):
             # Check for NaN/inf in logits (can happen with incompatible patches)
             if torch.isnan(logits).any() or torch.isinf(logits).all():
                 # Fall back to uniform sampling if logits are completely invalid
-                next_token = torch.randint(0, self.config.vocab_size, (logits.shape[0], 1), device=logits.device)
+                next_token = torch.randint(0, self.config.vocab_size, (logits.shape[0], 1), device=logits.device, generator=generator)
                 input_ids = torch.cat([input_ids, next_token], dim=1)
                 continue
 
@@ -790,7 +792,7 @@ class TransformerLM(nn.Module):
                     if torch.isnan(probs).any():
                         next_token = torch.argmax(logits, dim=-1, keepdim=True)
                     else:
-                        next_token = torch.multinomial(probs, num_samples=1)
+                        next_token = torch.multinomial(probs, num_samples=1, generator=generator)
 
             input_ids = torch.cat([input_ids, next_token], dim=1)
 

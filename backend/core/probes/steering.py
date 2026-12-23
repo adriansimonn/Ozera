@@ -102,6 +102,7 @@ def run_steering(
             stream everywhere
         generated_only: Steer only the generated tokens' positions, not the prompt's
         temperature: 0 for greedy decoding; otherwise every generation samples from the same seed
+            (on open-weight models other requests' draws can come in between)
         controls: Random directions to steer with as well, at every α: each orthogonal to the
             vector and as long, so a steer can be read against directions that mean nothing
 
@@ -136,11 +137,15 @@ def run_steering(
 
     def generate(kind: str, alpha: Optional[float], patches: list) -> dict:
         nonlocal baseline
-        if temperature > 0:
-            torch.manual_seed(seed)
+        generator = None
+        if temperature > 0 and target.model_type == "ozera":
+            # This generation's own: every request of a worker container draws from the process's
+            generator = torch.Generator(device=target.device).manual_seed(seed)
+        elif temperature > 0:
+            torch.manual_seed(seed)  # transformers draws from the process's generator only
         _, ids, _ = engine.run_generation(
             prompt, patches, target.model_loader, target.model_type, target.engine_tokenizer,
-            max_new_tokens=max_tokens, temperature=temperature,
+            max_new_tokens=max_tokens, temperature=temperature, generator=generator,
         )
         continuation = ids[prompt_tokens:]
         if kind == "baseline":

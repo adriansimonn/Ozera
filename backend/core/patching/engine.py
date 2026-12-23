@@ -606,6 +606,7 @@ class PatchingEngine:
         tokenizer: Any = None,
         max_new_tokens: int = 50,
         temperature: float = 0.0,
+        generator: Optional[torch.Generator] = None,
     ) -> tuple[str, list[int], list[str]]:
         """
         Generate once with interventions that need no source prompt (ablations, steering,
@@ -614,6 +615,10 @@ class PatchingEngine:
 
         The caller holds an open-source model's lock: the hooks must not act on other
         requests' generations.
+
+        Args:
+            generator: What an Ozera model samples from, so that no other request's draws come in
+                between (None: the generator the whole process draws from, as transformers' always does)
 
         Returns:
             (decoded sequence, its token IDs including the prompt, each token decoded)
@@ -634,6 +639,7 @@ class PatchingEngine:
             max_new_tokens=max_new_tokens,
             temperature=temperature,
             unit_sources={},
+            generator=generator,
         )
 
     def _generate_with_patches(
@@ -647,6 +653,7 @@ class PatchingEngine:
         max_new_tokens: int,
         temperature: float,
         unit_sources: dict[str, torch.Tensor],
+        generator: Optional[torch.Generator] = None,
     ) -> tuple[str, list[int], list[str]]:
         """Generate with patches applied via hooks."""
 
@@ -658,7 +665,7 @@ class PatchingEngine:
         else:
             return self._generate_with_patches_ozera(
                 target_prompt, source, patches, model_loader,
-                tokenizer, max_new_tokens, temperature, unit_sources,
+                tokenizer, max_new_tokens, temperature, unit_sources, generator,
             )
 
     @staticmethod
@@ -921,6 +928,7 @@ class PatchingEngine:
         max_new_tokens: int,
         temperature: float,
         unit_sources: dict[str, torch.Tensor],
+        generator: Optional[torch.Generator] = None,
     ) -> tuple[str, list[int], list[str]]:
         """
         Apply patches to Ozera model generation.
@@ -995,6 +1003,7 @@ class PatchingEngine:
                     patches=patch_dict,
                     max_new_tokens=max_new_tokens,
                     temperature=temperature,
+                    generator=generator,
                 )
         finally:
             for handle in handles:

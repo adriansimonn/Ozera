@@ -172,3 +172,45 @@ def test_two_runs_on_one_model_leave_each_other_alone(shared, kind):
     assert passes, "the run never used the model"
     assert all(_same(p, others_alone) for p in passes), "the other request's result changed"
     assert _same(together, alone), "the run's own result changed"
+
+
+def test_a_steering_run_draws_from_a_seed_of_its_own(shared):
+    """
+    Above temperature 0 every column draws the same random numbers, whoever else samples on the
+    container meanwhile, so a steer too small to matter changes nothing.
+    """
+    run, _ = shared
+
+    def steer(meanwhile=None):
+        drawn, own = torch.multinomial, threading.get_ident()
+
+        def draw(*args, **kwargs):
+            if meanwhile is not None and threading.get_ident() == own:
+                _in_another_thread(meanwhile)
+            return drawn(*args, **kwargs)
+
+        torch.multinomial = draw
+        try:
+            return run(
+                "steer_probe", model_id="nano", prompt="The weather is", vector=[1e-6] * WIDTH, alphas=[1.0], max_tokens=12, temperature=1.0, seed=7, controls=1, **PROBE,
+            )
+        finally:
+            torch.multinomial = drawn
+
+    alone, beside = steer(), steer(lambda: torch.rand(3))
+    assert _same(beside, alone) and alone["generations"][0]["generated_tokens"] == 12
+    assert [g["tokens_changed"] for g in alone["generations"] + alone["controls"]] == [0, 0, 0]
+
+
+def test_a_steering_run_keeps_the_texts_its_seed_always_gave(shared):
+    """A generator of its own gives what seeding the process's gave: a run made again reads the same."""
+    run, model = shared
+    result = run("steer_probe", model_id="nano", prompt="The weather is", vector=[1.0] + [0.0] * (WIDTH - 1), alphas=[500.0], max_tokens=12, temperature=0.8, seed=11, **PROBE)
+    from core.tokenizer import get_tokenizer
+
+    tokenizer = get_tokenizer()
+    ids = torch.tensor([tokenizer.encode("The weather is")])
+    torch.manual_seed(11)
+    before, _ = model.generate_with_patches(ids, {}, max_new_tokens=12, temperature=0.8)
+    assert result["generations"][0]["text"] == tokenizer.decode(before[0, ids.shape[1]:].tolist())
+    assert result["generations"][1]["tokens_changed"] > 0
