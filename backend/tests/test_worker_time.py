@@ -287,6 +287,22 @@ def test_a_text_whose_time_is_up_keeps_what_it_has(clocked, monkeypatch):
                     ask()
             else:
                 assert ask()
+    # (what it may write is what fits the model's window, whatever it was asked for)
+    clock.a_pass = 1
+    kept = run("generate_with_activations", model_id="nano", prompt="The weather is", max_tokens=1500, fit_to_limit=True)
+    assert 20 < kept["generated_tokens"] < 30 and kept["finish_reason"] == "time"
+
+
+def test_an_open_weight_text_is_measured_by_what_can_be_captured(worker, small_open_model, monkeypatch):  # noqa: F811
+    import services.modal_inference as mi
+
+    worker.itself._os_loaders["smollm-135m"], looks = small_open_model, []
+    monkeypatch.setattr(small_open_model, "_capture_token_limit", lambda: 30)
+    monkeypatch.setattr(mi._StopWatcher, "__call__", lambda self: (looks.append(1), "time" if len(looks) % 5 == 0 else None)[1])
+    asked = {"model_id": "smollm-135m", "prompt": "ab", "max_tokens": 1500, "temperature": 0.0}
+    assert 0 < worker.run("generate_with_activations", fit_to_limit=True, **asked)["generated_tokens"] < 9
+    with pytest.raises(RunRefused, match="busy"):
+        worker.run("generate_stream", **asked)
 
 
 def test_an_open_weight_text_knows_its_deadline_too(worker, small_open_model, monkeypatch):  # noqa: F811

@@ -912,7 +912,7 @@ class _InferenceWorker:
                     if monitor is not None:
                         yield from monitor.take_events()
                     if isinstance(item, dict) and "event" not in item:
-                        _check_turn(item["finish_reason"], item["generated_tokens"], max_tokens)
+                        _check_turn(item["finish_reason"], item["generated_tokens"], min(max_tokens, loader._capture_token_limit()))
                         item["model"] = model_id
                         item["top_k"] = top_k
                         item["top_p"] = top_p
@@ -944,7 +944,7 @@ class _InferenceWorker:
 
             input_ids = stream.input_ids
             token_list = input_ids[0].cpu().tolist()
-            _check_turn(stream.finish_reason, len(token_list) - len(prompt_ids), max_tokens)
+            _check_turn(stream.finish_reason, len(token_list) - len(prompt_ids), stream.max_new_tokens)
             result = {
                 "text": self._tokenizer.decode(self._text_ids(token_list, stream.finish_reason)),
                 "prompt": prompt,
