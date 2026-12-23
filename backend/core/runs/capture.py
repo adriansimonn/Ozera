@@ -28,6 +28,7 @@ from typing import Any, Callable, Optional
 
 import torch
 
+from core import deadline
 from core.runs import codec
 from core.tensor_codec import tensor_stats, to_wire_deep, wire_entry
 
@@ -235,12 +236,18 @@ def seal(packed: Packed, *, model: Optional[str] = None, metadata: Optional[dict
     return {codec.CORE: codec.pack_core(core), **packed.attention}
 
 
-def _put(url: str, headers: dict, data: bytes) -> None:
-    """Write one part to its presigned URL, with the headers that were signed; a few attempts."""
+def _put(url: str, headers: dict, data: bytes, ends: float) -> None:
+    """
+    Write one part to its presigned URL, with the headers that were signed; a few attempts, as long
+    as the worker's request has time (ends: time.monotonic()).
+    """
     for attempt in range(UPLOAD_ATTEMPTS):
+        seconds = min(UPLOAD_TIMEOUT_SECONDS, ends - time.monotonic())
+        if seconds <= 0:
+            raise TimeoutError("the request's time is up")
         try:
             request = urllib.request.Request(url, data=data, method="PUT", headers=dict(headers))
-            with urllib.request.urlopen(request, timeout=UPLOAD_TIMEOUT_SECONDS) as response:
+            with urllib.request.urlopen(request, timeout=seconds) as response:
                 response.read()
             return
         except urllib.error.HTTPError as e:
@@ -263,9 +270,10 @@ def deliver(parts: dict[str, bytes], capture: dict) -> dict:
     sizes = {name: len(data) for name, data in parts.items()}
     targets = capture.get("parts") or {}
     if capture.get("sink") == "put" and all(name in targets for name in parts):
+        ends = time.monotonic() + deadline.left()
         try:
             with ThreadPoolExecutor(max_workers=min(UPLOAD_THREADS, len(parts))) as pool:
-                writes = [pool.submit(_put, targets[name]["url"], targets[name]["headers"], data) for name, data in parts.items()]
+                writes = [pool.submit(_put, targets[name]["url"], targets[name]["headers"], data, ends) for name, data in parts.items()]
                 for write in writes:
                     write.result()
             return {"format": codec.FORMAT, "stored": True, "sizes": sizes}
