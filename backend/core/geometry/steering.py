@@ -34,6 +34,7 @@ from typing import Optional
 
 import torch
 
+from core.patching.hooks import add_input_hook
 from core.probes.capture import ResidualReader
 from core.probes.pooling import pool_hidden
 from core.probes.runner import EncodedText, ProbeTarget, forward_batches
@@ -186,7 +187,7 @@ class SubspaceSetter:
                     return (edited,) + tuple(args[1:]), kwargs
                 return args, {**kwargs, "hidden_states": edited}
 
-            self._handles.append(layers[0].register_forward_pre_hook(on_input, with_kwargs=True))
+            self._handles.append(add_input_hook(layers[0], on_input))
         else:
             def on_output(module, args, output):
                 tensor = output[0] if isinstance(output, tuple) else output

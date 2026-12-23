@@ -12,6 +12,8 @@ from typing import Callable, Iterable, Optional, Sequence
 
 import torch
 
+from core.patching.hooks import add_input_hook
+
 
 class StopForward(Exception):
     """Raised by a hook once every position a reader needs has been read."""
@@ -68,7 +70,7 @@ class ResidualReader:
                 if threading.get_ident() == self._thread:
                     self._read(0, args[0] if args else kwargs["hidden_states"])
 
-            self._handles.append(self._layers[0].register_forward_pre_hook(read_input, with_kwargs=True))
+            self._handles.append(add_input_hook(self._layers[0], read_input))
 
         for position in self._positions:
             if position == 0:

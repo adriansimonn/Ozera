@@ -14,6 +14,8 @@ from typing import Callable, Iterator, Optional, Sequence
 
 import torch
 
+from core.patching.hooks import add_input_hook
+
 
 class ProbeMonitor:
     """
@@ -121,7 +123,7 @@ class ProbeMonitor:
                 hidden = output[0] if isinstance(output, tuple) else output
                 self.read(hidden[:1], current["start"], current["ids"])
 
-        handles = [decoder.register_forward_pre_hook(on_pass, with_kwargs=True)]
+        handles = [add_input_hook(decoder, on_pass)]
         try:
             handles.append(layer.register_forward_hook(on_layer))
             yield

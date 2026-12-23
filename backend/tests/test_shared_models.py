@@ -7,6 +7,7 @@ Run from backend/: python -m pytest tests/test_shared_models.py
 import os
 import sys
 import threading
+from contextlib import contextmanager
 
 import pytest
 import torch
@@ -48,6 +49,22 @@ def _in_another_thread(work):
     if "error" in outcome:
         raise outcome["error"]
     return outcome["value"]
+
+
+@contextmanager
+def _half_added_hooks(model):
+    """
+    The model as another thread finds it while a hook that takes keyword arguments is being added or
+    removed: PyTorch keeps the hook and the note that it takes them apart, and changes one after the other.
+    """
+    notes = [(m._forward_pre_hooks_with_kwargs, dict(m._forward_pre_hooks_with_kwargs)) for m in model.modules()]
+    for kept, _ in notes:
+        kept.clear()
+    try:
+        yield
+    finally:
+        for kept, before in notes:
+            kept.update(before)
 
 
 def _model(seed: int) -> TransformerLM:
@@ -144,6 +161,8 @@ def test_two_runs_on_one_model_leave_each_other_alone(shared, kind):
     def in_between(module, args):
         if threading.get_ident() == mine and module in places and len(passes) < 80:
             passes.append(_in_another_thread(other_request))
+            with _half_added_hooks(model):
+                passes.append(_in_another_thread(other_request))
 
     handle = torch.nn.modules.module.register_module_forward_pre_hook(in_between)
     try:

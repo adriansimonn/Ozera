@@ -10,6 +10,24 @@ from typing import Callable, Optional, Literal
 import torch
 
 
+def add_input_hook(module: torch.nn.Module, hook: Callable):
+    """
+    module.register_forward_pre_hook(hook, with_kwargs=True), for the calling thread's passes only.
+
+    PyTorch adds a hook and then notes that it takes keyword arguments, and forgets the two one
+    after the other as well: a pass of another request in between calls it without them.
+
+    Returns:
+        The hook handle
+    """
+    thread = threading.get_ident()
+
+    def own(module, args, kwargs=None):
+        return hook(module, args, kwargs) if threading.get_ident() == thread else None
+
+    return module.register_forward_pre_hook(own, with_kwargs=True)
+
+
 class PositionOffset:
     """
     Absolute position of the first token in the current forward pass.
@@ -33,7 +51,7 @@ class PositionOffset:
 
     def attach(self, decoder: torch.nn.Module):
         """Track the passes of a decoder stack (e.g. LlamaModel). Returns the hook handle."""
-        return decoder.register_forward_pre_hook(self._record, with_kwargs=True)
+        return add_input_hook(decoder, self._record)
 
 
 class LayerInput:
@@ -53,7 +71,7 @@ class LayerInput:
 
     def attach(self, layer: torch.nn.Module):
         """Record the inputs of a decoder layer. Returns the hook handle."""
-        return layer.register_forward_pre_hook(self._record, with_kwargs=True)
+        return add_input_hook(layer, self._record)
 
 
 def residual_stream_hook(hook: Callable, layer_input: LayerInput) -> Callable:
@@ -86,7 +104,7 @@ def residual_stream_hook(hook: Callable, layer_input: LayerInput) -> Callable:
 def as_input_hook(hook: Callable) -> Callable:
     """
     Adapt a hook that edits a module's output hidden states into a forward pre-hook that edits
-    its input hidden states instead (register it with with_kwargs=True).
+    its input hidden states instead (register it with add_input_hook).
 
     Hooked on a decoder layer, this intervenes on the residual stream entering the layer.
     """

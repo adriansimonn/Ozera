@@ -15,6 +15,7 @@ from core.activation_limits import ActivationLimitError
 from .hooks import (
     LayerInput,
     PositionOffset,
+    add_input_hook,
     as_input_hook,
     create_attention_patch_hook,
     create_direction_ablation_hook,
@@ -824,7 +825,7 @@ class PatchingEngine:
                 hook_fn = create_direction_ablation_hook(direction, patch.positions, patch.blend_factor, offset)
             if activation_key == 'resid_pre':
                 layer_module = self._open_source_layer(model_loader, patch.layer)
-                return [layer_module.register_forward_pre_hook(as_input_hook(hook_fn), with_kwargs=True)]
+                return [add_input_hook(layer_module, as_input_hook(hook_fn))]
         elif intervention_type in ['zero_ablate', 'mean_ablate', 'noise_ablate']:
             hook_fn = create_zero_ablation_hook(
                 positions=patch.positions,

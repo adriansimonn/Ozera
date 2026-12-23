@@ -23,7 +23,7 @@ from typing import Callable, Iterable, Optional
 
 import torch
 
-from core.patching.hooks import as_input_hook
+from core.patching.hooks import add_input_hook, as_input_hook
 from core.probes.capture import StopForward
 from core.probes.runner import ProbeTarget
 
@@ -132,7 +132,7 @@ class Taps:
         def register(site: Site, hook: Callable) -> None:
             module, is_input = self._module(site)
             if is_input:
-                self._handles.append(module.register_forward_pre_hook(as_input_hook(hook), with_kwargs=True))
+                self._handles.append(add_input_hook(module, as_input_hook(hook)))
             else:
                 self._handles.append(module.register_forward_hook(hook))
 

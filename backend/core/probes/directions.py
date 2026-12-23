@@ -12,7 +12,7 @@ from typing import Optional, Sequence
 import torch
 
 from core.patching.engine import PatchConfig
-from core.patching.hooks import project_out
+from core.patching.hooks import add_input_hook, project_out
 
 from .budget import ProbeInputError
 from .runner import ProbeTarget
@@ -98,7 +98,7 @@ class DirectionAblation:
             return (projected,) + tuple(output[1:]) if isinstance(output, tuple) else projected
 
         layers = self.target.layers
-        self._handles.append(layers[0].register_forward_pre_hook(on_input, with_kwargs=True))
+        self._handles.append(add_input_hook(layers[0], on_input))
         for i, layer in enumerate(layers):
             # The layer's input is already clean, so projecting the attention branch's output
             # keeps the stream after attention clean too

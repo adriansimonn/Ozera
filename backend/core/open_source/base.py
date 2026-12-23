@@ -10,6 +10,7 @@ import torch
 
 from core.activation_limits import ActivationLimitError, max_capture_tokens
 from core.lens import open_source_readouts, top_tokens
+from core.patching.hooks import add_input_hook
 from core.tensor_codec import encode_tensor
 from core.transformer.sampling import FINISH_EOS, FINISH_LENGTH, FINISH_STOP
 from .hooks import create_input_capture_hook
@@ -533,7 +534,7 @@ class OpenSourceModelLoader(ABC):
             hidden = args[0] if args else kwargs["hidden_states"]
             self._activations["resid_pre"] = hidden.detach()
 
-        self._hooks.append(layers[0].register_forward_pre_hook(record_stream, with_kwargs=True))
+        self._hooks.append(add_input_hook(layers[0], record_stream))
         for i, layer in enumerate(layers):
             self._hooks.append(layer.self_attn.o_proj.register_forward_pre_hook(
                 create_input_capture_hook(self._activations, f"layer_{i}_attn_heads")
