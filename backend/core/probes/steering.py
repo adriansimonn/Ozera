@@ -67,8 +67,12 @@ def _read_back(target: ProbeTarget, ids: list[int], prompt_tokens: int, probe: S
     if continuation:
         logprobs = target.token_logprobs(ids, prompt_tokens)
         result["perplexity"] = _finite(math.exp(-sum(logprobs) / len(logprobs)))
-    if text.strip():
-        encoded = encode_texts(target, [text.strip()], probe.chat_template, probe.read_span)
+    try:
+        encoded = encode_texts(target, [text.strip()], probe.chat_template, probe.read_span) if text.strip() else None
+    except ProbeInputError:
+        # A text of the model's own words can be tokens it doesn't know when it's read as a text
+        encoded = None
+    if encoded is not None:
         scored = score_texts(target, encoded, probe.layer, probe.weights, probe.bias, probe.pooling)[0]
         if all(math.isfinite(s) for s in scored["scores"]) and math.isfinite(scored["score"]):
             result["probe_score"] = scored["score"]
