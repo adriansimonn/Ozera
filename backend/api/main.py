@@ -894,35 +894,6 @@ async def get_activation_summary(
     }
 
 
-@app.post("/decode-tokens")
-async def decode_tokens(request: dict):
-    """
-    Decode token IDs to their string representations.
-
-    Args:
-        request: Dictionary with 'token_ids' list and optional 'model' string
-
-    Returns:
-        List of decoded token strings
-    """
-    try:
-        from core.tokenizer import get_tokenizer
-
-        token_ids = request.get('token_ids', [])
-
-        # Use shared tokenizer (all models use the same BPE tokenizer)
-        tokenizer = get_tokenizer()
-
-        # Decode each token ID individually
-        decoded = [tokenizer.decode([tid]) for tid in token_ids]
-
-        return {'decoded_tokens': decoded}
-
-    except Exception:
-        logger.exception("Unhandled error")
-        raise HTTPException(status_code=500, detail="Error decoding tokens")
-
-
 @app.get("/activations/{activation_id}/layer/{layer_idx}")
 async def get_layer_activations(
     request: Request,

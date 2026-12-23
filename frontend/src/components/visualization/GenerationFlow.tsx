@@ -36,7 +36,6 @@ export const GenerationFlow = memo(function GenerationFlow({
   const canvasContainerRef = useRef<HTMLDivElement>(null)
   const [, setHoveredTopToken] = useState<{token: string, probability: number} | null>(null)
   const [topTokenChoices, setTopTokenChoices] = useState<Array<{token: string, tokenId: number, probability: number, isSelected: boolean}>>([])
-  const [tokenDecodeCache, setTokenDecodeCache] = useState<Map<number, string>>(new Map())
 
   // Animation refs: these track values during rAF without triggering re-renders.
   // They sync to React state every SYNC_INTERVAL frames so the DOM updates.
@@ -57,62 +56,11 @@ export const GenerationFlow = memo(function GenerationFlow({
   const decodedTokens = activationData.metadata.decoded_tokens || []
   const topK = activationData.metadata.top_k || 10
 
-  // Track activation ID to detect changes and avoid stale cache
+  // Track activation ID to detect changes
   const lastActivationIdRef = useRef<string>('')
 
-  // Helper to get decoded token text - checks metadata first, then cache
-  const getDecodedToken = (idx: number): string => {
-    // First try metadata decoded_tokens
-    if (decodedTokens[idx]) {
-      return decodedTokens[idx]
-    }
-    // Then try cache using the token ID
-    const tokenId = activationData.tokens[idx]
-    if (tokenDecodeCache.has(tokenId)) {
-      return tokenDecodeCache.get(tokenId)!
-    }
-    // Fallback to token ID display
-    return `[${tokenId}]`
-  }
-
-  // Decode token IDs missing from baseCache via API. Only Ozera models' tokenizer is served
-  // by the backend itself; open-source tokenizers live on a GPU worker (a charged request),
-  // and open-source generations always store their decoded tokens in the metadata.
-  const decodeTokenIds = async (tokenIds: number[], baseCache: Map<number, string>): Promise<Map<number, string>> => {
-    const toFetch = tokenIds.filter(id => !baseCache.has(id))
-    const modelFamily = activationData.metadata?.model_family
-    const isOpenSourceModel = modelFamily && modelFamily !== 'ozera'
-
-    if (toFetch.length === 0 || isOpenSourceModel) return baseCache
-
-    try {
-      const apiBase = import.meta.env.VITE_API_URL || (import.meta.env.VITE_APP_ENV === 'production' ? 'https://api.ozera.app' : 'http://localhost:8000')
-      const endpoint = `${apiBase}/decode-tokens`
-
-      const response = await fetch(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          token_ids: toFetch,
-          model: activationData.model
-        })
-      })
-
-      if (response.ok) {
-        const data = await response.json()
-        const updated = new Map(baseCache)
-        toFetch.forEach((id, idx) => {
-          updated.set(id, data.decoded_tokens[idx])
-        })
-        setTokenDecodeCache(updated)
-        return updated
-      }
-    } catch (error) {
-      console.error('Error decoding tokens:', error)
-    }
-
-    return baseCache
-  }
+  // A token's text ('' for a token that is only part of a character), or its ID if the capture has no text for it
+  const getDecodedToken = (idx: number): string => decodedTokens[idx] ?? `[${activationData.tokens[idx]}]`
 
   // Extract actual activation magnitudes for node visualization
   const getNodeActivations = (layerIdx: number, tokenIdx: number, nodeIdx: number): number => {
@@ -190,41 +138,12 @@ export const GenerationFlow = memo(function GenerationFlow({
     return result
   }
 
-  // Pre-fetch sequence token IDs when activation data loads
-  // (top-K logit tokens are now pre-decoded by the backend)
+  // Another generation starts without the last one's top tokens
   useEffect(() => {
-    // Detect if this is a new activation (different model/run = different tokenizer)
-    const isNewActivation = lastActivationIdRef.current !== activationData.id
-    if (isNewActivation) {
+    if (lastActivationIdRef.current !== activationData.id) {
       lastActivationIdRef.current = activationData.id
       setTopTokenChoices([])
     }
-
-    const prefetchSequenceTokens = async () => {
-      // Only need to decode sequence tokens (for generated output display).
-      // The metadata's decoded_tokens come from the same tokenizer the decode API uses,
-      // so seed the cache with them and only ask the API (a GPU worker round trip for
-      // open-source models) for ids they don't cover.
-      const cache = isNewActivation ? new Map<number, string>() : new Map(tokenDecodeCache)
-      let seeded = false
-      activationData.tokens.forEach((tokenId, idx) => {
-        const text = decodedTokens[idx]
-        if (typeof text === 'string' && cache.get(tokenId) !== text) {
-          cache.set(tokenId, text)
-          seeded = true
-        }
-      })
-      if (seeded || isNewActivation) {
-        setTokenDecodeCache(cache)
-      }
-
-      const allTokenIds = new Set<number>(activationData.tokens)
-      if (allTokenIds.size > 0) {
-        await decodeTokenIds(Array.from(allTokenIds), cache)
-      }
-    }
-
-    prefetchSequenceTokens()
   }, [activationData])
 
   // Update canvas dimensions based on container size
@@ -615,7 +534,7 @@ export const GenerationFlow = memo(function GenerationFlow({
         cancelAnimationFrame(animationRef.current)
       }
     }
-  }, [activationData, isPlaying, animationSpeed, showLabels, numLayers, promptTokens, generatedTokens, totalTokens, decodedTokens, tokenDecodeCache, width, height, canvasDimensions, palette])
+  }, [activationData, isPlaying, animationSpeed, showLabels, numLayers, promptTokens, generatedTokens, totalTokens, decodedTokens, width, height, canvasDimensions, palette])
 
   const handlePlayPause = () => {
     setIsPlaying(!isPlaying)
