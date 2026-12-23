@@ -221,7 +221,7 @@ class GenerateRequest(BaseModel):
     stop_at_eos: bool = Field(
         default=False,
         description="End at the model's end-of-sequence token, with max_tokens as a cap; "
-                    "otherwise generate exactly max_tokens",
+                    "otherwise generate max_tokens. Either way it ends when the GPU worker's time is up",
     )
     generation_id: Optional[str] = Field(
         default=None,

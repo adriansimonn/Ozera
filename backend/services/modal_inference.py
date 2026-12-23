@@ -666,8 +666,9 @@ class _InferenceWorker:
         ended ("finish_reason"), which the backend bills by.
 
         With stop_at_eos, generation ends at the model's end-of-sequence token (which isn't
-        streamed); otherwise it generates exactly max_tokens, streaming any EOS it runs past.
-        With a stop_key, it also ends once the backend puts that key in the stop signals.
+        streamed); otherwise it generates max_tokens, streaming any EOS it runs past. Either way
+        it ends when the request's time is up, and with a stop_key once the backend puts that key
+        in the stop signals.
         With a probe ({"layer", "weights", "bias"}), the probe's score of each token is
         streamed too, as {"event": "probe", ...} items (see core.probes.monitor).
         With an outcome_key (the run the backend keeps the generation as), its text, token
@@ -863,7 +864,7 @@ class _InferenceWorker:
         the result dict (with a probe, its {"event": "probe"} items in between).
 
         With stop_at_eos, generation ends at the model's end-of-sequence token; otherwise it
-        generates exactly max_tokens. With fit_to_limit, max_tokens is lowered to what can
+        generates max_tokens, or as many as it has time for. With fit_to_limit, max_tokens is lowered to what can
         be visualized (the context window for Ozera models, the capture limit for open-source
         ones) instead of the request being refused.
 

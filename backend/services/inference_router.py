@@ -119,7 +119,7 @@ class InferenceRouter:
             top_k: Top-k sampling
             top_p: Nucleus sampling
             stop_at_eos: End at the model's end-of-sequence token; otherwise generate
-                exactly max_tokens
+                max_tokens (or as many as the GPU worker has time for)
             stop_key: The generation ends early once this key is stopped
                 (services.generation_control)
             probe: {"layer", "weights", "bias"} of a probe to score each token with
@@ -202,7 +202,7 @@ class InferenceRouter:
             top_k: Top-k sampling
             top_p: Nucleus sampling
             stop_at_eos: End at the model's end-of-sequence token; otherwise generate
-                exactly max_tokens
+                max_tokens (or as many as the GPU worker has time for)
             fit_to_limit: Lower max_tokens to what can be visualized instead of refusing
                 the request
             capture: Where the capture's parts go, for a GPU worker (core.runs.capture). A
