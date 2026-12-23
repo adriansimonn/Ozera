@@ -28,6 +28,11 @@ def release() -> None:
         torch.cuda.empty_cache()
 
 
+def ran_out(error: BaseException) -> bool:
+    """Whether an error says that the GPU's memory is full (CUDA itself has another class for it than PyTorch's allocator)."""
+    return isinstance(error, torch.cuda.OutOfMemoryError) or (isinstance(error, RuntimeError) and "out of memory" in str(error))
+
+
 def answers() -> bool:
     """
     Whether this process can still use its GPU. After an assertion inside it (an index past a table,
@@ -37,10 +42,8 @@ def answers() -> bool:
         return True
     try:
         return torch.ones(1, device="cuda").add_(1).item() == 2
-    except torch.cuda.OutOfMemoryError:
-        return True
-    except RuntimeError:
-        return False
+    except RuntimeError as e:
+        return ran_out(e)
 
 
 def retire_if_broken() -> None:

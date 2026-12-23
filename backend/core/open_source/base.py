@@ -310,8 +310,10 @@ class OpenSourceModelLoader(ABC):
         try:
             with torch.no_grad():
                 generated_ids = self.model.generate(inputs.input_ids, **gen_kwargs)[0]
-        except torch.cuda.OutOfMemoryError:
-            pass  # Leaving this block lets go of the error, and with it of every tensor its frames hold
+        except RuntimeError as e:
+            if not gpu.ran_out(e):
+                raise
+            # Leaving this block lets go of the error, and with it of every tensor its frames hold
         if generated_ids is None:
             gpu.release()
             raise RunRefused(

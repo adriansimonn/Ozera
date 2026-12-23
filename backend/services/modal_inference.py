@@ -260,11 +260,9 @@ def _deadline(worker) -> float:
 
 
 def _ran_out_of_memory(error: Exception) -> bool:
-    import torch
-
     from core import gpu
 
-    if isinstance(error, torch.cuda.OutOfMemoryError):
+    if gpu.ran_out(error):
         return True
     gpu.retire_if_broken()
     return False
@@ -335,8 +333,6 @@ class _InferenceWorker:
             RunRefused: what other requests are running leaves no room for it, or no time (a load
                 can't be ended once it runs)
         """
-        import torch
-
         from core import deadline, gpu
         from core.input_guard import RunRefused
         from core.probes.budget import MODEL_LOAD_SECONDS
@@ -345,8 +341,10 @@ class _InferenceWorker:
             deadline.check(MODEL_LOAD_SECONDS[self.gpu_tier])
             try:
                 return load()
-            except torch.cuda.OutOfMemoryError:
-                pass  # Leaving this block lets go of what the failed load had already put on the GPU
+            except RuntimeError as e:
+                if not gpu.ran_out(e):
+                    raise
+                # Leaving this block lets go of what the failed load had already put on the GPU
             make_room()
         raise RunRefused("The GPU worker has no room for this model beside the runs it's busy with; try again in a few minutes")
 

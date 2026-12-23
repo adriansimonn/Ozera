@@ -326,7 +326,7 @@ GONE = RuntimeError("CUDA error: device-side assert triggered")
 def test_a_container_whose_gpu_is_gone_takes_no_more_requests(worker, gpu):
     fails = {"model_id": "none", "owner_id": 1, "version": "v1"}
     works = {**MINE, "prompt": KNOWN, "max_tokens": 1}
-    for error, stops in ((None, 0), (torch.cuda.OutOfMemoryError("CUDA out of memory"), 0), (GONE, 1)):
+    for error, stops in ((None, 0), (torch.cuda.OutOfMemoryError("CUDA out of memory"), 0), (RuntimeError("CUDA error: out of memory"), 0), (GONE, 1)):
         for name in ("generate_stream", "score_probe"):
             gpu.error, gpu.stopped = error, 0
             with pytest.raises(FileNotFoundError):
