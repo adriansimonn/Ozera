@@ -13,6 +13,7 @@ probe goes with the generation endpoints in api/main.py (see monitor_probe).
 
 import json
 import logging
+import math
 from decimal import Decimal
 from typing import Callable, Optional
 
@@ -160,6 +161,15 @@ def _check_price(balance: Decimal, cost: float) -> None:
     """Refuse (402) a run the balance doesn't cover."""
     if balance < cost:
         raise HTTPException(status_code=402, detail="INSUFFICIENT_CREDITS")
+
+
+def _check_finite(value: float, models: str) -> None:
+    """
+    Refuse (400) to show a run of a model whose answers aren't numbers, as an uploaded one's can be.
+    JSON has no NaN, and a page would take the gaps in its place for zeros. (The run was made, and is charged.)
+    """
+    if not math.isfinite(value):
+        raise HTTPException(status_code=400, detail=f"{models} gives NaN on this input, so there is nothing to compare")
 
 
 async def _read_rows(db: Session, file: UploadFile, parse: Callable[[str, bytes], dict]) -> dict:

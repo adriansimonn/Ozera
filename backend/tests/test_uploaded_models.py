@@ -22,7 +22,7 @@ from core.transformer.checkpoint import InvalidCheckpointError, config_from_chec
 from core.transformer.config import TransformerConfig  # noqa: E402
 from core.transformer.model_torch import TransformerLM  # noqa: E402
 from services.model_specs import BASE_MODEL_CONFIGS, uploaded_model_fields  # noqa: E402
-from tests.test_runs import _balance, _transactions, app  # noqa: E402, F401
+from tests.test_runs import CUSTOM, _balance, _transactions, app  # noqa: E402, F401
 
 SMALL = TransformerConfig(vocab_size=5000, d_model=64, num_layers=2, num_heads=4, d_ff=128, max_seq_len=128)
 # As a file that gives its sizes in its metadata alone has them
@@ -328,6 +328,42 @@ def test_missing_specs_are_read_from_the_file_by_the_same_rule(app, file_volumes
     specs = {name: asyncio.run(model_specs(app.db, user, name)) for name in files}
     assert (specs["good"].layers, specs["good"].max_seq_len, specs["good"].parameters) == (2, 128, SMALL.count_parameters())
     assert (specs["bad"].layers, specs["bad"].parameters) == (None, None), "unknown, as for a file that can't be read"
+
+
+PAIRS = {"rows": [{"clean": "One two", "corrupted": "Two one"}]}
+RUNS_OF_A_BROKEN_MODEL = {
+    "/attribution/run": {"model": CUSTOM, "pairs": PAIRS},
+    "/attribution/verify": {"model": CUSTOM, "pairs": PAIRS, "cells": [{"kind": "resid", "layer": 1}]},
+    "/attribution/ablate": {"model": CUSTOM, "pairs": PAIRS, "components": [{"kind": "mlp", "layer": 1}]},
+    "/diff/layers": {"base": "nano", "other": CUSTOM, "texts": {"texts": [f"Text {i} of a few words" for i in range(12)]}},
+    "/diff/directions": {"base": "nano", "other": CUSTOM, "layer": 1, "texts": {"texts": [f"Text {i} of a few words" for i in range(12)]}},
+    "/diff/patch": {"base": "nano", "other": CUSTOM, "prompt": "One two three"},
+}
+
+
+@pytest.mark.parametrize("path", RUNS_OF_A_BROKEN_MODEL)
+def test_a_run_whose_model_gives_no_numbers_says_so(app, path):  # noqa: F811
+    from types import SimpleNamespace
+
+    import api.attribution
+    import api.diff
+    from models.database import Run
+
+    nan = float("nan")
+
+    async def worker(**kwargs):
+        return {"num_pairs": 1, "total_tokens": 4, "cell_tokens": 4, "num_texts": 12, "fit_texts": 6, "test_texts": 6, "prompt_tokens": 3,
+                "kind": "resid", "gap": nan, "kl": nan, "kl_base": nan, "test": {"kl_base": nan}}
+
+    class Worker:
+        def __getattr__(self, name):
+            return SimpleNamespace(remote=SimpleNamespace(aio=worker))
+
+    for module in (api.attribution, api.diff):
+        app.monkeypatch.setattr(module, "_get_inference_worker", lambda model_id: Worker)
+    answer = app.client.post(path, json=RUNS_OF_A_BROKEN_MODEL[path])
+    assert answer.status_code == 400 and f"{CUSTOM} gives NaN on this input" in answer.json()["detail"], answer.text
+    assert len(_transactions(app)) == 1 and app.db.query(Run).count() == 0, "charged for its GPU time, and nothing kept"
 
 
 def test_layer_info_is_limited_for_each_user(app, monkeypatch):  # noqa: F811

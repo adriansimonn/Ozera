@@ -17,7 +17,7 @@ from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
 from sqlalchemy.orm import Session
 
 from api.error_utils import safe_detail
-from api.probes import _check_least, _check_price, _is_instruct, _model_specs, _read_rows, _wire
+from api.probes import _check_finite, _check_least, _check_price, _is_instruct, _model_specs, _read_rows, _wire
 from api.schemas.attribution import (
     AblateRequest,
     AblateResponse,
@@ -358,6 +358,7 @@ async def run_sweep_for(db: Session, current_user: User, body: SweepRequest) -> 
             db, current_user.id, cost, TransactionType.PATCHING_CHARGE,
             f"Attribution sweep ({body.model}): {result['num_pairs']} pairs, {result['total_tokens']} tokens",
         )
+        _check_finite(result["gap"], body.model)
     except Exception as e:
         raise _run_errors("attribution sweep")(e)
 
@@ -429,6 +430,7 @@ async def verify_for(db: Session, current_user: User, body: VerifyRequest) -> di
             db, current_user.id, cost, TransactionType.PATCHING_CHARGE,
             f"Activation patching ({body.model}): {len(body.cells)} cells, {result['num_pairs']} pairs",
         )
+        _check_finite(result["gap"], body.model)
     except Exception as e:
         raise _run_errors("activation patching")(e)
 
@@ -505,6 +507,7 @@ async def ablate_for(db: Session, current_user: User, body: AblateRequest) -> di
             db, current_user.id, cost, TransactionType.PATCHING_CHARGE,
             f"Ablation ({body.model}): {len(body.components)} components, {result['num_pairs']} pairs",
         )
+        _check_finite(result["gap"], body.model)
     except Exception as e:
         raise _run_errors("ablation")(e)
 

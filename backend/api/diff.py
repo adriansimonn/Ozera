@@ -18,7 +18,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy.orm import Session
 
 from api.error_utils import safe_detail
-from api.probes import _check_least, _check_price, _model_specs, _wire
+from api.probes import _check_finite, _check_least, _check_price, _model_specs, _wire
 from api.schemas.diff import (
     DiffEstimate,
     DirectionsRequest,
@@ -440,6 +440,7 @@ async def run_layers_for(db: Session, current_user: User, body: LayersRequest) -
             db, current_user.id, cost, TransactionType.PATCHING_CHARGE,
             f"Model diff, layers ({_described(pair)}): {result['num_texts']} texts, {result['total_tokens']} tokens",
         )
+        _check_finite(result["kl"], f"{pair.base} or {pair.other}")
     except Exception as e:
         raise _run_errors("model diff")(e)
 
@@ -500,6 +501,7 @@ async def run_directions_for(db: Session, current_user: User, body: DirectionsRe
             db, current_user.id, cost, TransactionType.PATCHING_CHARGE,
             f"Model diff, directions ({_described(pair)}): position {body.layer}, {num_texts} texts, {result['total_tokens']} tokens",
         )
+        _check_finite(result["test"]["kl_base"], f"{pair.base} or {pair.other}")
     except Exception as e:
         raise _run_errors("model diff")(e)
 
@@ -559,6 +561,7 @@ async def run_patch_for(db: Session, current_user: User, body: PatchRequest) -> 
             db, current_user.id, cost, TransactionType.PATCHING_CHARGE,
             f"Model diff, patch ({_described(pair)}): {result['kind']}, {result['prompt_tokens']} tokens",
         )
+        _check_finite(result["kl_base"], f"{pair.base} or {pair.other}")
     except Exception as e:
         raise _run_errors("model diff")(e)
 
