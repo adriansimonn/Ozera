@@ -446,6 +446,7 @@ def test_a_runs_checks_take_one_connection(app, path):  # noqa: F811
 
 def test_a_prompt_is_one_its_model_can_read(text_gen, monkeypatch):  # noqa: F811
     from core.open_source import OPEN_SOURCE_MODELS
+    from models.database import UploadedModel
     from services import tokenization
 
     app = text_gen
@@ -471,6 +472,14 @@ def test_a_prompt_is_one_its_model_can_read(text_gen, monkeypatch):  # noqa: F81
         assert _balance(app) == before and len(app.gen.calls) == calls and not counted, "nothing charged, started or tokenized"
         assert _stream_events(generate(model, limit))[-1]["type"] == "done", model
         assert len(app.gen.calls[-1]["prompt"]) == limit
+
+    # An uploaded model's word for its context window counts as far as the longest one here (SmolLM3's)
+    app.current["user"] = app.users[1]
+    app.db.add(UploadedModel(user_id=app.users[1], name="old", model_id="old", file_size_bytes=6000, num_parameters=6000, num_layers=1,
+                             num_heads=1, hidden_dim=64, vocab_size=8, max_seq_len=10**9, created_at=datetime(2026, 12, 1)))
+    app.db.commit()
+    refused = generate("old", 16 * 65_536 + 1)
+    assert refused.status_code == 400 and refused.json()["detail"].endswith("old takes at most 1,048,576. Shorten it.")
 
 
 def test_a_visualized_prompt_past_the_context_window_is_refused_with_its_tokens(text_gen):  # noqa: F811

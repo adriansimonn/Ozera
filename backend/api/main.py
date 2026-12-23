@@ -403,9 +403,11 @@ async def stop_generation(
 
 
 # The longest prompt a generation takes, in characters: this many for each token of the model's
-# context window (English has about four to a token), and on every model as many as the other pages take
+# context window (English has about four to a token), on every model as many as the other pages take,
+# and on none more than the longest window here gives, whatever an uploaded model says of its own
 PROMPT_CHARS_PER_TOKEN = 16
 MIN_PROMPT_LIMIT = 20_000
+MAX_PROMPT_LIMIT = PROMPT_CHARS_PER_TOKEN * max(config.max_seq_len for config in OPEN_SOURCE_MODELS.values())
 
 
 async def _check_prompt_length(db: Session, user_id: int, body: GenerateRequest) -> None:
@@ -413,7 +415,7 @@ async def _check_prompt_length(db: Session, user_id: int, body: GenerateRequest)
     if len(body.prompt) <= MIN_PROMPT_LIMIT:
         return
     context_len = (await model_specs(db, user_id, body.model)).max_seq_len or 0
-    limit = max(PROMPT_CHARS_PER_TOKEN * context_len, MIN_PROMPT_LIMIT)
+    limit = min(max(PROMPT_CHARS_PER_TOKEN * context_len, MIN_PROMPT_LIMIT), MAX_PROMPT_LIMIT)
     if len(body.prompt) > limit:
         raise HTTPException(
             status_code=400,
