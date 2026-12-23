@@ -86,18 +86,6 @@ export interface PatchingResult {
 }
 
 /**
- * Model info for patching.
- */
-export interface PatchingModelInfo {
-  model_id: string
-  model_type: 'ozera' | 'open_source' | 'custom'
-  display_name: string
-  // null only for an uploaded model whose file the backend couldn't read yet
-  num_layers: number | null
-  num_heads: number | null
-}
-
-/**
  * Layer info for patching configuration.
  */
 export interface LayerPatchInfo {

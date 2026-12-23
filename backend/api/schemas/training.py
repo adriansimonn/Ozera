@@ -35,11 +35,6 @@ class DatasetMetadata(BaseModel):
     created_at: datetime
 
 
-class DatasetDetail(DatasetMetadata):
-    """Dataset details including preview."""
-    preview: str = Field(description="First 500 characters of the dataset")
-
-
 class DatasetListResponse(BaseModel):
     """Response for listing datasets."""
     datasets: list[DatasetMetadata]
@@ -74,24 +69,6 @@ class TrainingJobResponse(BaseModel):
     created_at: datetime
     estimated_minutes: float
     estimated_cost_usd: float
-
-
-class TrainingProgress(BaseModel):
-    """Training job progress."""
-    job_id: str
-    status: JobStatus
-    current_epoch: int
-    total_epochs: int
-    current_step: int = 0
-    total_steps: int = 0
-    train_loss: Optional[float] = None
-    val_loss: Optional[float] = None
-    train_ppl: Optional[float] = None
-    val_ppl: Optional[float] = None
-    elapsed_seconds: int = 0
-    estimated_remaining_seconds: int = 0
-    last_update: Optional[datetime] = None
-    error_message: Optional[str] = None
 
 
 class TrainingJobListItem(BaseModel):

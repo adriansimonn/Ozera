@@ -22,7 +22,6 @@ from api.schemas.training import (
     JobStatus,
     TrainingJobRequest,
     TrainingJobResponse,
-    TrainingProgress,
     TrainingJobListItem,
     TrainingJobListResponse,
     TrainingEstimateRequest,
@@ -278,51 +277,6 @@ async def list_training_jobs(
     ]
 
     return TrainingJobListResponse(jobs=job_list)
-
-
-@router.get("/jobs/{job_id}", response_model=TrainingProgress)
-async def get_job_status(
-    job_id: str,
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    """Get the current status of a training job. Requires authentication."""
-    job = get_job_by_id(db, job_id)
-
-    if not job:
-        raise HTTPException(status_code=404, detail=f"Job not found: {job_id}")
-
-    # Check authorization — only the job owner can view
-    if job.user_id != current_user.id:
-        raise HTTPException(status_code=403, detail="Access denied")
-
-    # Calculate elapsed and remaining time
-    elapsed_seconds = 0
-    estimated_remaining = 0
-
-    if job.started_at:
-        elapsed_seconds = int((datetime.utcnow() - job.started_at).total_seconds())
-
-    if job.status == DBJobStatus.RUNNING and job.estimated_minutes:
-        estimated_total_seconds = job.estimated_minutes * 60
-        estimated_remaining = max(0, int(estimated_total_seconds - elapsed_seconds))
-
-    return TrainingProgress(
-        job_id=job.job_id,
-        status=JobStatus(job.status.value),
-        current_epoch=job.current_epoch or 0,
-        total_epochs=job.total_epochs or job.epochs,
-        current_step=0,
-        total_steps=0,
-        train_loss=job.train_loss,
-        val_loss=job.val_loss,
-        train_ppl=job.train_ppl,
-        val_ppl=job.val_ppl,
-        elapsed_seconds=elapsed_seconds,
-        estimated_remaining_seconds=estimated_remaining,
-        last_update=None,
-        error_message=job.error_message,
-    )
 
 
 def _read_job_progress(job_id: str) -> Optional[dict]:

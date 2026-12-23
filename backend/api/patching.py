@@ -21,7 +21,7 @@ from api.schemas.patching import (
 )
 from middleware.auth_middleware import get_optional_current_user, get_current_user
 from services.credit_service import InsufficientBalanceError
-from services.custom_models import list_custom_model_names, resolve_model
+from services.custom_models import resolve_model
 from services.model_specs import BASE_MODEL_CONFIGS, model_specs
 from models.database import User
 from db import get_db
@@ -296,44 +296,6 @@ def _convert_modal_result_to_response(result: dict, patches: list[PatchSpec]) ->
 
 
 # Model info endpoint for patching
-
-@router.get("/models")
-async def list_available_models(
-    current_user: Optional[User] = Depends(get_optional_current_user),
-    db: Session = Depends(get_db),
-):
-    """
-    List models available for patching experiments.
-
-    Returns Ozera base models, open-source models, and user's custom models
-    (trained and uploaded) that support activation patching.
-    """
-    def entry(specs, model_type: str, display_name: str) -> dict:
-        return {
-            "model_id": specs.name,
-            "model_type": model_type,
-            "display_name": display_name,
-            "num_layers": specs.layers,
-            "num_heads": specs.heads,
-        }
-
-    user_id = current_user.id if current_user else None
-    models = [
-        entry(await model_specs(db, user_id, model_id), "ozera", f"Ozera {model_id.title()}")
-        for model_id in BASE_MODEL_CONFIGS
-    ]
-    models += [
-        entry(await model_specs(db, user_id, model_id), "open_source", config.display_name)
-        for model_id, config in OPEN_SOURCE_MODELS.items()
-    ]
-
-    # Add user's custom models (trained and uploaded) if authenticated
-    if current_user:
-        for name in list_custom_model_names(db, current_user.id):
-            models.append(entry(await model_specs(db, current_user.id, name), "custom", name))
-
-    return models
-
 
 @router.get("/models/{model_id}/layers")
 async def get_model_layers(

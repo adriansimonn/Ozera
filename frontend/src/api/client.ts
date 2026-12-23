@@ -16,7 +16,6 @@ import type {
 import type {
   RunPatchingRequest,
   PatchingResult,
-  PatchingModelInfo,
   ModelLayerInfo,
 } from '../types/patching'
 import type {
@@ -942,21 +941,6 @@ class OzeraAPIClient {
   }
 
   /**
-   * Get training job status.
-   */
-  async getTrainingJobStatus(jobId: string): Promise<TrainingProgress> {
-    const response = await fetchWithTimeout(`${this.baseUrl}/training/jobs/${jobId}`, {
-      headers: getAuthHeaders(),
-    })
-
-    if (!response.ok) {
-      throw new Error(`Failed to get job status: ${response.statusText}`)
-    }
-
-    return response.json()
-  }
-
-  /**
    * Stream training job progress via SSE.
    */
   async streamTrainingProgress(
@@ -1208,23 +1192,6 @@ class OzeraAPIClient {
     }
 
     notifyCreditsChanged()
-    return response.json()
-  }
-
-  /**
-   * Get list of available models for patching.
-   */
-  async getPatchingModels(): Promise<PatchingModelInfo[]> {
-    const response = await fetchWithTimeout(`${this.baseUrl}/patching/models`, {
-      headers: {
-        ...getAuthHeaders(),
-      },
-    })
-
-    if (!response.ok) {
-      throw new Error(`Failed to get patching models: ${response.statusText}`)
-    }
-
     return response.json()
   }
 
@@ -2131,14 +2098,6 @@ class OzeraAPIClient {
     const job = await this.autointerpPost<AutointerpJob>('jobs', request, 'Failed to start the job', TRAINING_START_TIMEOUT_MS)
     notifyCreditsChanged()
     return job
-  }
-
-  async getAutointerpJob(jobId: string): Promise<AutointerpJob> {
-    const response = await fetchWithTimeout(`${this.baseUrl}/autointerp/jobs/${encodeURIComponent(jobId)}`, {
-      headers: getAuthHeaders(),
-    }, ATLAS_READ_TIMEOUT_MS)
-    if (!response.ok) throw await responseError(response, 'Failed to load the job')
-    return response.json()
   }
 
   /** A page of an atlas's explained features, filtered and sorted. */

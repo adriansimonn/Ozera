@@ -5,7 +5,6 @@ Dataset management API endpoints.
 import logging
 import os
 import json
-import re
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -23,7 +22,7 @@ from db import get_db
 from models.database import StorageUsage, User
 from services.runs import usage as storage_usage
 
-from api.schemas.training import DatasetMetadata, DatasetDetail
+from api.schemas.training import DatasetMetadata
 
 logger = logging.getLogger(__name__)
 
@@ -228,26 +227,3 @@ async def list_generic_datasets_endpoint():
         pass
 
     return GenericDatasetListResponse(datasets=result)
-
-
-@router.get("/{dataset_id}", response_model=DatasetDetail)
-async def get_dataset(
-    dataset_id: str,
-    current_user: User = Depends(get_current_user),
-):
-    """Get dataset details including a preview of the content."""
-    from services.modal_volumes import read_dataset_metadata_from_volume, read_dataset_from_volume
-
-    # Validate dataset_id to prevent path traversal
-    if not re.match(r'^[a-zA-Z0-9_-]+$', dataset_id):
-        raise HTTPException(status_code=400, detail="Invalid dataset ID")
-
-    metadata = read_dataset_metadata_from_volume(current_user.id, dataset_id)
-    if not metadata:
-        raise HTTPException(status_code=404, detail=f"Dataset not found: {dataset_id}")
-
-    # Read preview from Modal volume (first 500 bytes)
-    preview_bytes = read_dataset_from_volume(current_user.id, dataset_id, max_bytes=500)
-    preview = preview_bytes.decode("utf-8", errors="replace") if preview_bytes else ""
-
-    return DatasetDetail(**metadata, preview=preview)

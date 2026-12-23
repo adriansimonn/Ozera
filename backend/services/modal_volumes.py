@@ -142,30 +142,6 @@ async def upload_dataset_to_volume(
         return False
 
 
-def read_dataset_from_volume(user_id: int, dataset_id: str, max_bytes: Optional[int] = None) -> Optional[bytes]:
-    """
-    Read dataset content from the Modal volume.
-
-    Args:
-        user_id: User ID
-        dataset_id: Dataset ID
-        max_bytes: If set, only read up to this many bytes
-
-    Returns:
-        Dataset content as bytes, or None if not found
-    """
-    try:
-        remote_path = f"/{user_id}/{dataset_id}/raw.txt"
-        content = b""
-        for chunk in datasets_volume.read_file(remote_path):
-            content += chunk
-            if max_bytes and len(content) >= max_bytes:
-                return content[:max_bytes]
-        return content
-    except Exception:
-        return None
-
-
 def read_dataset_metadata_from_volume(user_id: int, dataset_id: str) -> Optional[dict]:
     """
     Read dataset metadata from the Modal volume.

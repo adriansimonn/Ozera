@@ -853,22 +853,6 @@ async def submit_job_for(db: Session, current_user: User, body: JobRequest) -> d
     return await _job_info(job, current_user)
 
 
-@router.get("/jobs/{job_id}", response_model=AutointerpJobInfo)
-@limiter.limit("60/minute")
-async def get_job(
-    request: Request,
-    job_id: str,
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    """A job's status and progress (advanced here: its next stage started, its batches checked, its results stored)."""
-    job = db.query(AutointerpJob).filter(AutointerpJob.job_id == job_id).first()
-    if job is None:
-        raise HTTPException(status_code=404, detail="Job not found")
-    job = await autointerp_jobs.refresh(db, job)
-    return await _job_info(job, current_user)
-
-
 # Reading explanations
 
 _ROW_COLUMNS = (
