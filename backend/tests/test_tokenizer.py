@@ -531,6 +531,33 @@ def test_runs_that_start_together_leave_connections_to_others(app, tmp_path, wha
     assert sum(on_loop) <= (0 if what == "priced" else 12), "in a thread, but for a run's last, when its GPU is done"
 
 
+def test_a_generation_on_the_page_doesnt_queue_behind_runs(app):  # noqa: F811
+    import httpx
+
+    import api.main as main
+    from services import tokenization
+
+    free = threading.Event()
+
+    class Waiting:
+        def connection(self):
+            free.wait(20)
+
+    async def run():
+        runs = [asyncio.create_task(tokenization.reconnect(Waiting())) for _ in range(5)]
+        await asyncio.sleep(0.05)
+        try:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://test") as client:
+                body = {"model": CUSTOM, "prompt": "Once upon a time", "max_tokens": 5}
+                answer = await asyncio.wait_for(client.post("/generate/with-activations/stream", json=body), 10)
+            return answer.status_code, [run.done() for run in runs]
+        finally:
+            free.set()
+            await asyncio.gather(*runs)
+
+    assert asyncio.run(run()) == (200, [False] * 5)
+
+
 @pytest.mark.parametrize("mode", ["manual", "auto"])
 def test_a_reply_holds_no_connection_while_it_waits(app, tmp_path, mode):  # noqa: F811
     """For Claude, for the prices of its runs, or for a GPU."""

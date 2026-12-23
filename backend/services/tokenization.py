@@ -56,8 +56,10 @@ STACK_BYTES = 8 * 1024 * 1024
 threading.stack_size(STACK_BYTES)
 
 # How many sessions may be taking a connection in a thread (reconnect), or have one there and wait for the event
-# loop to go on with it. Runs that are priced or started together take turns
+# loop to go on with it. Runs that are priced or started together take turns, and a generation started on the page
+# doesn't queue behind them
 _connecting = CapacityLimiter(2)
+GENERATIONS = CapacityLimiter(2)
 
 T = TypeVar("T")
 
@@ -70,17 +72,17 @@ async def tokenize(db: Session, size: int, work: Callable[..., T], *args) -> T:
     return await asyncio.get_running_loop().run_in_executor(threads, work, *args)
 
 
-async def reconnect(db: Session) -> None:
+async def reconnect(db: Session, places: CapacityLimiter = _connecting) -> None:
     """
     Take a connection for a session that gave its own back for a wait, before it's asked anything
     again. In a thread: when none is free, those that have them need the event loop to go on. Only
-    a few do so at a time (_connecting).
+    a few do so at a time (places).
 
     Raises:
         HTTPException: 503 when none comes free in time
     """
     try:
-        await to_thread.run_sync(db.connection, limiter=_connecting)
+        await to_thread.run_sync(db.connection, limiter=places)
     except SQLAlchemyError:
         logger.exception("No database connection after a wait")
         raise HTTPException(status_code=503, detail="The server is busy, please try again")
