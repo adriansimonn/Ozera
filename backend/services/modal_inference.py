@@ -705,9 +705,9 @@ class _InferenceWorker:
         the text that was streamed ("text") and a monitoring probe's trace ("probe").
         """
         should_stop = _StopWatcher(stop_key, TEXT_MARGIN_SECONDS)
-        monitor = self._probe_monitor(model_id, probe)
         pieces: list[str] = []
         try:
+            monitor = self._probe_monitor(model_id, probe)
             # Handle open-source models with HuggingFace streamer
             if self._is_open_source_model(model_id):
                 loader = self._get_open_source_loader(model_id)
@@ -878,8 +878,8 @@ class _InferenceWorker:
             "max_tokens": max_tokens, "stop_at_eos": stop_at_eos,
         }
         should_stop = _StopWatcher(stop_key, CAPTURED_TEXT_MARGIN_SECONDS)
-        monitor = self._probe_monitor(model_id, probe)
         try:
+            monitor = self._probe_monitor(model_id, probe)
             # Handle open-source models
             if self._is_open_source_model(model_id):
                 loader = self._get_open_source_loader(model_id)
