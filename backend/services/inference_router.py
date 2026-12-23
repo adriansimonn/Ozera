@@ -327,6 +327,7 @@ class InferenceRouter:
             loader = self._get_local_loader()
             return [{"id": name, "type": "base"} for name in loader.list_available_models()]
 
+
 # Global router instance
 _router: Optional[InferenceRouter] = None
 

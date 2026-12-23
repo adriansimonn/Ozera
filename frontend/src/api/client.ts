@@ -423,11 +423,6 @@ export interface ModelInfo {
   vocab_size: number | null
 }
 
-export interface HealthResponse {
-  status: string
-  available_models: string[]
-}
-
 // Why a generation ended: its end-of-sequence token, max_tokens, or a stop request
 export type FinishReason = 'eos' | 'length' | 'stop'
 
@@ -566,19 +561,6 @@ class OzeraAPIClient {
 
   constructor(baseUrl: string = API_BASE_URL) {
     this.baseUrl = baseUrl
-  }
-
-  /**
-   * Check API health and get available models.
-   */
-  async health(): Promise<HealthResponse> {
-    const response = await fetchWithTimeout(`${this.baseUrl}/health`)
-
-    if (!response.ok) {
-      throw new Error(`Health check failed: ${response.statusText}`)
-    }
-
-    return response.json()
   }
 
   /**
