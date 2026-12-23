@@ -336,7 +336,7 @@ const GENERATE: PageContent = {
     {
       h2: 'How it works',
       body: [
-        'Choose a model, write a prompt, and set the number of tokens (1 to 300, or until the model ends the text, up to 1,000), the temperature (0 to 2) and top-k (1 to 100). The completion streams as it is generated and can be stopped. In Visualize mode the run also captures the model’s activations and opens them in four views; in Tokens mode it generates text only.',
+        'Choose a model, write a prompt, and set the number of tokens (1 to 300, or until the model ends the text, up to 1,000), the temperature (0 to 2) and top-k (1 to 100). A prompt can have 20,000 characters, and more on a model with a longer context window (16 for each of its tokens). The completion streams as it is generated and can be stopped. In Visualize mode the run also captures the model’s activations and opens them in four views; in Tokens mode it generates text only.',
         'Every generation is kept in your account for 30 days, or until you delete it once you save it, and can be reopened from its address without running the model again.',
       ],
     },
@@ -981,7 +981,7 @@ const TRAINING: PageContent = {
     {
       h2: 'Uploading weights',
       body: [
-        'Instead of training, upload a .safetensors file of a model in the Ozera architecture, with its layout and parameter names, up to 500 MB. Other architectures, GPT-2 included, are not read.',
+        'Instead of training, upload a .safetensors file of a model in the Ozera architecture, with its layout and parameter names, up to 500 MB, 64 layers, 64 heads and a context window of 4,096 tokens (less for a larger model). Other architectures, GPT-2 included, are not read.',
       ],
     },
     {
