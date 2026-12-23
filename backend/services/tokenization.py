@@ -23,8 +23,10 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, Optional, Sequence, TypeVar
 
+from fastapi import HTTPException
+from fastapi.concurrency import run_in_threadpool
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
-from starlette.concurrency import run_in_threadpool
 
 from core.attribution.budget import MAX_PROMPT_TOKENS
 from core.attribution.pairs import OzeraVocabulary
@@ -68,8 +70,15 @@ async def reconnect(db: Session) -> None:
     """
     Take a connection for a session that gave its own back for a wait, before it's asked anything
     again. In a thread: when none is free, those that have them need the event loop to go on.
+
+    Raises:
+        HTTPException: 503 when none comes free in time
     """
-    await run_in_threadpool(db.connection)
+    try:
+        await run_in_threadpool(db.connection)
+    except SQLAlchemyError:
+        logger.exception("No database connection after a wait")
+        raise HTTPException(status_code=503, detail="The server is busy, please try again")
 
 
 async def ozera_counts(db: Session, texts: Sequence[str]) -> list[int]:

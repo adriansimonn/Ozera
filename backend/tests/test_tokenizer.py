@@ -456,6 +456,28 @@ def test_an_allow_goes_by_what_is_so_once_its_run_is_priced(app, change):  # noq
     assert (chat.status, chat.pending) == (there.get("status", "awaiting_approval"), there.get("pending", card))
 
 
+def test_without_a_connection_after_a_wait_nothing_is_charged(app):  # noqa: F811
+    from fastapi import HTTPException
+    from sqlalchemy.exc import TimeoutError as NoneFree
+    from sqlalchemy.orm import Session
+
+    from models.database import Run
+    from services import assistant
+
+    chat, _ = _waiting_run(app)
+
+    def none_free(self, *args, **kwargs):
+        raise NoneFree("every connection is taken")
+
+    app.monkeypatch.setattr(Session, "connection", none_free)
+    refused = app.client.post("/generate/with-activations/stream", json={"model": "nano", "prompt": "One two three", "max_tokens": 5})
+    assert refused.status_code == 503 and refused.json()["detail"] == "The server is busy, please try again"
+    with pytest.raises(HTTPException) as busy:
+        asyncio.run(assistant.check_approval(app.db, chat, app.users[0], {"a": "run"}))
+    assert busy.value.status_code == 503 and chat.status == "awaiting_approval" and chat.pending
+    assert not _transactions(app) and app.db.query(Run).count() == 0
+
+
 def test_a_tokenizer_is_fetched_with_the_connection_given_back(monkeypatch):
     from services import tokenization
 
