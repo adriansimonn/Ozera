@@ -508,6 +508,10 @@ class OpenSourceModelLoader(ABC):
                     return_dict=True,
                     **model_kwargs,
                 )
+        except BaseException:
+            # The caller clears what a finished pass recorded; a failed one's layers would stay on the GPU
+            self._clear_activations()
+            raise
         finally:
             self._remove_hooks()
 

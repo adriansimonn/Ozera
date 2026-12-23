@@ -166,6 +166,22 @@ def test_a_token_table_is_built_a_few_rows_at_a_time(monkeypatch):
     assert [t.shape for t in top_k_table(logits[:2, :7], 20)] == [(2, 7)] * 3
 
 
+def test_a_capture_that_fails_keeps_nothing():
+    """A pass that runs out of memory half way must not leave the layers it recorded on the GPU."""
+    from core.open_source.smollm import SmolLMLoader
+
+    loader = SmolLMLoader("smollm-135m")
+
+    def fails(*args, **kwargs):
+        loader._activations["layer_0_attn_weights"] = torch.zeros(4)
+        raise RuntimeError("out of memory")
+
+    loader.model, loader._register_hooks = fails, lambda: None
+    with pytest.raises(RuntimeError):
+        loader._capture_forward(torch.zeros(1, 4, dtype=torch.long))
+    assert loader._activations == {}
+
+
 def test_frozen_norms():
     torch.manual_seed(0)
     x = torch.randn(5, 16) * 3
