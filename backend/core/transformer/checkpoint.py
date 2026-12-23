@@ -16,8 +16,9 @@ HEADER_SIZE_BYTES = 8
 # nano's and mini's headers take 9 and 12 KB
 MAX_HEADER_BYTES = 1024 * 1024
 
-# The largest sizes a model may have (training makes at most 8 layers, 8 heads and 1,024 positions)
-MAX_SIZES = {"vocab_size": 300_000, "d_model": 8192, "num_layers": 64, "num_heads": 64, "d_ff": 65_536, "max_seq_len": 4096}
+# The largest sizes a model may have (training makes at most 8 layers, 8 heads and 1,024 positions; the tokenizer has
+# 50,257 tokens, which a file may pad to a round number)
+MAX_SIZES = {"vocab_size": 51_200, "d_model": 8192, "num_layers": 64, "num_heads": 64, "d_ff": 65_536, "max_seq_len": 4096}
 # Values a pass over a model's whole context window may compute: 2 GB as float32 (mini's, at 1,024 positions: 0.6 GB)
 MAX_PASS_VALUES = 2**29
 # Values a model's layers may compute for one token of a text of this many: the longest that Attribution reads and that any

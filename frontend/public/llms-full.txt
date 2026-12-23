@@ -458,7 +458,7 @@ Training reserves its estimate from your credits and is charged for the time it 
 
 ### Uploading weights
 
-Instead of training, upload a .safetensors file of a model in the Ozera architecture, with its layout and parameter names, up to 500 MB. Its context window can be about 3,000 tokens long at nano’s size and 2,300 at mini’s, and it can have up to 64 layers and 64 heads if it has the parameters for them. Other architectures, GPT-2 included, are not read.
+Instead of training, upload a .safetensors file of a model in the Ozera architecture, with its layout and parameter names, up to 500 MB. Its text is read with the GPT-2 tokenizer, so its vocabulary has 50,257 entries, or up to 51,200 with padding. Its context window can be about 3,000 tokens long at nano’s size and 2,300 at mini’s, and it can have up to 64 layers and 64 heads if it has the parameters for them. Other architectures, GPT-2 included, are not read.
 
 ### Using a custom model
 

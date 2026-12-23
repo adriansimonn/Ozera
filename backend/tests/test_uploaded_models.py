@@ -177,7 +177,7 @@ REFUSED = {
     "fewer than no layers": ({"__metadata__": {**SIZES, "num_layers": "-1"}, "w": _tensor([256])}, "num_layers has to be from 1 to 64"),
     "fewer than no heads": ({"__metadata__": {**SIZES, "num_heads": "-1"}, "w": _tensor([256])}, "num_heads has to be from 1 to 64"),
     "too long a context window": ({"__metadata__": {**SIZES, "max_seq_len": "4097"}, "w": _tensor([256])}, "max_seq_len has to be from 1 to 4,096"),
-    "too many words": ({"__metadata__": {**SIZES, "vocab_size": "300001"}, "w": _tensor([256])}, "vocab_size has to be from 1 to 300,000"),
+    "too many words": ({"__metadata__": {**SIZES, "vocab_size": "51201"}, "w": _tensor([256])}, "vocab_size has to be from 1 to 51,200"),
     "too wide": ({"__metadata__": {**SIZES, "d_model": "8193"}, "w": _tensor([256])}, "d_model has to be from 1 to 8,192"),
     "too many neurons": ({"__metadata__": {**SIZES, "d_ff": "65537"}, "w": _tensor([256])}, "d_ff has to be from 1 to 65,536"),
     "a model larger than its file": ({"__metadata__": SIZES, "w": _tensor([256])}, "too small"),
