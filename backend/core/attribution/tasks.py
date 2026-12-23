@@ -253,7 +253,7 @@ def parse_upload(filename: str, data: bytes) -> dict:
         content = data.decode("utf-8-sig")
     except UnicodeDecodeError:
         raise DatasetParseError("The file isn't UTF-8 text")
-    records = _read_records(filename, content)
+    records = _read_records(filename, content, f"a run takes at most {MAX_PAIRS} pairs")
     if records and ("clean" not in records[0] or "corrupted" not in records[0]):
         raise DatasetParseError("The file needs \"clean\" and \"corrupted\" columns")
 

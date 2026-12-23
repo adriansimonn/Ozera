@@ -64,7 +64,7 @@ def test_an_ordinary_csv_file_gives_its_needed_columns(name):
     content = content.encode().decode("utf-8-sig")
     records = csv.DictReader(io.StringIO(content), dialect="excel-tab" if filename.endswith(".tsv") else "excel")
     whole = [{(column or "").strip().lower(): value for column, value in record.items()} for record in records]
-    assert _read_records(filename, content) == [{column: value for column, value in record.items() if column in NEEDED} for record in whole]
+    assert _read_records(filename, content, "") == [{column: value for column, value in record.items() if column in NEEDED} for record in whole]
     assert len(whole) >= 2
 
 
@@ -103,8 +103,8 @@ def test_a_file_is_read_up_to_a_number_of_rows(name, header, row):
 
     data = (header + row * (MAX_UPLOAD_ROWS + 1)).encode()
     data = data[:-1] + b"]" if name.endswith(".json") else data
-    for parse in (parse_upload, parse_pairs):
-        with pytest.raises(DatasetParseError, match="The file has over 100,000 rows"):
+    for parse, limit in ((parse_upload, "a dataset can have at most 2,000"), (parse_pairs, "a run takes at most 200 pairs")):
+        with pytest.raises(DatasetParseError, match=f"The file has over 100,000 rows; {limit}"):
             parse(name, data)
 
 

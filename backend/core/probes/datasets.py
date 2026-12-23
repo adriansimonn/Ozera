@@ -16,7 +16,7 @@ import os
 from functools import lru_cache
 from typing import Optional
 
-from .budget import MAX_TEXT_CHARS
+from .budget import MAX_EXAMPLES, MAX_TEXT_CHARS
 
 DATASETS_DIR = os.path.join(os.path.dirname(__file__), "datasets")
 
@@ -81,8 +81,12 @@ def _label_mapping(raw_labels: list[str]) -> tuple[dict[str, int], list[str]]:
     return {a: 0, b: 1}, [a, b]
 
 
-def _read_records(filename: str, content: str) -> list[dict]:
-    """A file's records as dicts with lowercase keys, from JSONL/JSON or CSV (its _COLUMNS only)."""
+def _read_records(filename: str, content: str, limit: str) -> list[dict]:
+    """
+    A file's records as dicts with lowercase keys, from JSONL/JSON or CSV (its _COLUMNS only).
+    limit: how many a run takes, for the refusal of a file with over MAX_UPLOAD_ROWS.
+    """
+    too_many = f"The file has over {MAX_UPLOAD_ROWS:,} rows; {limit}"
     name = filename.lower()
     if name.endswith((".jsonl", ".json")):
         stripped = content.strip()
@@ -103,7 +107,7 @@ def _read_records(filename: str, content: str) -> list[dict]:
                 if len(records) > MAX_UPLOAD_ROWS:
                     break
         if len(records) > MAX_UPLOAD_ROWS:
-            raise DatasetParseError(f"The file has over {MAX_UPLOAD_ROWS:,} rows")
+            raise DatasetParseError(too_many)
         if not all(isinstance(r, dict) for r in records):
             raise DatasetParseError("Each JSON record must be an object with \"text\" and \"label\"")
         return [{str(k).lower(): v for k, v in r.items()} for r in records]
@@ -122,7 +126,7 @@ def _read_records(filename: str, content: str) -> list[dict]:
             if any(row):
                 rows += 1
                 if rows > MAX_UPLOAD_ROWS:
-                    raise DatasetParseError(f"The file has over {MAX_UPLOAD_ROWS:,} rows")
+                    raise DatasetParseError(too_many)
                 # What a row shorter than the header leaves out is None
                 records.append({column: row[i] if i < len(row) else None for column, i in columns.items()})
             elif row:
@@ -155,7 +159,7 @@ def parse_upload(filename: str, data: bytes) -> dict:
     except UnicodeDecodeError:
         raise DatasetParseError("The file isn't UTF-8 text")
 
-    records = _read_records(filename, content)
+    records = _read_records(filename, content, f"a dataset can have at most {MAX_EXAMPLES:,}")
     if records and ("text" not in records[0] or "label" not in records[0]):
         raise DatasetParseError("The file needs \"text\" and \"label\" columns")
 
