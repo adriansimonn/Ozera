@@ -44,13 +44,6 @@ class UpdateRequest(BaseModel):
     saved: Optional[bool] = Field(default=None, description="Save the run (it then counts against the storage limit and never expires), or stop saving it")
 
 
-class DeleteRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    ids: Optional[list[str]] = Field(default=None, max_length=500, description="Runs to delete, by ID")
-    unsaved: bool = Field(default=False, description="Delete every run that isn't saved")
-
-
 class ModelChanged(HTTPException):
     """
     A follow-up of a run whose custom model has since been retrained, replaced or deleted: 409
@@ -255,18 +248,3 @@ async def delete_run(
     if not deleted:
         raise HTTPException(status_code=404, detail="Run not found")
     return {"status": "deleted", "id": run_id}
-
-
-@router.post("/delete")
-@limiter.limit("20/minute")
-async def delete_runs(
-    request: Request,
-    body: DeleteRequest,
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    """Delete runs by ID, or with `unsaved` every run that isn't saved. IDs that aren't the user's are skipped."""
-    if not body.unsaved and not body.ids:
-        raise HTTPException(status_code=400, detail="Give the runs to delete")
-    deleted = await store.delete(db, current_user.id, body.ids, unsaved=body.unsaved)
-    return {"status": "deleted", "deleted": deleted}

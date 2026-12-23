@@ -295,8 +295,6 @@ def test_another_users_run_is_not_found(app):
     assert app.client.get(f"/runs/{run_id}/parts/result").status_code == 404
     assert app.client.patch(f"/runs/{run_id}", json={"title": "Mine now"}).status_code == 404
     assert app.client.delete(f"/runs/{run_id}").status_code == 404
-    assert app.client.post("/runs/delete", json={"ids": [run_id]}).json()["deleted"] == 0
-    assert app.client.post("/runs/delete", json={"unsaved": True}).json()["deleted"] == 0
     listed = app.client.get("/runs").json()
     assert (listed["runs"], listed["total"]) == ([], 0)
     assert {k: v for k, v in listed["usage"].items() if k != "lines"} == {
@@ -472,8 +470,7 @@ def test_deleting_leaves_nothing(app):
     assert app.client.get(f"/runs/{runs[0]['run_id']}").status_code == 404
     assert cache.get(app.users[0], runs[0]["run_id"]) is None and app.db.query(RunBlob).count() == 0
     assert app.client.delete(f"/runs/{runs[0]['run_id']}").status_code == 404
-    assert app.client.post("/runs/delete", json={}).status_code == 400
-    assert app.client.post("/runs/delete", json={"unsaved": True}).json() == {"status": "deleted", "deleted": 2}
+    assert all(app.client.delete(f"/runs/{run['run_id']}").status_code == 200 for run in runs[1:])
     assert not app.blobs.objects and app.db.query(Run).count() == 0 and app.db.query(RunInputRef).count() == 0
     assert app.db.get(StorageUsage, app.users[0]).recent_bytes == 0
 
@@ -994,7 +991,6 @@ def test_a_saved_run_counts_against_the_limit_and_never_expires(app):
 
     assert asyncio.run(maintenance.expire_runs(datetime.utcnow() + timedelta(days=400))) == (0, 0), "a saved run never expires"
     assert _row(app, run_id).status == "stored" and app.client.get(f"/runs/{run_id}/parts/result").status_code == 200
-    assert app.client.post("/runs/delete", json={"unsaved": True}).json()["deleted"] == 0, "deleting the unsaved leaves it"
 
     # Deleted: it stops counting
     assert app.client.delete(f"/runs/{run_id}").status_code == 200

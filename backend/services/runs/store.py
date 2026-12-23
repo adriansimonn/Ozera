@@ -939,25 +939,21 @@ async def finish(db: Session, run_id: str) -> bool:
     return True
 
 
-async def delete(db: Session, user_id: int, public_ids: Optional[list[str]] = None, unsaved: bool = False) -> int:
+async def delete(db: Session, user_id: int, public_ids: list[str]) -> int:
     """
-    Delete a user's runs by ID, or with unsaved every run that isn't saved: the rows are marked,
-    their objects deleted, then the rows. A root goes with its follow-ups; a follow-up named by
-    its own ID goes alone. A deleted run leaves nothing. Returns how many runs were deleted;
-    IDs that aren't the user's are skipped.
+    Delete a user's runs by ID: the rows are marked, their objects deleted, then the rows. A
+    root goes with its follow-ups; a follow-up named by its own ID goes alone. A deleted run
+    leaves nothing. Returns how many runs were deleted; IDs that aren't the user's are skipped.
     """
     conditions = [Run.user_id == user_id, Run.status.in_(REMOVABLE)]
-    if unsaved:
-        conditions.append(Run.pinned.is_(False))
-    else:
-        ids = [i.strip() for i in (public_ids or []) if i and i.strip()]
-        named = db.query(Run.id, Run.parent_id).filter(*conditions, Run.public_id.in_(ids)).all() if ids else []
-        if not named:
-            _end_read(db)
-            return 0
-        roots = [r.id for r in named if r.parent_id is None]
-        chosen = Run.id.in_([r.id for r in named])
-        conditions.append(or_(chosen, Run.root_id.in_(roots)) if roots else chosen)
+    ids = [i.strip() for i in public_ids if i and i.strip()]
+    named = db.query(Run.id, Run.parent_id).filter(*conditions, Run.public_id.in_(ids)).all() if ids else []
+    if not named:
+        _end_read(db)
+        return 0
+    roots = [r.id for r in named if r.parent_id is None]
+    chosen = Run.id.in_([r.id for r in named])
+    conditions.append(or_(chosen, Run.root_id.in_(roots)) if roots else chosen)
     # Follow-ups first: each points to the run it follows
     tree = [run_id for (run_id,) in db.query(Run.id).filter(*conditions).order_by(Run.parent_id.is_(None), Run.created_at.desc())]
     _end_read(db)

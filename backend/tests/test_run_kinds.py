@@ -377,8 +377,8 @@ def test_a_follow_up_of_a_saved_run_is_saved_with_it_when_it_fits(labs):
     limit = counters.limit_bytes
     assert usage.recount(app.db, app.users[0]) == {"limit_bytes": (limit, 100_000_000)}, "the counters are what a recount gives"
 
-    # "Delete every unsaved run" takes the unsaved follow-up, never the saved run it follows
-    assert app.client.post("/runs/delete", json={"unsaved": True}).json()["deleted"] == 1
+    # Deleting the unsaved follow-up leaves the saved run it follows, and its other follow-up
+    assert app.client.delete(f"/runs/{steer['run_id']}").status_code == 200
     assert _row(app, steer["run_id"]) is None and _row(app, sweep["run_id"]).pinned and _row(app, score["run_id"]).pinned
 
     # Unsaved, the tree has one time, counted from its newest run

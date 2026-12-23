@@ -231,12 +231,13 @@ def test_a_saved_input_outlives_its_runs_and_the_audit(app):
     tomorrow = datetime.utcnow() + timedelta(days=1, minutes=1)
     assert asyncio.run(maintenance.audit(tomorrow)) == {"objects": 1, "orphans": 0, "deleted": 0, "lost": 0}
     assert asyncio.run(maintenance.audit(tomorrow + timedelta(days=7))) == {"objects": 1, "orphans": 0, "deleted": 0, "lost": 0}
-    assert app.client.post("/runs/delete", json={"unsaved": True}).json()["deleted"] == 1, "the expired run's record"
+    assert app.client.delete(f"/runs/{second['run_id']}").status_code == 200, "the expired run's record"
     assert app.client.get(f"/inputs/{saved['id']}").json()["meta"]["rows"] == 60
-    assert app.client.post("/probes/train", json={"model": "nano", "dataset": {"saved": saved["id"]}}).status_code == 200
+    third = app.client.post("/probes/train", json={"model": "nano", "dataset": {"saved": saved["id"]}})
+    assert third.status_code == 200
 
     # Deleted with nothing referring to it: the blob goes, row and object
-    assert app.client.post("/runs/delete", json={"unsaved": True}).json()["deleted"] == 1
+    assert app.client.delete(f"/runs/{third.json()['run_id']}").status_code == 200
     assert app.client.delete(f"/inputs/{saved['id']}").status_code == 200
     assert not app.blobs.objects and _blobs(app) == []
 
@@ -314,7 +315,7 @@ def test_a_small_input_kept_in_its_run_row_is_saved(app):
     assert _save(app, twin["run_id"]).json() == {**body, "existing": True}
     assert len(_blobs(app)) == 1 and len(_input_objects(app)) == 1
     # Both runs gone, the saved concept stays and runs
-    assert app.client.post("/runs/delete", json={"unsaved": True}).json()["deleted"] == 2
+    assert all(app.client.delete(f"/runs/{made['run_id']}").status_code == 200 for made in (run, twin))
     assert _input_objects(app) == [blob.key]
     again = app.client.post("/geometry/run", json={"model": "nano", "seed": 1, "read": "value_last", "concept": {"saved": body["id"]}})
     assert again.status_code == 200 and again.json()["concept"]["values"] == request["concept"]["custom"]["values"]
