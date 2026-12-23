@@ -752,7 +752,9 @@ def create_unit_intervention_hook(
             value = x[:, :, dim_idx].mean(dim=1, keepdim=True).expand_as(current)
         elif intervention_type == 'noise_ablate':
             unit_values = x[:, :, dim_idx]
-            value = torch.randn_like(current) * unit_values.std() + unit_values.mean()
+            # One value (a neuron over a one-token prompt) has no spread, and its std isn't a number
+            spread = unit_values.std() if unit_values.numel() > 1 else 0.0
+            value = torch.randn_like(current) * spread + unit_values.mean()
         else:
             raise ValueError(f"Unknown intervention type: {intervention_type}")
 
