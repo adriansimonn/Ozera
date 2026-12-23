@@ -1,0 +1,316 @@
+"""
+Uploaded models (api/training.py, services/model_specs.py, core/transformer/checkpoint.py): the
+sizes a file gives are taken as far as Ozera runs them and the file has room for them, by the
+upload (before its fee) and by the inference worker (before it builds the model), and every file
+that training writes, or that has other models' names, is read as it always was.
+Run from backend/: python -m pytest tests/test_uploaded_models.py
+"""
+
+import asyncio
+import json
+import os
+import struct
+import sys
+from datetime import datetime
+
+import pytest
+import torch
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from core.transformer.checkpoint import InvalidCheckpointError, read_safetensors_header  # noqa: E402
+from core.transformer.config import TransformerConfig  # noqa: E402
+from core.transformer.model_torch import TransformerLM  # noqa: E402
+from services.model_specs import BASE_MODEL_CONFIGS, uploaded_model_fields  # noqa: E402
+from tests.test_runs import _balance, _transactions, app  # noqa: E402, F401
+
+SMALL = TransformerConfig(vocab_size=1000, d_model=64, num_layers=2, num_heads=4, d_ff=128, max_seq_len=128)
+# As a file that gives its sizes in its metadata alone has them
+SIZES = {"vocab_size": "8", "d_model": "64", "num_layers": "2", "num_heads": "1", "d_ff": "256", "max_seq_len": "64"}
+
+
+def _metadata(config: TransformerConfig) -> dict:
+    """The sizes in a file's metadata, as training_logic.py writes them."""
+    return {name: str(getattr(config, name)) for name in ("vocab_size", "max_seq_len", "d_model", "num_layers", "num_heads", "d_ff", "dropout_rate")}
+
+
+def _file(header, body: bytes = b"\0" * 1024) -> bytes:
+    raw = header if isinstance(header, bytes) else json.dumps(header).encode()
+    return struct.pack("<Q", len(raw)) + raw + body
+
+
+def _tensor(shape) -> dict:
+    return {"dtype": "F32", "shape": shape, "data_offsets": [0, 1024]}
+
+
+def _saved(model: TransformerLM, metadata: dict) -> bytes:
+    """A model as safetensors' save_model writes it: float32 values one tensor after the other, the tied table under its last name."""
+    header, body = {"__metadata__": metadata}, b""
+    for name, tensor in model.state_dict().items():
+        if name != "token_embedding.weight":
+            data = tensor.numpy().tobytes()
+            header[name] = {"dtype": "F32", "shape": list(tensor.shape), "data_offsets": [len(body), len(body) + len(data)]}
+            body += data
+    return _file(header, body)
+
+
+def _shapes(config: TransformerConfig) -> dict:
+    """The names and shapes of a model's tensors, without its values."""
+    with torch.device("meta"):
+        model = TransformerLM(config)
+    return {name: list(tensor.shape) for name, tensor in model.state_dict().items() if name != "lm_head.weight"}
+
+
+def _values(shapes: dict) -> int:
+    return sum(torch.Size(shape).numel() for shape in shapes.values())
+
+
+def _upload(app, data: bytes, name: str = "uploaded", replace: bool = False):  # noqa: F811
+    return app.client.post("/training/models/upload", files={"file": ("model.safetensors", data, "application/octet-stream")},
+                           data={"model_name": name, "overwrite_existing": str(replace).lower()})
+
+
+def _as_visitor_or_user(app) -> None:  # noqa: F811
+    """The routes that also answer visitors see the fixture's user too."""
+    import api.main as main
+    from fastapi import Depends
+    from middleware.auth_middleware import get_current_user, get_optional_current_user
+
+    signed_in = main.app.dependency_overrides[get_current_user]
+    main.app.dependency_overrides[get_optional_current_user] = lambda user=Depends(signed_in): user
+
+
+# Files as people have them
+
+@pytest.mark.parametrize("bytes_a_value", [1, 2, 4])
+@pytest.mark.parametrize("positions", [64, 512, 1024])
+@pytest.mark.parametrize("base", ["nano", "mini"])
+def test_a_model_training_made_is_taken_whatever_its_precision(base, positions, bytes_a_value):
+    base = BASE_MODEL_CONFIGS[base]
+    config = TransformerConfig(50257, base.d_model, base.num_layers, base.num_heads, base.d_ff, positions)
+    shapes = _shapes(config)
+    # As the upload reads it: the header, in a file of that many values
+    header = _file({"__metadata__": _metadata(config), **{name: _tensor(shape) for name, shape in shapes.items()}}, b"")
+    fields = uploaded_model_fields(*read_safetensors_header(header), _values(shapes) * bytes_a_value)
+    assert fields.pop("num_parameters") == pytest.approx(_values(shapes), rel=0.001)
+    assert fields == {
+        "num_layers": base.num_layers, "num_heads": base.num_heads, "hidden_dim": base.d_model, "vocab_size": 50257, "max_seq_len": positions,
+    }
+
+
+def test_other_models_names_are_read_as_before():
+    gpt2 = {"wte.weight": [50257, 768], "wpe.weight": [1024, 768], "ln_f.weight": [768], "scalar": []}
+    for i in range(12):
+        gpt2.update({f"h.{i}.attn.c_attn.weight": [768, 2304], f"h.{i}.attn.c_proj.weight": [768, 768], f"h.{i}.ln_1.weight": [768],
+                     f"h.{i}.mlp.c_fc.weight": [768, 3072], f"h.{i}.mlp.c_proj.weight": [3072, 768]})
+    llama = {"model.embed_tokens.weight": [49152, 576], "model.norm.weight": [576]}
+    for i in range(30):
+        llama.update({f"model.layers.{i}.self_attn.{part}_proj.weight": [576, 576] for part in ("q", "k", "v", "o")})
+        llama.update({f"model.layers.{i}.mlp.{part}_proj.weight": [1536, 576] for part in ("up", "gate", "down")})
+    for shapes, expected in ((gpt2, (12, 6, 768, 50257, 256)), (llama, (30, 9, 576, 49152, 256))):
+        header = _file({"__metadata__": {"format": "pt"}, **{name: _tensor(shape) for name, shape in shapes.items()}})
+        fields = uploaded_model_fields(*read_safetensors_header(header), _values(shapes) * 2)
+        assert tuple(fields[name] for name in ("num_layers", "num_heads", "hidden_dim", "vocab_size", "max_seq_len")) == expected
+
+
+def test_an_uploaded_model_is_stored_and_listed(app, file_volumes):  # noqa: F811
+    from services.modal_volumes import get_uploaded_model_path
+
+    user = app.users[1]
+    app.current["user"] = user
+    _as_visitor_or_user(app)
+    data = _saved(TransformerLM(SMALL), {"format": "ozera", **_metadata(SMALL)})
+    response = _upload(app, data)
+    assert response.status_code == 200, response.text
+    assert response.json()["num_layers"] == 2 and response.json()["num_parameters"] == pytest.approx(SMALL.count_parameters(), rel=0.01)
+    assert file_volumes.models.files == {get_uploaded_model_path(user, "uploaded"): data}
+    assert [float(t.amount_usd) for t in _transactions(app, user)] == [-0.01]
+    assert app.client.get("/models/uploaded").json() == {
+        "name": "uploaded", "parameters": response.json()["num_parameters"], "layers": 2, "heads": 4, "hidden_dim": 64, "vocab_size": 1000,
+    }
+    layers = app.client.get("/patching/models/uploaded/layers").json()
+    assert (layers["num_layers"], layers["num_heads"]) == (2, 4) and "post_ff" in layers["patch_types"]
+
+
+def test_the_worker_builds_the_model_that_was_saved(monkeypatch, tmp_path):
+    pytest.importorskip("safetensors")
+    import services.modal_inference as mi
+    from inference.model_loader import ModelLoader
+
+    torch.manual_seed(0)
+    model = TransformerLM(SMALL).eval()
+    path = tmp_path / "model.safetensors"
+    path.write_bytes(_saved(model, _metadata(SMALL)))
+    # The worker's code names its device
+    monkeypatch.setattr(TransformerLM, "to", lambda self, device: self)
+    loaded, config = object.__new__(mi._InferenceWorker)._load_safetensors_model(str(path))
+    assert (config.num_layers, config.max_seq_len, config.d_ff) == (2, 128, 128) and ModelLoader()._load_config_for_safetensors(str(path)) == config
+    ids = torch.tensor([[5, 9, 2, 700]])
+    with torch.no_grad():
+        assert torch.equal(loaded.eval()(ids)[0], model(ids)[0])
+
+
+# Files whose sizes aren't taken
+
+REFUSED = {
+    "a list in a shape": ({"w": _tensor([["a"], 3])}, "list of sizes"),
+    "a text in a shape": ({"token_embedding.weight": _tensor([1000, "64"])}, "list of sizes"),
+    "a fraction in a shape": ({"token_embedding.weight": _tensor([1000, 64.5])}, "list of sizes"),
+    "true in a shape": ({"w": _tensor([True, 3])}, "list of sizes"),
+    "a negative size in a shape": ({"w": _tensor([-4, 64])}, "list of sizes"),
+    "a size no tensor has": ({"w": _tensor([2**31])}, "list of sizes"),
+    "nine dimensions": ({"w": _tensor([1] * 9)}, "list of sizes"),
+    "a number Python won't read": (b'{"w":{"shape":[' + b"9" * 5000 + b"]}}", "safetensors header"),
+    "lists too deep to read": (b'{"w":' + b"[" * 100_000, "safetensors header"),
+    "a list for the metadata": ({"__metadata__": [["num_layers", "2"]], "w": _tensor([256])}, "safetensors metadata"),
+    "a number in the metadata": ({"__metadata__": {**SIZES, "num_layers": 2}, "w": _tensor([256])}, "safetensors metadata"),
+    "too many layers": ({"__metadata__": {**SIZES, "num_layers": "65"}, "w": _tensor([256])}, "num_layers has to be from 1 to 64"),
+    "too many layers by a tensor's name": ({"__metadata__": SIZES, "blocks.64.w": _tensor([256])}, "num_layers has to be from 1 to 64"),
+    "fewer than no layers": ({"__metadata__": {**SIZES, "num_layers": "-1"}, "w": _tensor([256])}, "num_layers has to be from 1 to 64"),
+    "fewer than no heads": ({"__metadata__": {**SIZES, "num_heads": "-1"}, "w": _tensor([256])}, "num_heads has to be from 1 to 64"),
+    "too long a context window": ({"__metadata__": {**SIZES, "max_seq_len": "4097"}, "w": _tensor([256])}, "max_seq_len has to be from 1 to 4,096"),
+    "a model larger than its file": ({"__metadata__": SIZES, "w": _tensor([256])}, "too small"),
+    "no sizes at all": ({"w": _tensor([256])}, "too small"),
+}
+
+
+@pytest.mark.parametrize("case", list(REFUSED))
+def test_a_file_whose_sizes_arent_taken_is_refused_before_the_fee(app, file_volumes, case):  # noqa: F811
+    from models.database import CreditBalance, TrainingJob, UploadedModel
+
+    header, reason = REFUSED[case]
+    user = app.users[0]
+    for balance in (10, 0):
+        app.db.query(CreditBalance).filter(CreditBalance.user_id == user).update({"balance_usd": balance})
+        app.db.commit()
+        response = _upload(app, _file(header), replace=True)
+        assert response.status_code == 400, response.text
+        assert response.json()["detail"].startswith("Invalid model file: ") and reason in response.json()["detail"]
+        assert _transactions(app, user) == [] and _balance(app, user) == balance
+    assert file_volumes.models.files == {} and app.db.query(UploadedModel).count() == 0
+    assert app.db.query(TrainingJob).filter(TrainingJob.user_id == user).count() == 1, "the model it would have replaced is still there"
+
+
+def test_a_header_takes_a_megabyte_at_most():
+    metadata = {**SIZES, "note": ""}
+    header = {"__metadata__": metadata, "w": _tensor([256])}
+    metadata["note"] = "x" * (1024 * 1024 - len(json.dumps(header)))
+    assert read_safetensors_header(_file(header))[1] == {"w": [256]}
+    metadata["note"] += "x"
+    with pytest.raises(InvalidCheckpointError, match="header size"):
+        read_safetensors_header(_file(header))
+
+
+def test_a_context_window_too_long_for_the_model_is_refused():
+    def fields(file_bytes: int = 500_000_000, **sizes) -> dict:
+        return uploaded_model_fields({**SIZES, "vocab_size": "50257", **{name: str(size) for name, size in sizes.items()}}, {}, file_bytes)
+
+    # Each size is one Ozera runs, and the file has room for the values
+    assert fields(num_layers=64, num_heads=64, max_seq_len=128)["num_layers"] == 64
+    assert fields(num_layers=4, num_heads=4, max_seq_len=4096)["max_seq_len"] == 4096
+    assert fields(num_layers=8, num_heads=8, d_model=512, d_ff=2048, max_seq_len=2048)["max_seq_len"] == 2048
+    for sizes in ({"num_layers": 64, "num_heads": 64}, {"num_layers": 64, "d_ff": 65_536, "d_model": 16}, {"vocab_size": 300_000}):
+        with pytest.raises(InvalidCheckpointError, match="max_seq_len"):
+            fields(**sizes, max_seq_len=4096)
+
+
+def test_layer_numbers_in_names_are_read_or_passed_over():
+    def layers(*names) -> int:
+        return uploaded_model_fields(SIZES, {name: [1] for name in names}, 10_000_000)["num_layers"]
+
+    assert layers("blocks.0.w", "blocks.3.w") == 4 and layers("h.11.w") == 12 and layers("layer_6.w") == 7
+    # Not numbers of a layer: the metadata's count stands
+    assert layers("blocks.².w") == layers("blocks.w") == layers("x.²") == layers("x." + "9" * 5000) == layers("layer_²") == 2
+
+
+def test_the_row_holds_the_values_the_model_has(app, file_volumes):  # noqa: F811
+    app.current["user"] = app.users[1]
+    metadata = {**_metadata(SMALL), "dropout_rate": "nan"}
+    for claim in ("1", "-7", "3000000000", "9" * 40):
+        response = _upload(app, _saved(TransformerLM(SMALL), {**metadata, "parameters": claim}), name=f"claims-{len(claim)}")
+        assert response.status_code == 200, response.text
+        assert response.json()["num_parameters"] == SMALL.count_parameters()
+        assert app.client.delete(f"/training/models/uploaded/claims-{len(claim)}").status_code == 200
+
+
+# The worker, and rows from before
+
+def test_the_worker_refuses_such_a_file_before_it_builds_a_model(monkeypatch, tmp_path):
+    pytest.importorskip("safetensors")
+    import services.modal_inference as mi
+
+    def build(config):
+        raise AssertionError(f"built a model of {config}")
+
+    monkeypatch.setattr("core.transformer.model_torch.TransformerLM", build)
+    worker = object.__new__(mi._InferenceWorker)
+    path = tmp_path / "model.safetensors"
+    for sizes in ({"num_layers": "65"}, {"num_layers": "-1"}, {"max_seq_len": "4097"}, {}):
+        path.write_bytes(_file({"__metadata__": {**SIZES, **sizes}, "w": _tensor([256])}))
+        with pytest.raises(InvalidCheckpointError):
+            worker._load_safetensors_model(str(path))
+
+
+def test_a_row_from_before_costs_nothing_to_list_or_sign(app, blobs, monkeypatch):  # noqa: F811
+    from models.database import UploadedModel
+    from services.runs import captures
+
+    user = app.users[1]
+    app.current["user"] = user
+    _as_visitor_or_user(app)
+    app.db.add(UploadedModel(user_id=user, name="old", model_id="old", file_size_bytes=6000, num_parameters=256, num_layers=1_000,
+                             num_heads=1, hidden_dim=64, vocab_size=8, max_seq_len=64, created_at=datetime(2026, 12, 1)))
+    app.db.commit()
+    for path in ("/training/models/uploaded", "/probes/models", "/attribution/models", "/diff/pairs", "/models/old"):
+        assert app.client.get(path).status_code == 200, path
+    layers = app.client.get("/patching/models/old/layers")
+    assert layers.status_code == 200 and len(layers.content) < 500
+
+    signed = []
+    monkeypatch.setattr(blobs, "presign_put", lambda key, *args, **kwargs: signed.append(key) or {"url": key, "headers": {}}, raising=False)
+    monkeypatch.setattr(blobs, "presign", True, raising=False)
+    for layers, parts in ((1_000, 65), (None, 65), (8, 9)):
+        signed.clear()
+        assert len(asyncio.run(captures.job(user, "generation-x", "old", {}, layers)).spec["parts"]) == len(signed) == parts
+
+
+def test_missing_specs_are_read_from_the_file_by_the_same_rule(app, file_volumes):  # noqa: F811
+    from models.database import UploadedModel
+    from services.modal_volumes import get_uploaded_model_path
+    from services.model_specs import model_specs
+
+    user = app.users[1]
+    files = {"good": _saved(TransformerLM(SMALL), _metadata(SMALL)), "bad": _file({"__metadata__": SIZES, "w": _tensor([256])})}
+    for name, data in files.items():
+        file_volumes.models.put(get_uploaded_model_path(user, name), data)
+        app.db.add(UploadedModel(user_id=user, name=name, model_id=name, file_size_bytes=len(data)))
+    app.db.commit()
+    specs = {name: asyncio.run(model_specs(app.db, user, name)) for name in files}
+    assert (specs["good"].layers, specs["good"].max_seq_len, specs["good"].parameters) == (2, 128, SMALL.count_parameters())
+    assert (specs["bad"].layers, specs["bad"].parameters) == (None, None), "unknown, as for a file that can't be read"
+
+
+def test_layer_info_is_limited_for_each_user(app, monkeypatch):  # noqa: F811
+    import api.main as main
+    from middleware import auth_middleware
+    from models.database import User
+
+    people = {}
+    for user_id in app.users:
+        user = app.db.get(User, user_id)
+        user.supabase_user_id = f"login-{user_id}"
+        people[f"token-{user_id}"] = {"sub": user.supabase_user_id, "email": user.email}
+    app.db.commit()
+    monkeypatch.setattr(auth_middleware, "verify_supabase_token", people.get)
+    monkeypatch.setattr(main.limiter, "enabled", True)
+    main.limiter.reset()
+
+    def ask(token=None) -> int:
+        return app.client.get("/patching/models/nano/layers", headers={"Authorization": f"Bearer {token}"} if token else {}).status_code
+
+    try:
+        first, second = people
+        assert [ask(first) for _ in range(242)] == [200] * 240 + [429] * 2
+        assert ask(second) == ask() == 200, "one user's requests don't count against another's, or a visitor's"
+    finally:
+        main.limiter.reset()

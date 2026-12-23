@@ -75,13 +75,16 @@ class FakeVolume:
         self.times[path] = time.time() - age_days * 86400
 
     def batch_upload(self, force: bool = False):
-        """`async with volume.batch_upload() as batch: batch.put_file(file or path, remote path)`: written when the block ends."""
+        """`with` or `async with volume.batch_upload() as batch: batch.put_file(file or path, remote path)`: written when the block ends."""
         volume = self
 
         class Batch:
-            async def __aenter__(self):
+            def __enter__(self):
                 self.pending = {}
                 return self
+
+            async def __aenter__(self):
+                return self.__enter__()
 
             def put_file(self, local, remote: str) -> None:
                 if hasattr(local, "read"):
@@ -90,13 +93,16 @@ class FakeVolume:
                     with open(local, "rb") as f:
                         self.pending[remote] = f.read()
 
-            async def __aexit__(self, exc_type, exc, traceback):
+            def __exit__(self, exc_type, exc, traceback):
                 if exc_type is None:
                     if volume.fail_upload:
                         raise RuntimeError("the volume can't be reached")
                     for remote, data in self.pending.items():
                         volume.put(remote, data)
                 return False
+
+            async def __aexit__(self, *error):
+                return self.__exit__(*error)
 
         return Batch()
 
