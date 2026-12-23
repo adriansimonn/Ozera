@@ -218,13 +218,21 @@ def config_from_checkpoint(
 
 
 def model_tensors(config: TransformerConfig) -> dict[str, list[int]]:
-    """The shapes of a model's tensors by name (of one made without values, which costs next to nothing)."""
-    import torch
-
-    from core.transformer.model_torch import TransformerLM
-
-    with torch.device("meta"):
-        return {name: list(tensor.shape) for name, tensor in TransformerLM(config).state_dict().items()}
+    """The shapes of a TransformerLM's tensors by name, for config_from_checkpoint's configs, without building it."""
+    d_model, d_ff = config.d_model, config.d_ff
+    square, vector = [d_model, d_model], [d_model]
+    block = {
+        "ln1.weight": vector, "ln1.bias": vector, "ln2.weight": vector, "ln2.bias": vector,
+        "attention.Wq.weight": square, "attention.Wq.bias": vector, "attention.Wk.weight": square, "attention.Wk.bias": vector,
+        "attention.Wv.weight": square, "attention.Wv.bias": vector, "attention.Wo.weight": square, "attention.Wo.bias": vector,
+        "feed_forward.fc1.weight": [d_ff, d_model], "feed_forward.fc1.bias": [d_ff],
+        "feed_forward.fc2.weight": [d_model, d_ff], "feed_forward.fc2.bias": vector,
+    }
+    return {
+        "token_embedding.weight": [config.vocab_size, d_model], "pos_embedding.weight": [config.max_seq_len, d_model],
+        **{f"blocks.{layer}.{name}": shape for layer in range(config.num_layers) for name, shape in block.items()},
+        "ln_f.weight": vector, "ln_f.bias": vector, "lm_head.weight": [config.vocab_size, d_model],
+    }
 
 
 def check_tensors(shapes: Mapping[str, Sequence[int]], tensors: Mapping[str, Sequence[int]]) -> None:

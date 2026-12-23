@@ -18,7 +18,7 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from core.transformer.checkpoint import InvalidCheckpointError, config_from_checkpoint, read_safetensors_header  # noqa: E402
+from core.transformer.checkpoint import InvalidCheckpointError, config_from_checkpoint, model_tensors, read_safetensors_header  # noqa: E402
 from core.transformer.config import TransformerConfig  # noqa: E402
 from core.transformer.model_torch import TransformerLM  # noqa: E402
 from services.model_specs import BASE_MODEL_CONFIGS, uploaded_model_fields  # noqa: E402
@@ -260,6 +260,12 @@ def test_layer_numbers_in_names_are_read_or_passed_over():
     assert layers("blocks.².w") == layers("blocks.w") == layers("x.²") == layers("x." + "9" * 5000) == layers("layer_²") == 2
 
 
+@pytest.mark.parametrize("sizes", [{}, {"num_layers": "1", "num_heads": "2"}, {"num_layers": "11", "d_model": "32", "d_ff": "7", "max_seq_len": "50"}])
+def test_a_models_tensors_are_listed_as_it_has_them(sizes):
+    config = config_from_checkpoint({**_metadata(SMALL), **sizes}, {}, 10_000_000)
+    assert list(model_tensors(config).items()) == [(name, list(tensor.shape)) for name, tensor in TransformerLM(config).state_dict().items()]
+
+
 def test_a_tensor_has_the_shape_the_model_has(app, file_volumes, monkeypatch, tmp_path):  # noqa: F811
     model = TransformerLM(SMALL)
     names = [name for name in model.state_dict() if name != "token_embedding.weight"]
@@ -284,8 +290,7 @@ def test_a_tensor_has_the_shape_the_model_has(app, file_volumes, monkeypatch, tm
     path = tmp_path / "model.safetensors"
     renamed = {"ln_f.weight": "transformer.ln_f.weight"}
     path.write_bytes(_file({renamed.get(name, name): {**info, "shape": [32, 2]} if name in renamed else info for name, info in header.items()}, body))
-    tensors = checkpoint.model_tensors
-    monkeypatch.setattr(checkpoint, "model_tensors", lambda config: {**tensors(config), "final_norm.weight": [64]})
+    monkeypatch.setattr(checkpoint, "model_tensors", lambda config: {**model_tensors(config), "final_norm.weight": [64]})
     monkeypatch.setattr(TransformerLM, "to", lambda self, device: pytest.fail("a model was built"))
     with pytest.raises(InvalidCheckpointError, match="final_norm.weight has the shape"):
         object.__new__(mi._InferenceWorker)._load_safetensors_model(str(path))
