@@ -179,7 +179,7 @@ def _index_problem(indices: list[int], count: Optional[int], unit: str) -> Optio
     return None
 
 
-def _direction_problem(patch: PatchConfig, hidden_dim: Optional[int]) -> Optional[str]:
+def _direction_problem(patch: PatchConfig, hidden_dim: Optional[int], dtype: torch.dtype) -> Optional[str]:
     if patch.intervention_type not in DIRECTION_INTERVENTIONS:
         if patch.direction is not None:
             return "only steering and direction ablation take a direction"
@@ -193,8 +193,9 @@ def _direction_problem(patch: PatchConfig, hidden_dim: Optional[int]) -> Optiona
     direction = torch.as_tensor(patch.direction, dtype=torch.float32)
     if direction.dim() != 1 or (hidden_dim is not None and direction.numel() != hidden_dim):
         return f"the direction has {direction.numel()} values, but the residual stream has {hidden_dim}"
-    if not bool(torch.isfinite(direction).all()):
-        return "the direction has values that aren't finite"
+    # In the model's precision: what is past its range is infinite once it is added
+    if not bool(torch.isfinite((patch.blend_factor * direction).to(dtype)).all()):
+        return "the direction is too large for this model, or has values that aren't finite"
     if patch.intervention_type == 'ablate_direction' and float(direction.norm()) == 0:
         return "the direction to ablate is all zeros"
     return None
@@ -208,11 +209,12 @@ def _patch_problem(
     source_tokens: Optional[int],
     max_tokens: Optional[int],
     hidden_dim: Optional[int] = None,
+    dtype: torch.dtype = torch.float32,
 ) -> Optional[str]:
     if not 0 <= patch.layer < num_layers:
         return f"the model has layers 0-{num_layers - 1}"
 
-    problem = _direction_problem(patch, hidden_dim)
+    problem = _direction_problem(patch, hidden_dim, dtype)
     if problem:
         return problem
 
@@ -252,6 +254,7 @@ def validate_patches(
     source_tokens: Optional[int] = None,
     max_tokens: Optional[int] = None,
     hidden_dim: Optional[int] = None,
+    dtype: torch.dtype = torch.float32,
 ) -> None:
     """
     Check that every patch can be applied as requested, rather than silently skipping it.
@@ -264,12 +267,13 @@ def validate_patches(
         source_tokens: Tokens in the source prompt, if known (a patch only covers those)
         max_tokens: The most tokens the patched sequence can have, if known
         hidden_dim: The model's residual stream width, if known (directions must match it)
+        dtype: The model's precision, which directions are added in
 
     Raises:
         PatchError: for the first patch that can't be applied
     """
     for number, patch in enumerate(patches, start=1):
-        problem = _patch_problem(patch, num_layers, num_heads, mlp_neurons, source_tokens, max_tokens, hidden_dim)
+        problem = _patch_problem(patch, num_layers, num_heads, mlp_neurons, source_tokens, max_tokens, hidden_dim, dtype)
         if problem:
             raise PatchError(f"Patch {number} (layer {patch.layer}, {patch.patch_type}): {problem}")
 
@@ -595,6 +599,7 @@ class PatchingEngine:
             source_tokens=len(source.tokens) if source is not None else None,
             max_tokens=target_tokens + max_new_tokens,
             hidden_dim=hidden_dim,
+            dtype=next(self._ozera_model(model_loader).parameters()).dtype,
         )
 
     def run_generation(
