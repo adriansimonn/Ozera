@@ -130,6 +130,26 @@ def hurried(worker, monkeypatch):  # noqa: F811
     return worker
 
 
+def test_no_load_starts_that_couldnt_end_in_time(worker, monkeypatch):  # noqa: F811
+    """A load can't be ended: not after a long wait for others' loads, and not a second time after one that found no room."""
+    from core.probes.budget import MODEL_LOAD_SECONDS
+
+    itself, clock, loads = worker.itself, _Clock(monkeypatch, 0), []
+
+    def load(*key):
+        loads.append(key)
+        clock.now += 15
+        raise torch.cuda.OutOfMemoryError("CUDA out of memory")
+
+    monkeypatch.setattr(itself, "_load_model", load)
+    for seconds, tries in ((MODEL_LOAD_SECONDS["l4"] - 1, 0), (MODEL_LOAD_SECONDS["l4"] + 10, 1), (MODEL_LOAD_SECONDS["l4"] + 20, 2)):
+        loads.clear()
+        with deadline.until(clock.now + seconds):
+            with pytest.raises(RunRefused, match="no room" if tries == 2 else "busy"):
+                itself._get_model("mine", 1, "v1")
+        assert len(loads) == tries
+
+
 def _while_held(lock, work):
     """What work() raises while another request holds a lock, and how long it took."""
     taken, done = threading.Event(), threading.Event()

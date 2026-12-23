@@ -332,14 +332,17 @@ class _InferenceWorker:
         load(), and once more without the cached models if the GPU is too full for it.
 
         Raises:
-            RunRefused: what other requests are running leaves no room for it
+            RunRefused: what other requests are running leaves no room for it, or no time (a load
+                can't be ended once it runs)
         """
         import torch
 
-        from core import gpu
+        from core import deadline, gpu
         from core.input_guard import RunRefused
+        from core.probes.budget import MODEL_LOAD_SECONDS
 
         for make_room in (self._forget_models, gpu.release):
+            deadline.check(MODEL_LOAD_SECONDS[self.gpu_tier])
             try:
                 return load()
             except torch.cuda.OutOfMemoryError:
