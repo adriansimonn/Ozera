@@ -5,6 +5,7 @@ Orchestrates capturing source activations, applying patches during generation,
 and comparing baseline vs patched outputs.
 """
 
+import threading
 from dataclasses import dataclass, field
 from typing import Any, Literal, Optional, Sequence, Union
 import torch
@@ -698,10 +699,13 @@ class PatchingEngine:
             return {}
 
         inputs: dict[str, torch.Tensor] = {}
+        # Only this request's own pass is recorded: others may run the same model meanwhile
+        thread = threading.get_ident()
 
         def recorder(key):
             def hook(module, args):
-                inputs[key] = args[0].detach()
+                if threading.get_ident() == thread:
+                    inputs[key] = args[0].detach()
             return hook
 
         handles = []

@@ -5,6 +5,7 @@ These hooks modify activations during forward passes, enabling
 causal intervention experiments (activation patching).
 """
 
+import threading
 from typing import Callable, Optional, Literal
 import torch
 
@@ -702,11 +703,16 @@ def create_unit_intervention_hook(
         offset: Where each forward pass starts in the sequence (see create_replacement_hook)
 
     Returns:
-        Hook function compatible with register_forward_pre_hook.
+        Hook function compatible with register_forward_pre_hook, for the calling thread's passes.
     """
     dims = torch.tensor([unit * unit_size + i for unit in units for i in range(unit_size)])
+    # A worker container serves several requests at once, each on a thread of its own: the hook
+    # only acts in the forward passes of the one that made it
+    thread = threading.get_ident()
 
     def hook(module, args):
+        if threading.get_ident() != thread:
+            return None
         x = args[0]
         source, chunk_positions = _in_chunk(source_input, positions, offset)
 
