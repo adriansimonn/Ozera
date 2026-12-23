@@ -39,18 +39,21 @@ def answers() -> bool:
     a probability that isn't a number: see core.input_guard) it can't, until the process ends.
     """
     if not torch.cuda.is_available():
-        return True
+        import modal
+
+        # A container that came up without its GPU can't use it either
+        return modal.is_local()
     try:
         return torch.ones(1, device="cuda").add_(1).item() == 2
-    except RuntimeError as e:
+    except Exception as e:
         return ran_out(e)
 
 
 def retire_if_broken() -> None:
     """
     After a request that failed: a container whose GPU is gone fails whatever it is sent, and would
-    stay up as long as it is sent something. It takes no more requests, and ends when those it has
-    are done.
+    stay up as long as it is sent something. It takes no more requests (but for one that is on its
+    way already), and ends when those it has are done.
     """
     if answers():
         return
