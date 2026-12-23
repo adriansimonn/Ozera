@@ -18,13 +18,13 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from core.transformer.checkpoint import InvalidCheckpointError, read_safetensors_header  # noqa: E402
+from core.transformer.checkpoint import InvalidCheckpointError, config_from_checkpoint, read_safetensors_header  # noqa: E402
 from core.transformer.config import TransformerConfig  # noqa: E402
 from core.transformer.model_torch import TransformerLM  # noqa: E402
 from services.model_specs import BASE_MODEL_CONFIGS, uploaded_model_fields  # noqa: E402
 from tests.test_runs import _balance, _transactions, app  # noqa: E402, F401
 
-SMALL = TransformerConfig(vocab_size=1000, d_model=64, num_layers=2, num_heads=4, d_ff=128, max_seq_len=128)
+SMALL = TransformerConfig(vocab_size=5000, d_model=64, num_layers=2, num_heads=4, d_ff=128, max_seq_len=128)
 # As a file that gives its sizes in its metadata alone has them
 SIZES = {"vocab_size": "8", "d_model": "64", "num_layers": "2", "num_heads": "1", "d_ff": "256", "max_seq_len": "64"}
 
@@ -52,6 +52,10 @@ def _saved(model: TransformerLM, metadata: dict) -> bytes:
             header[name] = {"dtype": "F32", "shape": list(tensor.shape), "data_offsets": [len(body), len(body) + len(data)]}
             body += data
     return _file(header, body)
+
+
+def _read(data: bytes) -> tuple[dict, dict]:
+    return read_safetensors_header(data, len(data))
 
 
 def _shapes(config: TransformerConfig) -> dict:
@@ -90,8 +94,8 @@ def test_a_model_training_made_is_taken_whatever_its_precision(base, positions, 
     config = TransformerConfig(50257, base.d_model, base.num_layers, base.num_heads, base.d_ff, positions)
     shapes = _shapes(config)
     # As the upload reads it: the header, in a file of that many values
-    header = _file({"__metadata__": _metadata(config), **{name: _tensor(shape) for name, shape in shapes.items()}}, b"")
-    fields = uploaded_model_fields(*read_safetensors_header(header), _values(shapes) * bytes_a_value)
+    header = _file({"__metadata__": _metadata(config), **{name: _tensor(shape) for name, shape in shapes.items()}})
+    fields = uploaded_model_fields(*_read(header), _values(shapes) * bytes_a_value)
     assert fields.pop("num_parameters") == pytest.approx(_values(shapes), rel=0.001)
     assert fields == {
         "num_layers": base.num_layers, "num_heads": base.num_heads, "hidden_dim": base.d_model, "vocab_size": 50257, "max_seq_len": positions,
@@ -109,7 +113,7 @@ def test_other_models_names_are_read_as_before():
         llama.update({f"model.layers.{i}.mlp.{part}_proj.weight": [1536, 576] for part in ("up", "gate", "down")})
     for shapes, expected in ((gpt2, (12, 6, 768, 50257, 256)), (llama, (30, 9, 576, 49152, 256))):
         header = _file({"__metadata__": {"format": "pt"}, **{name: _tensor(shape) for name, shape in shapes.items()}})
-        fields = uploaded_model_fields(*read_safetensors_header(header), _values(shapes) * 2)
+        fields = uploaded_model_fields(*_read(header), _values(shapes) * 2)
         assert tuple(fields[name] for name in ("num_layers", "num_heads", "hidden_dim", "vocab_size", "max_seq_len")) == expected
 
 
@@ -126,7 +130,7 @@ def test_an_uploaded_model_is_stored_and_listed(app, file_volumes):  # noqa: F81
     assert file_volumes.models.files == {get_uploaded_model_path(user, "uploaded"): data}
     assert [float(t.amount_usd) for t in _transactions(app, user)] == [-0.01]
     assert app.client.get("/models/uploaded").json() == {
-        "name": "uploaded", "parameters": response.json()["num_parameters"], "layers": 2, "heads": 4, "hidden_dim": 64, "vocab_size": 1000,
+        "name": "uploaded", "parameters": response.json()["num_parameters"], "layers": 2, "heads": 4, "hidden_dim": 64, "vocab_size": 5000,
     }
     layers = app.client.get("/patching/models/uploaded/layers").json()
     assert (layers["num_layers"], layers["num_heads"]) == (2, 4) and "post_ff" in layers["patch_types"]
@@ -153,7 +157,11 @@ def test_the_worker_builds_the_model_that_was_saved(monkeypatch, tmp_path):
 # Files whose sizes aren't taken
 
 REFUSED = {
-    "a list in a shape": ({"w": _tensor([["a"], 3])}, "list of sizes"),
+    "a list in a shape": ({"w": _tensor([[3]])}, "list of sizes"),
+    "no shape": ({"w": {"dtype": "F32", "data_offsets": [0, 1024]}}, "list of sizes"),
+    "no place in the file": ({"w": {"dtype": "F32", "shape": [256]}}, "place in the file"),
+    "a file cut short": ({"__metadata__": SIZES, "w": {**_tensor([257]), "data_offsets": [0, 1028]}}, "cut short"),
+    "more than its tensors": ({"__metadata__": SIZES, "w": {**_tensor([255]), "data_offsets": [0, 1020]}}, "cut short, or longer"),
     "a text in a shape": ({"token_embedding.weight": _tensor([1000, "64"])}, "list of sizes"),
     "a fraction in a shape": ({"token_embedding.weight": _tensor([1000, 64.5])}, "list of sizes"),
     "true in a shape": ({"w": _tensor([True, 3])}, "list of sizes"),
@@ -169,6 +177,9 @@ REFUSED = {
     "fewer than no layers": ({"__metadata__": {**SIZES, "num_layers": "-1"}, "w": _tensor([256])}, "num_layers has to be from 1 to 64"),
     "fewer than no heads": ({"__metadata__": {**SIZES, "num_heads": "-1"}, "w": _tensor([256])}, "num_heads has to be from 1 to 64"),
     "too long a context window": ({"__metadata__": {**SIZES, "max_seq_len": "4097"}, "w": _tensor([256])}, "max_seq_len has to be from 1 to 4,096"),
+    "too many words": ({"__metadata__": {**SIZES, "vocab_size": "300001"}, "w": _tensor([256])}, "vocab_size has to be from 1 to 300,000"),
+    "too wide": ({"__metadata__": {**SIZES, "d_model": "8193"}, "w": _tensor([256])}, "d_model has to be from 1 to 8,192"),
+    "too many neurons": ({"__metadata__": {**SIZES, "d_ff": "65537"}, "w": _tensor([256])}, "d_ff has to be from 1 to 65,536"),
     "a model larger than its file": ({"__metadata__": SIZES, "w": _tensor([256])}, "too small"),
     "no sizes at all": ({"w": _tensor([256])}, "too small"),
 }
@@ -195,32 +206,59 @@ def test_a_header_takes_a_megabyte_at_most():
     metadata = {**SIZES, "note": ""}
     header = {"__metadata__": metadata, "w": _tensor([256])}
     metadata["note"] = "x" * (1024 * 1024 - len(json.dumps(header)))
-    assert read_safetensors_header(_file(header))[1] == {"w": [256]}
+    assert _read(_file(header))[1] == {"w": [256]}
     metadata["note"] += "x"
     with pytest.raises(InvalidCheckpointError, match="header size"):
-        read_safetensors_header(_file(header))
+        _read(_file(header))
 
 
-def test_a_context_window_too_long_for_the_model_is_refused():
-    def fields(file_bytes: int = 500_000_000, **sizes) -> dict:
-        return uploaded_model_fields({**SIZES, "vocab_size": "50257", **{name: str(size) for name, size in sizes.items()}}, {}, file_bytes)
+def _sized(file_bytes: int = 500_000_000, **sizes) -> dict:
+    """The row of a model of these sizes (else SIZES's, with GPT-2's vocabulary), in a file with room for it."""
+    return uploaded_model_fields({**SIZES, "vocab_size": "50257", **{name: str(size) for name, size in sizes.items()}}, {}, file_bytes)
 
-    # Each size is one Ozera runs, and the file has room for the values
-    assert fields(num_layers=64, num_heads=64, max_seq_len=128)["num_layers"] == 64
-    assert fields(num_layers=4, num_heads=4, max_seq_len=4096)["max_seq_len"] == 4096
-    assert fields(num_layers=8, num_heads=8, d_model=512, d_ff=2048, max_seq_len=2048)["max_seq_len"] == 2048
-    for sizes in ({"num_layers": 64, "num_heads": 64}, {"num_layers": 64, "d_ff": 65_536, "d_model": 16}, {"vocab_size": 300_000}):
-        with pytest.raises(InvalidCheckpointError, match="max_seq_len"):
-            fields(**sizes, max_seq_len=4096)
+
+def test_a_context_window_is_as_long_as_the_models_other_sizes_let_it():
+    for width, layers, longest in ((192, 6, 3161), (512, 8, 2395)):
+        # nano's and mini's shapes, with a longer window than training gives them
+        shape = {"d_model": width, "num_layers": layers, "num_heads": layers, "d_ff": 4 * width}
+        assert _sized(**shape, max_seq_len=longest)["max_seq_len"] == longest
+        with pytest.raises(InvalidCheckpointError, match=f"max_seq_len has to be {longest:,} at most"):
+            _sized(**shape, max_seq_len=longest + 1)
+    assert _sized(max_seq_len=4096)["max_seq_len"] == 4096
+
+
+def test_a_model_has_parameters_for_the_layers_heads_and_neurons_it_names():
+    from core.probes.budget import MAX_SEQUENCE_TOKENS
+    from core.transformer.checkpoint import LONGEST_TEXT
+
+    assert LONGEST_TEXT == MAX_SEQUENCE_TOKENS
+    # The largest numbers of layers and heads, in a model with the parameters for them; then in others
+    assert _sized(num_layers=64, num_heads=64, d_model=640, d_ff=2560, max_seq_len=128)["num_layers"] == 64
+    assert _sized(num_layers=12, num_heads=12, d_model=768, d_ff=3072, max_seq_len=1024)["num_heads"] == 12
+    for sizes in ({"num_layers": 64, "num_heads": 64, "max_seq_len": 128}, {"num_layers": 64, "d_ff": 32_768}, {"num_layers": 7, "num_heads": 64, "max_seq_len": 1024}):
+        with pytest.raises(InvalidCheckpointError, match=r"too many layers, heads or neurons for a model of [\d,]+ parameters"):
+            _sized(**sizes)
 
 
 def test_layer_numbers_in_names_are_read_or_passed_over():
     def layers(*names) -> int:
-        return uploaded_model_fields(SIZES, {name: [1] for name in names}, 10_000_000)["num_layers"]
+        return uploaded_model_fields({**SIZES, "vocab_size": "50257"}, {name: [1] for name in names}, 10_000_000)["num_layers"]
 
     assert layers("blocks.0.w", "blocks.3.w") == 4 and layers("h.11.w") == 12 and layers("layer_6.w") == 7
     # Not numbers of a layer: the metadata's count stands
     assert layers("blocks.².w") == layers("blocks.w") == layers("x.²") == layers("x." + "9" * 5000) == layers("layer_²") == 2
+
+
+def test_a_files_order_of_tensors_doesnt_matter():
+    # The library gives the worker its tensors in the order of their places, the header may list them in another
+    tables = {"b.wte.weight": [5000, 64], "a.wte.weight": [50257, 64]}
+    first, second = ({name: tables[name] for name in names} for names in (sorted(tables), sorted(tables, reverse=True)))
+    assert uploaded_model_fields(SIZES, first, 10_000_000) == uploaded_model_fields(SIZES, second, 10_000_000)
+
+
+def test_a_dropout_rate_that_is_no_rate_is_none():
+    for given, taken in (("0.1", 0.1), ("0", 0.0), ("nan", 0.0), ("-1", 0.0), ("2", 0.0), ("many", 0.0)):
+        assert config_from_checkpoint({**_metadata(SMALL), "dropout_rate": given}, {}, 10_000_000).dropout_rate == taken
 
 
 def test_the_row_holds_the_values_the_model_has(app, file_volumes):  # noqa: F811
@@ -238,6 +276,7 @@ def test_the_row_holds_the_values_the_model_has(app, file_volumes):  # noqa: F81
 def test_the_worker_refuses_such_a_file_before_it_builds_a_model(monkeypatch, tmp_path):
     pytest.importorskip("safetensors")
     import services.modal_inference as mi
+    from inference.model_loader import ModelLoader
 
     def build(config):
         raise AssertionError(f"built a model of {config}")
@@ -247,8 +286,9 @@ def test_the_worker_refuses_such_a_file_before_it_builds_a_model(monkeypatch, tm
     path = tmp_path / "model.safetensors"
     for sizes in ({"num_layers": "65"}, {"num_layers": "-1"}, {"max_seq_len": "4097"}, {}):
         path.write_bytes(_file({"__metadata__": {**SIZES, **sizes}, "w": _tensor([256])}))
-        with pytest.raises(InvalidCheckpointError):
-            worker._load_safetensors_model(str(path))
+        for load in (worker._load_safetensors_model, ModelLoader()._load_config_for_safetensors):
+            with pytest.raises(InvalidCheckpointError):
+                load(str(path))
 
 
 def test_a_row_from_before_costs_nothing_to_list_or_sign(app, blobs, monkeypatch):  # noqa: F811

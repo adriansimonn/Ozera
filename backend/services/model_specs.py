@@ -104,7 +104,8 @@ async def _fill_uploaded_model_specs(db: Session, model: UploadedModel) -> None:
     from services.modal_volumes import read_model_header_from_volume
 
     try:
-        metadata, shapes = read_safetensors_header(await read_model_header_from_volume(model.user_id, model.name))
+        header = await read_model_header_from_volume(model.user_id, model.name)
+        metadata, shapes = read_safetensors_header(header, model.file_size_bytes)
         fields = uploaded_model_fields(metadata, shapes, model.file_size_bytes)
     except (FileNotFoundError, InvalidCheckpointError) as e:
         logger.warning("Can't read the specs of uploaded model %r of user %s: %s", model.name, model.user_id, e)

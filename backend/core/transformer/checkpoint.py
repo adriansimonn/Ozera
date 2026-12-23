@@ -20,6 +20,11 @@ MAX_HEADER_BYTES = 1024 * 1024
 MAX_SIZES = {"vocab_size": 300_000, "d_model": 8192, "num_layers": 64, "num_heads": 64, "d_ff": 65_536, "max_seq_len": 4096}
 # Values a pass over a model's whole context window may compute: 2 GB as float32 (mini's, at 1,024 positions: 0.6 GB)
 MAX_PASS_VALUES = 2**29
+# Parameters a model has at least for each value its layers compute for one token of a text (nano 290, mini 600). The
+# labs price and limit a run by the parameters alone, and with fewer the values would take most of the GPU's time.
+PARAMETERS_PER_VALUE = 200
+# The longest text the labs read (core/probes/budget.py), in tokens
+LONGEST_TEXT = 1024
 
 # Used when neither the metadata nor the tensor shapes give a value (nano-like)
 DEFAULT_VOCAB_SIZE = 50257
@@ -40,15 +45,22 @@ def safetensors_header_end(data: bytes) -> Optional[int]:
     return HEADER_SIZE_BYTES + struct.unpack("<Q", data[:HEADER_SIZE_BYTES])[0]
 
 
-def read_safetensors_header(data: bytes) -> tuple[dict[str, str], dict[str, list[int]]]:
+def _are_sizes(values, most: int) -> bool:
+    """Whether a value from a header is a list of whole numbers from 0 to below most."""
+    return isinstance(values, list) and all(type(value) is int and 0 <= value < most for value in values)
+
+
+def read_safetensors_header(data: bytes, file_bytes: int) -> tuple[dict[str, str], dict[str, list[int]]]:
     """
     Metadata and tensor shapes from a safetensors file.
 
     Args:
         data: The file, or at least its start up to the end of the header
+        file_bytes: The file's size
 
     Raises:
-        InvalidCheckpointError: data doesn't start with a complete, valid header
+        InvalidCheckpointError: data doesn't start with a complete, valid header, or the file
+            isn't as long as its header says (the library reads neither)
     """
     end = safetensors_header_end(data)
     if end is None or end - HEADER_SIZE_BYTES > MAX_HEADER_BYTES or end > len(data):
@@ -65,14 +77,17 @@ def read_safetensors_header(data: bytes) -> tuple[dict[str, str], dict[str, list
     metadata = header.pop("__metadata__", None) or {}
     if not isinstance(metadata, dict) or not all(isinstance(value, str) for value in metadata.values()):
         raise InvalidCheckpointError("unreadable safetensors metadata")
-    shapes = {
-        key: info["shape"]
-        for key, info in header.items()
-        if isinstance(info, dict) and isinstance(info.get("shape"), list)
-    }
-    for shape in shapes.values():
-        if len(shape) > 8 or not all(type(size) is int and 0 <= size < 2**31 for size in shape):
+    shapes, last = {}, 0
+    for key, info in header.items():
+        info = info if isinstance(info, dict) else {}
+        shape, offsets = info.get("shape"), info.get("data_offsets")
+        if not _are_sizes(shape, 2**31) or len(shape) > 8:
             raise InvalidCheckpointError("a tensor's shape isn't a list of sizes")
+        if not _are_sizes(offsets, 2**63) or len(offsets) != 2:
+            raise InvalidCheckpointError("a tensor's place in the file isn't given")
+        shapes[key], last = shape, max(last, offsets[1])
+    if end + last != file_bytes:
+        raise InvalidCheckpointError("the file is cut short, or longer than the tensors in it")
     return metadata, shapes
 
 
@@ -126,12 +141,13 @@ def config_from_checkpoint(
         return shapes.get(key)
 
     # Token embedding [vocab_size, d_model]: Ozera's names (the output projection shares its
-    # weights, and safetensors keeps one name for them), else other models' names
+    # weights, and safetensors keeps one name for them), else other models' names (the first
+    # by name: a file's header lists its tensors in another order than the library)
     embedding = shape("token_embedding.weight") or shape("lm_head.weight")
     if embedding is None:
         embedding = next(
             (
-                s for key, s in shapes.items()
+                s for key, s in sorted(shapes.items())
                 if len(s) == 2 and (("embed" in key.lower() and "token" in key.lower()) or "wte" in key.lower())
             ),
             None,
@@ -179,8 +195,17 @@ def config_from_checkpoint(
     # Every value takes at least a byte of the file
     if config.count_parameters() > file_bytes:
         raise InvalidCheckpointError("the file is too small for the model it describes")
-    # Logits, and each layer's attention weights, neurons and residual stream
-    per_layer = config.num_heads * config.max_seq_len + config.d_ff + config.d_model
-    if config.max_seq_len * (config.vocab_size + config.num_layers * per_layer) > MAX_PASS_VALUES:
-        raise InvalidCheckpointError(f"max_seq_len ({config.max_seq_len:,}) is too long for the model's other sizes")
+
+    def per_token(tokens: int) -> int:
+        """Values the layers compute for one of this many tokens: attention weights, neurons and the residual stream."""
+        return config.num_layers * (config.num_heads * tokens + config.d_ff + config.d_model)
+
+    def per_pass(tokens: int) -> int:
+        return tokens * (config.vocab_size + per_token(tokens))
+
+    if per_pass(config.max_seq_len) > MAX_PASS_VALUES:
+        longest = next(tokens for tokens in range(config.max_seq_len, 0, -1) if per_pass(tokens) <= MAX_PASS_VALUES)
+        raise InvalidCheckpointError(f"max_seq_len has to be {longest:,} at most for a model of its other sizes")
+    if PARAMETERS_PER_VALUE * per_token(min(config.max_seq_len, LONGEST_TEXT)) > config.count_parameters():
+        raise InvalidCheckpointError(f"too many layers, heads or neurons for a model of {config.count_parameters():,} parameters")
     return config
