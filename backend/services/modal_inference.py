@@ -6,6 +6,8 @@ Supports both Ozera custom models and open-source models (SmolLM, Gemma, Qwen).
 Separate from the training app to allow independent scaling and deployment.
 """
 
+import functools
+import inspect
 import os
 import threading
 import time
@@ -168,6 +170,35 @@ def _stream_open_source(run: Callable, tokenizer, skip_special_tokens: bool) -> 
     yield outcome["result"]
 
 
+def _method(method: Callable):
+    """
+    @modal.method(), with what every request of a worker needs around it: when one fails, a look at
+    whether the container's GPU still answers (see core.gpu).
+    """
+    def failed():
+        from core import gpu
+
+        gpu.retire_if_broken()
+
+    if inspect.isgeneratorfunction(method):
+        @functools.wraps(method)
+        def run(self, *args, **kwargs):
+            try:
+                yield from method(self, *args, **kwargs)
+            except Exception:
+                failed()
+                raise
+    else:
+        @functools.wraps(method)
+        def run(self, *args, **kwargs):
+            try:
+                return method(self, *args, **kwargs)
+            except Exception:
+                failed()
+                raise
+    return modal.method()(run)
+
+
 class _InferenceWorker:
     """
     Shared implementation of the GPU inference workers defined below.
@@ -214,6 +245,7 @@ class _InferenceWorker:
 
     def _load_open_source_model(self, model_id: str):
         """Load an open-source model loader into the cache (caller holds _load_lock)."""
+        from core.input_guard import check_model_input
         from core.open_source import OPEN_SOURCE_MODELS, get_loader_for_model
 
         if model_id not in OPEN_SOURCE_MODELS:
@@ -226,6 +258,7 @@ class _InferenceWorker:
 
         loader = get_loader_for_model(model_id)
         loader.load(cache_dir)
+        check_model_input(loader.model.get_input_embeddings(), config.display_name)
 
         self._os_loaders[model_id] = loader
         print(f"Open-source model '{model_id}' loaded ({config.parameters:,} params)")
@@ -245,7 +278,6 @@ class _InferenceWorker:
             # Return None for model/config - caller should use _get_open_source_loader
             raise ValueError(f"Use _get_open_source_loader for open-source model: {model_id}")
 
-        from core.input_guard import check_model_input
         key = (model_id, owner_id, version)
         if key in self._models:
             return self._models[key]
@@ -258,7 +290,6 @@ class _InferenceWorker:
     def _load_model(self, model_id: str, owner_id: Optional[int], version: Optional[str]):
         """Load an Ozera model into the cache (caller holds _load_lock)."""
         import torch
-        check_model_input(loader.model.get_input_embeddings(), config.display_name)
 
         # Determine checkpoint path
         if owner_id is None:
@@ -273,6 +304,7 @@ class _InferenceWorker:
 
         print(f"Loading model '{model_id}' from {checkpoint_path}")
 
+        from core.input_guard import check_model_input
         from core.transformer.model_torch import TransformerLM
 
         if checkpoint_path.endswith(".safetensors"):
@@ -286,6 +318,7 @@ class _InferenceWorker:
             model.load_state_dict(checkpoint["model_state_dict"])
 
         model.eval()
+        check_model_input(model.token_embedding, model_id, config.max_seq_len)
 
         # Drop older versions of the same model; requests still using one keep their reference
         for key in [k for k in self._models if k[:2] == (model_id, owner_id)]:
@@ -304,7 +337,6 @@ class _InferenceWorker:
         from core.transformer.checkpoint import check_tensors, config_from_checkpoint, model_tensors
 
         state_dict = load_file(checkpoint_path)
-        from core.input_guard import check_model_input
         with safe_open(checkpoint_path, framework="pt") as f:
             metadata = f.metadata() or {}
 
@@ -318,7 +350,6 @@ class _InferenceWorker:
         check_tensors({key: list(t.shape) for key, t in mapped_state_dict.items()}, tensors)
 
         # Create model and load state dict
-        check_model_input(model.token_embedding, model_id, config.max_seq_len)
         model = TransformerLM(config).to("cuda")
         model.load_state_dict(mapped_state_dict, strict=False)
 
@@ -477,7 +508,7 @@ class _InferenceWorker:
 
         return token_list[:-1] if finish_reason == FINISH_EOS else token_list
 
-    @modal.method()
+    @_method
     def generate_stream(
         self,
         model_id: str,
@@ -613,7 +644,7 @@ class _InferenceWorker:
         finally:
             should_stop.close()
 
-    @modal.method()
+    @_method
     def generate_with_activations(
         self,
         model_id: str,
@@ -642,7 +673,7 @@ class _InferenceWorker:
                 return item
         raise RuntimeError("Generation ended without a result")
 
-    @modal.method()
+    @_method
     def generate_with_activations_stream(
         self,
         model_id: str,
@@ -920,7 +951,7 @@ class _InferenceWorker:
             "seq_len": seq_len,
         }
 
-    @modal.method()
+    @_method
     def list_models(self) -> list:
         """
         List the shared models this worker serves (base and open-source).
@@ -954,7 +985,7 @@ class _InferenceWorker:
 
         return available
 
-    @modal.method()
+    @_method
     def run_patching_experiment(
         self,
         model_id: str,
@@ -1081,7 +1112,7 @@ class _InferenceWorker:
         model, config = self._get_model(model_id, owner_id, version)
         return OzeraTarget(model, config, self._tokenizer)
 
-    @modal.method()
+    @_method
     def train_probes(
         self,
         model_id: str,
@@ -1143,7 +1174,7 @@ class _InferenceWorker:
         result["total_tokens"] = total_tokens
         return result
 
-    @modal.method()
+    @_method
     def score_probe(
         self,
         model_id: str,
@@ -1172,7 +1203,7 @@ class _InferenceWorker:
             encoded = encode_texts(target, texts, chat_template, read_span)
             return score_texts(target, encoded, layer, weights, bias, pooling)
 
-    @modal.method()
+    @_method
     def steer_probe(
         self,
         model_id: str,
@@ -1214,7 +1245,7 @@ class _InferenceWorker:
                 max_tokens=max_tokens, temperature=temperature, seed=seed, controls=controls,
             )
 
-    @modal.method()
+    @_method
     def ablate_probe(
         self,
         model_id: str,
@@ -1291,7 +1322,7 @@ class _InferenceWorker:
         return result
 
 
-    @modal.method()
+    @_method
     def generalize_probes(
         self,
         model_id: str,
@@ -1401,7 +1432,7 @@ class _InferenceWorker:
         self._probe_sae = (directory, model, metadata)
         return model, metadata
 
-    @modal.method()
+    @_method
     def sae_probe(
         self,
         model_id: str,
@@ -1470,7 +1501,7 @@ class _InferenceWorker:
         result["total_tokens"] = total_tokens
         return result
 
-    @modal.method()
+    @_method
     def concept_geometry(
         self,
         model_id: str,
@@ -1536,7 +1567,7 @@ class _InferenceWorker:
         )
         return result
 
-    @modal.method()
+    @_method
     def steer_manifold(
         self,
         model_id: str,
@@ -1602,7 +1633,7 @@ class _InferenceWorker:
         )
         return result
 
-    @modal.method()
+    @_method
     def sae_geometry(
         self,
         model_id: str,
@@ -1668,7 +1699,7 @@ class _InferenceWorker:
         result.update(num_layers=len(target.layers), hidden_dim=target.hidden_dim, total_tokens=total_tokens)
         return result
 
-    @modal.method()
+    @_method
     def feature_activations(
         self,
         model_id: str,
@@ -1735,7 +1766,7 @@ class _InferenceWorker:
             }
         return out
 
-    @modal.method()
+    @_method
     def attribution_sweep(
         self,
         model_id: str,
@@ -1775,7 +1806,7 @@ class _InferenceWorker:
         result["hidden_dim"] = target.hidden_dim
         return self._attribution_result(result)
 
-    @modal.method()
+    @_method
     def attribution_verify(
         self,
         model_id: str,
@@ -1811,7 +1842,7 @@ class _InferenceWorker:
         result.update(num_layers=len(target.layers), num_heads=target.num_heads)
         return result
 
-    @modal.method()
+    @_method
     def attribution_ablate(
         self,
         model_id: str,
@@ -1885,7 +1916,7 @@ class _InferenceWorker:
             self._gpu_room(OPEN_SOURCE_MODELS[other_id].parameters * 2 * 1.15, "the second model")
         return base, self._probe_target(other_id, owner_id, version)
 
-    @modal.method()
+    @_method
     def diff_layers(
         self,
         base_id: str,
@@ -1927,7 +1958,7 @@ class _InferenceWorker:
                 result = diff.layers(base, other, self.gpu_tier, (base_id, other_id), texts, chat_template)
         return self._serialize_value(result)
 
-    @modal.method()
+    @_method
     def diff_directions(
         self,
         base_id: str,
@@ -1962,7 +1993,7 @@ class _InferenceWorker:
             with base.lock(), other.lock():
                 return diff.directions(base, other, self.gpu_tier, (base_id, other_id), texts, layer, chat_template, seed)
 
-    @modal.method()
+    @_method
     def diff_patch(
         self,
         base_id: str,

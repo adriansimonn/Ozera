@@ -170,7 +170,10 @@ class _CircuitWorker:
         except Exception as e:
             import traceback
 
+            from core import gpu
+
             traceback.print_exc()
+            gpu.retire_if_broken()
             message = str(e) if e.__class__.__name__ == "CircuitInputError" else "The graph couldn't be built"
             return {"status": "failed", "seconds": time.time() - started, "error": message, "summary": None}
         finally:
@@ -202,6 +205,9 @@ class _CircuitWorker:
                 result = intervene(model, token_ids, target_id, [tuple(node) for node in nodes], scale, control_sets, seed)
         except Exception as e:
             if e.__class__.__name__ != "CircuitInputError":
+                from core import gpu
+
+                gpu.retire_if_broken()
                 raise
             return {"error": str(e), "seconds": time.time() - started}
         result["seconds"] = time.time() - started

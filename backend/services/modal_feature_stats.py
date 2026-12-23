@@ -171,8 +171,11 @@ def _run(
     except Exception as e:
         import traceback
 
+        from core import gpu
+
         traceback.print_exc()
-        message = str(e) if e.__class__.__name__ in ("GeometryInputError", "ProbeInputError") else "The atlas job failed"
+        gpu.retire_if_broken()
+        message = str(e) if e.__class__.__name__ in ("GeometryInputError", "ProbeInputError", "RunRefused") else "The atlas job failed"
         return {"status": "failed", "seconds": time.time() - started, "error": message, "meta": None}
     finally:
         progress("Done", 1.0)

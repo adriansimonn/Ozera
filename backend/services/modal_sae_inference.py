@@ -15,10 +15,11 @@ Usage:
 
 import os
 import hmac
+import sys
 from pathlib import Path
 from typing import Optional
 import modal
-from fastapi import FastAPI, Query, Request
+from fastapi import Depends, FastAPI, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
@@ -26,8 +27,23 @@ from pydantic import BaseModel
 # Modal app definition
 app = modal.App("ozera-sae-inference")
 
+
+def _look_at_the_gpu():
+    """After each request that used it: a container whose GPU no longer answers takes no more of them."""
+    try:
+        yield
+    finally:
+        torch = sys.modules.get("torch")
+        if torch is not None and torch.cuda.is_initialized():
+            if "/app/backend" not in sys.path:
+                sys.path.insert(0, "/app/backend")
+            from core import gpu
+
+            gpu.retire_if_broken()
+
+
 # FastAPI app for HTTP endpoints
-web_app = FastAPI(title="Ozera SAE Inference API", docs_url="/docs")
+web_app = FastAPI(title="Ozera SAE Inference API", docs_url="/docs", dependencies=[Depends(_look_at_the_gpu)])
 
 # Add CORS middleware to allow frontend requests
 web_app.add_middleware(
@@ -122,6 +138,11 @@ def _weights_bytes(value) -> int:
     return total
 
 
+def _tokens_read(model, most: int = 256) -> int:
+    """How many of a text's tokens a HuggingFace model reads here: no more than it has positions for."""
+    return min(most, getattr(model.config, "max_position_embeddings", None) or most)
+
+
 class _ModelCache:
     """
     Loaded models by key, bounded by the memory their weights take.
@@ -138,11 +159,6 @@ class _ModelCache:
 
         self._max_bytes = max_bytes
         self._entries = OrderedDict()  # key -> (value, bytes), least recently used first
-def _tokens_read(model, most: int = 256) -> int:
-    """How many of a text's tokens a HuggingFace model reads here: no more than it has positions for."""
-    return min(most, getattr(model.config, "max_position_embeddings", None) or most)
-
-
 
     def get(self, key: str, load):
         """The cached value for key, loading it with load() if it isn't cached."""
@@ -282,6 +298,9 @@ class SAEInferenceService:
         def load():
             from transformers import AutoModelForCausalLM, AutoTokenizer
             import torch
+            sys.path.insert(0, "/app/backend")
+
+            from core.input_guard import check_model_input
 
             hf_token = os.environ.get("HF_TOKEN")
             tokenizer = AutoTokenizer.from_pretrained(model_name, token=hf_token)
@@ -294,13 +313,11 @@ class SAEInferenceService:
                 token=hf_token,
             )
             model.eval()
+            check_model_input(model.get_input_embeddings(), model_name)
             return model, tokenizer
 
         return self._models.get(f"hf_{model_name}_{device}", load)
 
-            sys.path.insert(0, "/app/backend")
-
-            from core.input_guard import check_model_input
     def get_hf_activations(self, model, input_ids, hookpoint: str, metadata: dict):
         """
         Capture activations from a HuggingFace model at the specified hookpoint.
@@ -313,7 +330,6 @@ class SAEInferenceService:
         # Resolve the module path for the forward hook
         module_path = self._resolve_hookpoint(model, hookpoint, metadata)
         target_module = model
-            check_model_input(model.get_input_embeddings(), model_name)
         for attr in module_path.split("."):
             target_module = getattr(target_module, attr)
 
