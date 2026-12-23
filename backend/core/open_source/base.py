@@ -28,7 +28,7 @@ from .registry import OPEN_SOURCE_MODELS, OpenSourceModelConfig
 ATTENTION_BYTES = 10
 MASK_BYTES = 6
 # The logit lens and the table of top tokens, made a few rows at a time
-READOUT_BYTES = 0.5e9
+READOUT_BYTES = 0.25e9
 ROOM_MARGIN = 1.05
 # How long what was free after the other models had gone counts as the most there is
 ROOM_SECONDS = 60

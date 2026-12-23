@@ -17,7 +17,7 @@ LENS_TOP_K = 5
 
 # Logits held at once while reading a row ([positions, vocab], float32, and its softmax)
 CHUNK_VALUES = 24_000_000
-# And while a table of top tokens is built, where breaking ties takes 36 bytes a value for a moment
+# And while a table of top tokens is built, or ties are broken, which takes 36 bytes a value for a moment
 TABLE_CHUNK_VALUES = 2_000_000
 
 
@@ -41,7 +41,7 @@ def top_tokens(logits: torch.Tensor, k: int) -> torch.Tensor:
     # Rows with a tie among their top k, or between the k-th token and the next, a few at a time:
     # what breaks their ties takes several times the memory of their logits
     tied = (values[:, :-1] == values[:, 1:]).any(dim=-1).nonzero()[:, 0]
-    for rows in tied.split(max(1, CHUNK_VALUES // vocab)) if len(tied) else ():
+    for rows in tied.split(max(1, TABLE_CHUNK_VALUES // vocab)) if len(tied) else ():
         # Their logits as integers in the same order, so the token ID can break ties exactly
         bits = logits[rows].contiguous().view(torch.int32).long()
         order = torch.where(bits >= 0, bits, -(2 ** 31) - bits)
