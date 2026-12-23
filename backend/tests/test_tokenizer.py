@@ -297,7 +297,7 @@ def test_the_site_answers_while_a_generation_waits_for_a_connection(app, tmp_pat
     from models.database import Base, CreditBalance, User
     from services import tokenization
 
-    engine = create_engine(f"sqlite:///{tmp_path}/one.db", pool_size=1, max_overflow=0, pool_timeout=3)
+    engine = create_engine(os.getenv("RUNS_TEST_DATABASE_URL") or f"sqlite:///{tmp_path}/one.db", pool_size=1, max_overflow=0, pool_timeout=3)
     Base.metadata.create_all(engine)
     Session = sessionmaker(bind=engine, autoflush=False)
     app.monkeypatch.setattr(database, "SessionLocal", Session)
@@ -308,6 +308,7 @@ def test_the_site_answers_while_a_generation_waits_for_a_connection(app, tmp_pat
             db.add(user)
             db.flush()
             db.add(CreditBalance(user_id=user.id, balance_usd=10, reserved_usd=0))
+        first = db.query(User.id).filter(User.supabase_user_id == "login-1").scalar()
         db.commit()
     signing_in, go, find = threading.Event(), threading.Event(), auth_middleware._get_or_create_user
 
@@ -341,7 +342,7 @@ def test_the_site_answers_while_a_generation_waits_for_a_connection(app, tmp_pat
 
     async def tool():
         with Session() as db:
-            await main.generate_with_activations_for(db, db.get(User, 1), main.GenerateRequest(**request))
+            await main.generate_with_activations_for(db, db.get(User, first), main.GenerateRequest(**request))
 
     async def run():
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://test", timeout=30) as client:
