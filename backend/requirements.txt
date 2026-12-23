@@ -30,10 +30,11 @@ tqdm~=4.65.0  # Progress bars for training
 
 # Phase 2+ Dependencies
 # API framework
-fastapi==0.128.0
+fastapi==0.168.4
+starlette==1.11.2
 uvicorn[standard]==0.40.0
 pydantic==2.12.5
-python-multipart==0.0.21
+python-multipart==0.0.37
 httpx==0.28.1
 
 # Database
@@ -53,7 +54,7 @@ python-dotenv==1.2.1
 
 # Authentication & Security
 python-jose[cryptography]==3.5.0  # JWT verification (Supabase tokens)
-slowapi==0.1.9  # Rate limiting
+slowapi==0.1.10  # Rate limiting
 
 # Payments
 stripe==14.2.0  # Stripe payment processing

@@ -10,6 +10,7 @@ On SQLite by default; with RUNS_TEST_DATABASE_URL set, on that scratch Postgres 
 """
 
 import asyncio
+import gc
 import json
 import os
 import re
@@ -164,7 +165,10 @@ def labs(app, sae_volume):
         circuits.fail_spawn = True
 
     app.volume, app.circuits, app.sae, app.down = sae_volume, circuits, sae, down
-    return app
+    yield app
+    # The classes above hold the worker and its models (200 MB) in reference cycles, which only the
+    # collector frees: without this the models of several tests are in memory at once
+    gc.collect()
 
 
 def _post(app, path: str, body: dict, status: int = 200) -> dict:
