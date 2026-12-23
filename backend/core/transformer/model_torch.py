@@ -169,8 +169,9 @@ def load_checkpoint(path: str, device: str) -> dict:
     A pickle can name anything to be called as it is read. These hold tensors, plain values and
     their TransformerConfig: nothing else is read from one.
     """
-    with torch.serialization.safe_globals([TransformerConfig]):
-        return torch.load(path, map_location=device, weights_only=True)
+    # (for the whole process: allowed for one load at a time, it would be gone for another that is under way)
+    torch.serialization.add_safe_globals([TransformerConfig])
+    return torch.load(path, map_location=device, weights_only=True)
 
 
 class TransformerLM(nn.Module):
