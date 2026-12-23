@@ -1013,10 +1013,11 @@ def compare_layers(request: CompareLayersRequest) -> dict:
             except Exception:
                 pass
 
-        # Single forward pass captures all layers
+        # Single forward pass captures all layers (none of them can be read on a model built differently)
         try:
             with torch.no_grad():
-                hf_model(input_ids)
+                if handles:
+                    hf_model(input_ids)
         finally:
             for handle in handles:
                 handle.remove()
