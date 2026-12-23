@@ -172,8 +172,8 @@ def _while_held(lock, work):
         thread.join()
 
 
-def test_nobody_waits_for_others_past_their_time(hurried, small_open_model):  # noqa: F811
-    """For the one lab run at a time, for a model that is loading, and for an open-weight model that others use."""
+def test_nobody_waits_for_others_past_their_time(hurried):
+    """For the one lab run at a time, and for a model that is loading."""
     itself = hurried.itself
     itself._get_model("mine", 1, "v1")
     for lock, name, model in (
@@ -181,7 +181,11 @@ def test_nobody_waits_for_others_past_their_time(hurried, small_open_model):  # 
     ):
         _, waited = _while_held(lock, lambda: hurried.run(name, **model, **_runs(KNOWN)[name]))
         assert 0.3 < waited < 3, name
-    itself._os_loaders["smollm-135m"] = small_open_model
+    assert itself._probe_lock.acquire(blocking=False) and itself._load_lock.acquire(blocking=False), "nothing is left held behind them"
+
+
+def test_nobody_waits_for_an_open_weight_model_past_their_time(hurried, small_open_model):  # noqa: F811
+    hurried.itself._os_loaders["smollm-135m"] = small_open_model
     for name in ("score_probe", "steer_probe", "run_patching_experiment", "generate_stream", "generate_with_activations"):
         request = _runs("ab")[name]
         _, waited = _while_held(small_open_model.lock, lambda: hurried.run(name, model_id="smollm-135m", **request))
@@ -190,8 +194,13 @@ def test_nobody_waits_for_others_past_their_time(hurried, small_open_model):  # 
     assert hurried.run("generate_with_activations", model_id="smollm-135m", prompt="ab", max_tokens=1)["generated_tokens"] == 1
 
 
-def test_a_text_stopped_while_it_waits_gives_up_its_place(small_open_model):  # noqa: F811
+def test_a_text_stopped_while_it_waits_gives_up_its_place():
+    from core.open_source.smollm import SmolLMLoader
     from core.transformer.sampling import FINISH_STOP
+
+    small_open_model = SmolLMLoader("smollm-135m", device="cpu")
+    small_open_model.model, small_open_model.tokenizer = object(), SimpleNamespace(decode=lambda ids, **kwargs: "")
+    small_open_model.encode_prompt = lambda prompt: SimpleNamespace(input_ids=torch.ones(1, 2, dtype=torch.long))
 
     taken, done = threading.Event(), threading.Event()
 

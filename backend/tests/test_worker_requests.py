@@ -247,6 +247,36 @@ def test_an_open_weight_model_refuses_what_its_gpu_cant_take(worker, small_open_
     assert not worker.reached
 
 
+def test_an_open_weight_model_samples_from_numbers_only(monkeypatch):
+    """What is handed to transformers' generate, which samples by itself (the real one is tried where it is installed)."""
+    from core.open_source.smollm import SmolLMLoader
+
+    monkeypatch.setitem(sys.modules, "transformers", SimpleNamespace(LogitsProcessor=object, LogitsProcessorList=list))
+    asked = []
+
+    class Model:
+        generation_config = None
+
+        def generate(self, input_ids, logits_processor=(), **kwargs):
+            asked.append(len(logits_processor))
+            scores = torch.tensor([[0.5, float("nan") if self.broken else float("-inf"), 1.0]])
+            for look in logits_processor:
+                assert look(input_ids, scores) is scores
+            return torch.cat([input_ids, torch.ones(1, 1, dtype=torch.long)], dim=1)
+
+    loader = SmolLMLoader("smollm-135m", device="cpu")
+    loader.model, loader.tokenizer = Model(), SimpleNamespace(eos_token_id=0, convert_tokens_to_ids=lambda token: None, unk_token_id=None)
+
+    def ask(temperature: float, broken: bool):
+        loader.model.broken = broken
+        inputs = SimpleNamespace(input_ids=torch.ones(1, 3, dtype=torch.long))
+        return loader._generate(inputs, 1, temperature, None, None, temperature > 0, False, None)[0].shape[0]
+
+    assert ask(0.8, False) == ask(0.0, True) == 4 and asked == [1, 0], "a token chosen without a draw needs no look"
+    with pytest.raises(RunRefused, match="aren't numbers"):
+        ask(0.8, True)
+
+
 def test_a_target_word_the_traced_model_doesnt_know_is_refused():
     from core.circuits.budget import CircuitInputError
     from core.circuits.trace import choose_target, encode_prompt
