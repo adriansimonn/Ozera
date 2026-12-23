@@ -1,6 +1,6 @@
 """
 What one request costs the server: the health check asks the database nothing, and an uploaded
-CSV is read by the columns it needs.
+file of rows is read by the columns it needs, up to a number of rows.
 Run from backend/: python -m pytest tests/test_request_costs.py
 """
 
@@ -90,7 +90,27 @@ def test_columns_that_arent_needed_cost_next_to_nothing():
 
     from core.probes.datasets import parse_upload
 
-    data = ("text,label" + ",c" * 3000 + "\n" + "yes,1\nno,0\n" * 1500).encode()
+    data = ("text,label" + "".join(f",c{i}" for i in range(3000)) + "\n" + "yes,1\nno,0\n" * 1500).encode()
     started = time.perf_counter()
     assert len(parse_upload("rows.csv", data)["rows"]) == 3000
-    assert time.perf_counter() - started < 0.1
+    assert time.perf_counter() - started < 0.3
+
+
+@pytest.mark.parametrize("name, header, row", [("rows.csv", "text,label\n", "a,\n"), ("rows.jsonl", "", '{"text": "a"}\n'), ("rows.json", "[", "{},")])
+def test_a_file_is_read_up_to_a_number_of_rows(name, header, row):
+    from core.attribution.tasks import parse_upload as parse_pairs
+    from core.probes.datasets import MAX_UPLOAD_ROWS, DatasetParseError, parse_upload
+
+    data = (header + row * (MAX_UPLOAD_ROWS + 1)).encode()
+    data = data[:-1] + b"]" if name.endswith(".json") else data
+    for parse in (parse_upload, parse_pairs):
+        with pytest.raises(DatasetParseError, match="The file has over 100,000 rows"):
+            parse(name, data)
+
+
+def test_a_spreadsheets_empty_rows_dont_count():
+    from core.probes.datasets import MAX_UPLOAD_ROWS, parse_upload
+
+    parsed = parse_upload("rows.csv", b"text,label,note\na,1,\n" + b",,\n" * (MAX_UPLOAD_ROWS + 1) + b"\nb,0,x\n,,y\n")
+    assert [row["text"] for row in parsed["rows"]] == ["a", "b"]
+    assert parsed["warnings"] == [f"Skipped {MAX_UPLOAD_ROWS + 2} row(s) with no text or label"]

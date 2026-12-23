@@ -21,6 +21,8 @@ from .budget import MAX_TEXT_CHARS
 DATASETS_DIR = os.path.join(os.path.dirname(__file__), "datasets")
 
 MAX_UPLOAD_BYTES = 4 * 1024 * 1024
+# Rows read from an uploaded file at most, those it's told to leave out included (a dataset takes 2,000)
+MAX_UPLOAD_ROWS = 100_000
 
 # Label spellings read as negative / positive when a file uses them
 _FALSE_LABELS = {"0", "false", "no", "negative", "neg"}
@@ -98,6 +100,10 @@ def _read_records(filename: str, content: str) -> list[dict]:
                     records.append(json.loads(line))
                 except json.JSONDecodeError as e:
                     raise DatasetParseError(f"Line {number} isn't valid JSON: {e.msg}")
+                if len(records) > MAX_UPLOAD_ROWS:
+                    break
+        if len(records) > MAX_UPLOAD_ROWS:
+            raise DatasetParseError(f"The file has over {MAX_UPLOAD_ROWS:,} rows")
         if not all(isinstance(r, dict) for r in records):
             raise DatasetParseError("Each JSON record must be an object with \"text\" and \"label\"")
         return [{str(k).lower(): v for k, v in r.items()} for r in records]
@@ -111,8 +117,18 @@ def _read_records(filename: str, content: str) -> list[dict]:
         # Where each column is, by its name (the last one of a name counts)
         places = {column.strip().lower(): i for i, column in enumerate(header)}
         columns = {column: i for column, i in places.items() if column in _COLUMNS}
-        # Blank lines are skipped, and what a row shorter than the header leaves out is None
-        return [{column: row[i] if i < len(row) else None for column, i in columns.items()} for row in reader if row]
+        records, empty, rows = [], dict.fromkeys(columns), 0
+        for row in reader:
+            if any(row):
+                rows += 1
+                if rows > MAX_UPLOAD_ROWS:
+                    raise DatasetParseError(f"The file has over {MAX_UPLOAD_ROWS:,} rows")
+                # What a row shorter than the header leaves out is None
+                records.append({column: row[i] if i < len(row) else None for column, i in columns.items()})
+            elif row:
+                # A spreadsheet can export a million empty rows: one record stands for them all. Blank lines are skipped
+                records.append(empty)
+        return records
 
     raise DatasetParseError("Upload a .csv, .tsv, .jsonl or .json file")
 
