@@ -10,7 +10,7 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request, status, Query
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
-from typing import Optional, List
+from typing import Optional
 
 from db import get_db
 from middleware.auth_middleware import get_current_user
@@ -132,42 +132,6 @@ class SAECompareLayersRequest(BaseModel):
     external_id_a: Optional[str] = None
     external_id_b: Optional[str] = None
     text: str = Field(..., max_length=MAX_SAE_TEXT_CHARS)
-
-
-class SAEAnalyzeBatchRequest(BaseModel):
-    model: str = Field(default="nano")
-    layer: int = Field(..., ge=0)
-    activation_type: str = Field(...)
-    texts: List[str] = Field(..., min_length=1, max_length=32)
-    top_k_per_text: int = Field(default=10, ge=1, le=50)
-
-
-@router.get("/list")
-async def list_saes(
-    db: Session = Depends(get_db),
-    user: User = Depends(get_current_user),
-):
-    """
-    List available SAEs.
-
-    Requires auth and charges MIN_SAE_CHARGE, since it starts the SAE GPU service.
-    External SAEs are limited to the ones in the user's list.
-    """
-    _require_sae_request_balance(db, user)
-    async with _sae_client(timeout=30.0) as client:
-        response = await client.get(f"{SAE_API_URL}/sae/list")
-        response.raise_for_status()
-        result = response.json()
-
-    # The SAE service lists every user's external SAEs
-    if "external_saes" in result:
-        owned = _owned_external_sae_ids(db, user)
-        visible = [sae for sae in result["external_saes"] if sae.get("id") in owned]
-        result["total_saes"] = result.get("total_saes", 0) - len(result["external_saes"]) + len(visible)
-        result["external_saes"] = visible
-
-    _charge_sae_request(db, user, "SAE list")
-    return result
 
 
 @router.post("/analyze")
@@ -299,76 +263,6 @@ async def get_feature_info(
         model_name=model,
         operation_type="feature_info",
         description=f"SAE feature lookup: {model} L{layer} feature {feature_id}",
-    )
-
-    return result
-
-
-@router.post("/analyze-batch")
-async def analyze_batch(
-    request: SAEAnalyzeBatchRequest,
-    db: Session = Depends(get_db),
-    user: User = Depends(get_current_user),
-):
-    """
-    Analyze multiple texts in batch.
-
-    Requires authentication. Charges credits based on total token count.
-    """
-    # Estimate cost
-    total_text_length = sum(len(text) for text in request.texts)
-    estimated_cost = estimate_sae_cost(
-        text_length=total_text_length,
-        model_id=request.model,
-        operation_type="analyze",
-    )
-
-    if not check_sufficient_balance(db, user.id, estimated_cost * 1.5):
-        raise HTTPException(
-            status_code=status.HTTP_402_PAYMENT_REQUIRED,
-            detail="INSUFFICIENT_CREDITS",
-        )
-
-    # Forward request
-    async with _sae_client(timeout=600.0, follow_redirects=True) as client:
-        try:
-            response = await client.post(
-                f"{SAE_API_URL}/sae/analyze-batch",
-                json=request.model_dump(),
-            )
-            response.raise_for_status()
-            result = response.json()
-        except httpx.TimeoutException:
-            raise HTTPException(
-                status_code=status.HTTP_504_GATEWAY_TIMEOUT,
-                detail="SAE service timed out. The model may be loading for the first time — please try again.",
-            )
-        except httpx.HTTPStatusError as e:
-            raise HTTPException(
-                status_code=e.response.status_code,
-                detail="SAE service error",
-            )
-        except httpx.HTTPError as e:
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail="SAE service connection error",
-            )
-
-    if "error" in result:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=result["error"],
-        )
-
-    # Charge based on actual tokens
-    total_tokens = sum(r.get("num_tokens", 0) for r in result.get("results", []))
-    charge_sae(
-        db=db,
-        user_id=user.id,
-        num_tokens=max(total_tokens, 1),
-        model_name=request.model,
-        operation_type="analyze",
-        description=f"SAE batch analysis: {len(request.texts)} texts",
     )
 
     return result
@@ -522,31 +416,6 @@ async def compare_layers(
     )
 
     await _keep(db, user, "sae_compare", request, result, raw, charged, view="layers")
-    return result
-
-
-@router.get("/health")
-async def health(
-    db: Session = Depends(get_db),
-    user: User = Depends(get_current_user),
-):
-    """
-    Health check endpoint.
-
-    Requires auth and charges MIN_SAE_CHARGE, since it starts the SAE GPU service.
-    """
-    _require_sae_request_balance(db, user)
-    async with _sae_client(timeout=10.0) as client:
-        try:
-            response = await client.get(f"{SAE_API_URL}/health")
-            response.raise_for_status()
-            result = response.json()
-        except httpx.HTTPError:
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="SAE service unhealthy",
-            )
-    _charge_sae_request(db, user, "SAE service health check")
     return result
 
 

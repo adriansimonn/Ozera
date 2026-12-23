@@ -2341,37 +2341,6 @@ export interface SAEFeatureInfoResponse {
   error?: string
 }
 
-export interface SAEAnalyzeBatchRequest {
-  model: 'nano' | 'mini'
-  layer: number
-  activation_type: 'residual' | 'mlp_output'
-  texts: string[]
-  top_k_per_text?: number
-}
-
-export interface SAEAnalyzeBatchResponse {
-  model: string
-  layer: number
-  activation_type: string
-  num_texts: number
-  results: Array<{
-    text: string
-    tokens: string[]
-    num_tokens: number
-    top_features: Array<{
-      token_idx: number
-      token: string
-      feature_id: number
-      activation: number
-    }>
-    metrics: {
-      avg_l0: number
-      num_active_features: number
-    }
-  }>
-  error?: string
-}
-
 // ============= SAE API Client =============
 
 class SAEAPIClient {
@@ -2380,22 +2349,6 @@ class SAEAPIClient {
   constructor(baseUrl: string = API_BASE_URL) {
     // Use backend API instead of direct Modal access
     this.baseUrl = baseUrl
-  }
-
-  /**
-   * List all available SAEs with metadata.
-   * Requires auth and is charged (it starts the SAE GPU service).
-   */
-  async listSAEs(): Promise<SAEListResponse> {
-    const response = await fetchWithTimeout(`${this.baseUrl}/sae/list`, {
-      headers: getAuthHeaders(),
-    }, SAE_QUICK_TIMEOUT_MS)
-
-    if (!response.ok) {
-      throw new Error(`Failed to list SAEs: ${response.statusText}`)
-    }
-
-    return response.json()
   }
 
   /**
@@ -2488,32 +2441,6 @@ class SAEAPIClient {
   }
 
   /**
-   * Analyze multiple texts through transformer + SAE in batch.
-   * Requires authentication and charges credits.
-   */
-  async analyzeBatch(request: SAEAnalyzeBatchRequest): Promise<SAEAnalyzeBatchResponse> {
-    const response = await fetchWithTimeout(`${this.baseUrl}/sae/analyze-batch`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...getAuthHeaders(),
-      },
-      body: JSON.stringify(request),
-    }, SAE_TIMEOUT_MS)
-
-    if (!response.ok) {
-      if (response.status === 402) {
-        throw new Error('INSUFFICIENT_CREDITS')
-      }
-      const error = await response.json().catch(() => ({}))
-      throw new Error(error.detail || `Failed to analyze batch: ${response.statusText}`)
-    }
-
-    notifyCreditsChanged()
-    return response.json()
-  }
-
-  /**
    * Compare features between two SAEs.
    * Requires authentication and charges credits.
    */
@@ -2559,23 +2486,6 @@ class SAEAPIClient {
       }
       const error = await response.json().catch(() => ({}))
       throw new Error(error.detail || `Failed to compare layers: ${response.statusText}`)
-    }
-
-    notifyCreditsChanged()
-    return response.json()
-  }
-
-  /**
-   * Health check endpoint.
-   * Requires auth and is charged (it starts the SAE GPU service).
-   */
-  async health(): Promise<{ status: string; cuda_available: boolean; cuda_device: string | null }> {
-    const response = await fetchWithTimeout(`${this.baseUrl}/sae/health`, {
-      headers: getAuthHeaders(),
-    })
-
-    if (!response.ok) {
-      throw new Error(`Health check failed: ${response.statusText}`)
     }
 
     notifyCreditsChanged()

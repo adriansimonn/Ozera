@@ -8,14 +8,12 @@ Deployment:
     modal deploy backend/services/modal_sae_inference.py
 
 Usage:
-    curl https://your-modal-app.modal.run/sae/list
     curl -X POST https://your-modal-app.modal.run/sae/analyze \
         -H "Content-Type: application/json" \
         -d '{"model": "nano", "layer": 3, "activation_type": "residual", "text": "Hello world"}'
 """
 
 import os
-import json
 import hmac
 from pathlib import Path
 from typing import Optional
@@ -386,152 +384,6 @@ def get_service() -> SAEInferenceService:
     return _service
 
 
-@web_app.get("/sae/list")
-def list_saes() -> dict:
-    """
-    List all available SAEs with metadata.
-
-    Returns:
-        Dictionary with SAE information grouped by model.
-    """
-    result = {
-        "models": {},
-        "total_saes": 0,
-    }
-
-    saes_root = Path("/saes")
-
-    for model_name in ["nano", "mini"]:
-        model_dir = saes_root / model_name
-        if not model_dir.exists():
-            continue
-
-        model_config = MODEL_CONFIGS.get(model_name, {})
-        model_info = {
-            "num_layers": model_config.get("num_layers", 0),
-            "d_model": model_config.get("d_model", 0),
-            "sae_d_hidden": model_config.get("sae_d_hidden", 0),
-            "saes": [],
-        }
-
-        # Scan for SAE directories
-        for sae_dir in sorted(model_dir.iterdir()):
-            if not sae_dir.is_dir():
-                continue
-
-            # Parse layer and activation type from directory name
-            # Format: layer_N_residual or layer_N_mlp_output
-            dir_name = sae_dir.name
-            if not dir_name.startswith("layer_"):
-                continue
-
-            parts = dir_name.split("_", 2)  # ["layer", "N", "activation_type"]
-            if len(parts) < 3:
-                continue
-
-            try:
-                layer = int(parts[1])
-                activation_type = parts[2]
-            except ValueError:
-                continue
-
-            # Check for required files
-            config_path = sae_dir / "config.json"
-            metadata_path = sae_dir / "metadata.json"
-            weights_path = sae_dir / "model.safetensors"
-
-            if not weights_path.exists():
-                continue
-
-            sae_info = {
-                "layer": layer,
-                "activation_type": activation_type,
-                "path": str(sae_dir),
-            }
-
-            # Load config if available
-            if config_path.exists():
-                try:
-                    with open(config_path) as f:
-                        config = json.load(f)
-                    sae_info["d_input"] = config.get("d_input")
-                    sae_info["d_hidden"] = config.get("d_hidden")
-                    sae_info["activation"] = config.get("activation", "relu")
-                except Exception:
-                    pass
-
-            # Load metadata if available
-            if metadata_path.exists():
-                try:
-                    with open(metadata_path) as f:
-                        metadata = json.load(f)
-                    sae_info["created_at"] = metadata.get("created_at")
-                    sae_info["num_parameters"] = metadata.get("num_parameters")
-                    if "training_results" in metadata:
-                        sae_info["training"] = metadata["training_results"]
-                except Exception:
-                    pass
-
-            model_info["saes"].append(sae_info)
-            result["total_saes"] += 1
-
-        if model_info["saes"]:
-            result["models"][model_name] = model_info
-
-    # Include external SAEs
-    external_root = Path(EXTERNAL_SAES_ROOT)
-    if external_root.exists():
-        external_saes = []
-        for sae_dir in sorted(external_root.iterdir()):
-            if not sae_dir.is_dir():
-                continue
-
-            metadata_path = sae_dir / "metadata.json"
-            config_path = sae_dir / "config.json"
-            weights_path = sae_dir / "model.safetensors"
-
-            if not weights_path.exists():
-                continue
-
-            ext_info = {
-                "id": sae_dir.name,
-                "path": str(sae_dir),
-            }
-
-            if config_path.exists():
-                try:
-                    with open(config_path) as f:
-                        config = json.load(f)
-                    ext_info["d_input"] = config.get("d_input")
-                    ext_info["d_hidden"] = config.get("d_hidden")
-                    ext_info["activation"] = config.get("activation", "relu")
-                except Exception:
-                    pass
-
-            if metadata_path.exists():
-                try:
-                    with open(metadata_path) as f:
-                        metadata = json.load(f)
-                    ext_info["source"] = metadata.get("source")
-                    ext_info["source_id"] = metadata.get("source_id")
-                    ext_info["display_name"] = metadata.get("display_name")
-                    ext_info["base_model"] = metadata.get("base_model")
-                    ext_info["hookpoint"] = metadata.get("hookpoint")
-                    ext_info["activation_type"] = metadata.get("activation_type")
-                    ext_info["created_at"] = metadata.get("created_at")
-                    ext_info["num_parameters"] = metadata.get("num_parameters")
-                    ext_info["extra"] = metadata.get("extra", {})
-                except Exception:
-                    pass
-
-            external_saes.append(ext_info)
-
-        result["external_saes"] = external_saes
-        result["total_saes"] += len(external_saes)
-
-    return result
-
-
 class AnalyzeTextRequest(BaseModel):
     model: str = "nano"
     layer: int = 0
@@ -771,147 +623,6 @@ def get_feature_info(
         "decoder_norm": decoder_norm,
         "encoder_weights": encoder_weights,
         "encoder_bias": encoder_bias,
-    }
-
-
-class AnalyzeBatchRequest(BaseModel):
-    model: str = "nano"
-    layer: int = 0
-    activation_type: str = "residual"
-    texts: list[str] = []
-    top_k_per_text: int = 10
-
-
-@web_app.post("/sae/analyze-batch")
-def analyze_batch(request: AnalyzeBatchRequest) -> dict:
-    """
-    Analyze multiple texts through transformer + SAE in a single request.
-
-    More efficient than multiple single requests due to batching.
-
-    Request body:
-        {
-            "model": "nano" or "mini",
-            "layer": int,
-            "activation_type": "residual" or "mlp_output",
-            "texts": ["text1", "text2", ...],
-            "top_k_per_text": int (optional, default 10)
-        }
-
-    Returns:
-        {
-            "results": [
-                {
-                    "text": str,
-                    "tokens": [...],
-                    "top_features": [...],
-                    "metrics": {...}
-                },
-                ...
-            ]
-        }
-    """
-    import torch
-    import sys
-    sys.path.insert(0, "/app/backend")
-
-    # Validate request
-    model_name = request.model
-    layer = request.layer
-    activation_type = request.activation_type
-    texts = request.texts
-    top_k_per_text = request.top_k_per_text
-
-    if model_name not in MODEL_CONFIGS:
-        return {"error": f"Unknown model: {model_name}. Use 'nano' or 'mini'."}
-
-    if activation_type not in ["residual", "mlp_output"]:
-        return {"error": f"Unknown activation_type: {activation_type}"}
-
-    model_config = MODEL_CONFIGS[model_name]
-    if layer < 0 or layer >= model_config["num_layers"]:
-        return {"error": f"Layer {layer} out of range for {model_name}"}
-
-    if not texts:
-        return {"error": "No texts provided."}
-
-    if len(texts) > 32:
-        return {"error": "Maximum 32 texts per batch."}
-
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    service = get_service()
-
-    # Load models once
-    transformer, config = service.load_transformer(model_name, device)
-    sae_model, sae_config, _ = service.load_sae(model_name, layer, activation_type, device)
-
-    results = []
-    max_seq_len = 256
-
-    for text in texts:
-        # Tokenize
-        token_ids = service.tokenizer.encode(text)
-        tokens = [service.tokenizer.decode([tid]) for tid in token_ids]
-
-        if len(token_ids) > max_seq_len:
-            token_ids = token_ids[:max_seq_len]
-            tokens = tokens[:max_seq_len]
-
-        # Get activations
-        input_tensor = torch.tensor([token_ids], dtype=torch.long, device=device)
-        activations = service.get_activations(transformer, config, input_tensor, layer, activation_type)
-
-        # Run through SAE
-        seq_len = activations.shape[1]
-        flat_activations = activations.view(-1, activations.shape[-1])
-
-        sae_model.eval()
-        with torch.no_grad():
-            hidden = sae_model.encode(flat_activations)
-
-        # Compute metrics
-        active_mask = hidden > 0
-        l0_per_token = active_mask.sum(dim=1).float().cpu().tolist()
-        avg_l0 = sum(l0_per_token) / len(l0_per_token) if l0_per_token else 0
-
-        # Get top features
-        top_features = []
-        hidden_np = hidden.cpu().numpy()
-
-        for token_idx in range(seq_len):
-            token_activations = hidden_np[token_idx]
-            top_indices = token_activations.argsort()[-3:][::-1]
-
-            for feature_id in top_indices:
-                activation_value = float(token_activations[feature_id])
-                if activation_value > 0:
-                    top_features.append({
-                        "token_idx": token_idx,
-                        "token": tokens[token_idx],
-                        "feature_id": int(feature_id),
-                        "activation": activation_value,
-                    })
-
-        top_features.sort(key=lambda x: x["activation"], reverse=True)
-        top_features = top_features[:top_k_per_text]
-
-        results.append({
-            "text": text[:100] + "..." if len(text) > 100 else text,
-            "tokens": tokens,
-            "num_tokens": len(tokens),
-            "top_features": top_features,
-            "metrics": {
-                "avg_l0": avg_l0,
-                "num_active_features": int(active_mask.any(dim=0).sum().item()),
-            },
-        })
-
-    return {
-        "model": model_name,
-        "layer": layer,
-        "activation_type": activation_type,
-        "num_texts": len(texts),
-        "results": results,
     }
 
 
@@ -1642,98 +1353,6 @@ def list_external_sae_sources(request: ListExternalSAESourcesRequest) -> dict:
         return {"error": f"Failed to list SAEs: {str(e)}"}
 
 
-@web_app.get("/sae/external/list-loaded")
-def list_loaded_external_saes() -> dict:
-    """
-    List all external SAEs that have been loaded onto the Modal volume.
-
-    Returns:
-        List of loaded external SAEs with metadata.
-    """
-    external_root = Path(EXTERNAL_SAES_ROOT)
-    loaded = []
-
-    if external_root.exists():
-        for sae_dir in sorted(external_root.iterdir()):
-            if not sae_dir.is_dir():
-                continue
-
-            metadata_path = sae_dir / "metadata.json"
-            config_path = sae_dir / "config.json"
-            weights_path = sae_dir / "model.safetensors"
-
-            if not weights_path.exists():
-                continue
-
-            info = {"id": sae_dir.name}
-
-            if metadata_path.exists():
-                try:
-                    with open(metadata_path) as f:
-                        metadata = json.load(f)
-                    info.update({
-                        "source": metadata.get("source"),
-                        "source_id": metadata.get("source_id"),
-                        "display_name": metadata.get("display_name"),
-                        "base_model": metadata.get("base_model"),
-                        "hookpoint": metadata.get("hookpoint"),
-                        "activation_type": metadata.get("activation_type"),
-                        "d_input": metadata.get("d_input"),
-                        "d_hidden": metadata.get("d_hidden"),
-                        "created_at": metadata.get("created_at"),
-                        "num_parameters": metadata.get("num_parameters"),
-                        "extra": metadata.get("extra", {}),
-                    })
-                except Exception:
-                    pass
-
-            if config_path.exists():
-                try:
-                    with open(config_path) as f:
-                        config = json.load(f)
-                    if "d_input" not in info:
-                        info["d_input"] = config.get("d_input")
-                    if "d_hidden" not in info:
-                        info["d_hidden"] = config.get("d_hidden")
-                except Exception:
-                    pass
-
-            loaded.append(info)
-
-    return {
-        "external_saes": loaded,
-        "count": len(loaded),
-    }
-
-
-@web_app.delete("/sae/external/delete")
-def delete_external_sae(sae_id: str = Query("")) -> dict:
-    """
-    Delete a loaded external SAE from the Modal volume.
-
-    Query parameters:
-        sae_id: The ID of the external SAE to delete.
-
-    Returns:
-        Deletion status.
-    """
-    import shutil
-
-    if not sae_id:
-        return {"error": "No sae_id provided."}
-
-    sae_dir = Path(EXTERNAL_SAES_ROOT) / sae_id
-    if not sae_dir.exists():
-        return {"error": f"External SAE '{sae_id}' not found."}
-
-    try:
-        shutil.rmtree(sae_dir)
-        saes_volume.commit()
-        return {"status": "deleted", "sae_id": sae_id}
-    except Exception as e:
-        return {"error": f"Failed to delete: {str(e)}"}
-
-
 @web_app.get("/sae/external/feature")
 def get_external_feature_info(
     sae_id: str = Query(""),
@@ -1910,17 +1529,13 @@ def main():
     print("All endpoints are now served through a single FastAPI app.")
     print()
     print("Available endpoints:")
-    print("  GET  /sae/list")
     print("  POST /sae/analyze")
     print("  GET  /sae/feature")
-    print("  POST /sae/analyze-batch")
     print("  GET  /health")
     print("  POST /sae/compare")
     print("  POST /sae/compare-layers")
     print("  POST /sae/external/load")
     print("  POST /sae/external/list-sources")
-    print("  GET  /sae/external/list-loaded")
-    print("  DELETE /sae/external/delete")
     print("  GET  /sae/external/feature")
     print("  POST /sae/upload")
     print()
