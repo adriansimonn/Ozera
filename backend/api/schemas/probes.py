@@ -300,7 +300,7 @@ class SteerProbeRequest(_ProbeChoice):
     ablate: bool = Field(default=False, description="Also generate with the direction ablated everywhere")
     generated_only: bool = Field(default=False, description="Steer only the generated tokens, not the prompt")
     max_tokens: int = Field(default=40, ge=1, le=MAX_STEER_TOKENS)
-    temperature: float = Field(default=0.0, ge=0.0, le=2.0, description="0 = greedy; otherwise sampled from the same seed")
+    temperature: float = Field(default=0.0, ge=0.0, le=2.0, description="0 = greedy; otherwise nano, mini and custom models draw every generation from the same seed (open-weight models' draws can differ)")
     seed: int = Field(default=0, ge=0, le=2**31 - 1)
     controls: int = Field(
         default=0, ge=0, le=MAX_STEER_CONTROLS,

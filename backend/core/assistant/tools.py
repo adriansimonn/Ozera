@@ -892,7 +892,7 @@ TOOLS: tuple[Tool, ...] = tuple(sorted((
             "controls": _integer(f"Random directions (as long as the probe's, orthogonal to it) steered at every strength too: 0 to {MAX_STEER_CONTROLS} (2 is usual; each adds a generation per strength)"),
             "generated_only": _boolean("Steer only the generated tokens, not the prompt's"),
             "max_tokens": _integer("Tokens per generation, 1 to 200 (40 by default)"),
-            "temperature": _number("0 to 2 (0 is greedy; otherwise every generation samples from the same seed)"),
+            "temperature": _number("0 to 2 (0 is greedy; otherwise nano, mini and custom models draw every generation from the same seed, and open-weight models' draws can differ)"),
         },
         lambda a: f"Steer · probe {a.get('probe_id', '')}",
     ),

@@ -465,7 +465,7 @@ export function SteeringPanel({
                 step={0.1}
                 data-assist="probes.steer_temperature"
                 value={temperature}
-                title="0 decodes greedily; above 0, every column samples from the same seed"
+                title="0 decodes greedily; above 0, every column samples from the same seed (open-weight models’ draws can still differ)"
                 onChange={(e) => setTemperature(Math.max(0, Math.min(2, Number(e.target.value) || 0)))}
                 style={{ width: '5.5rem' }}
               />
