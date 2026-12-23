@@ -26,6 +26,9 @@ MAX_UPLOAD_BYTES = 4 * 1024 * 1024
 _FALSE_LABELS = {"0", "false", "no", "negative", "neg"}
 _TRUE_LABELS = {"1", "true", "yes", "positive", "pos"}
 
+# The columns read from an uploaded CSV: a dataset's, and a prompt pair's (core/attribution/tasks.py)
+_COLUMNS = {"text", "label", "group", "clean", "corrupted", "correct", "incorrect"}
+
 
 @lru_cache(maxsize=1)
 def builtin_datasets() -> dict[str, dict]:
@@ -77,7 +80,7 @@ def _label_mapping(raw_labels: list[str]) -> tuple[dict[str, int], list[str]]:
 
 
 def _read_records(filename: str, content: str) -> list[dict]:
-    """A file's records as dicts with lowercase keys, from JSONL/JSON or CSV."""
+    """A file's records as dicts with lowercase keys, from JSONL/JSON or CSV (its _COLUMNS only)."""
     name = filename.lower()
     if name.endswith((".jsonl", ".json")):
         stripped = content.strip()
@@ -101,10 +104,15 @@ def _read_records(filename: str, content: str) -> list[dict]:
 
     if name.endswith((".csv", ".tsv")):
         dialect = "excel-tab" if name.endswith(".tsv") else "excel"
-        reader = csv.DictReader(io.StringIO(content), dialect=dialect)
-        if not reader.fieldnames:
+        reader = csv.reader(io.StringIO(content), dialect=dialect)
+        header = next(reader, None)
+        if not header:
             raise DatasetParseError("The file is empty")
-        return [{(k or "").strip().lower(): v for k, v in row.items()} for row in reader]
+        # Where each column is, by its name (the last one of a name counts)
+        places = {column.strip().lower(): i for i, column in enumerate(header)}
+        columns = {column: i for column, i in places.items() if column in _COLUMNS}
+        # Blank lines are skipped, and what a row shorter than the header leaves out is None
+        return [{column: row[i] if i < len(row) else None for column, i in columns.items()} for row in reader if row]
 
     raise DatasetParseError("Upload a .csv, .tsv, .jsonl or .json file")
 

@@ -1,5 +1,6 @@
 """
-What one request costs the server: the health check asks the database nothing.
+What one request costs the server: the health check asks the database nothing, and an uploaded
+CSV is read by the columns it needs.
 Run from backend/: python -m pytest tests/test_request_costs.py
 """
 
@@ -35,3 +36,61 @@ def test_the_health_check_asks_the_database_nothing(app, connections):
     answer = app.client.get("/health")
     assert answer.status_code == 200 and answer.json()["status"] == "healthy"
     assert isinstance(answer.json()["available_models"], list) and not connections
+
+
+# Uploaded CSV files
+
+# As people write and export them: columns left out of a row, a comma too many in the header, blank lines, other columns, quotes
+ORDINARY_FILES = {
+    "a group only where a row has one": ("rows.csv", "text,label,group\nthe sky is blue,1\ngrass is red,0,b\nsnow is white,1,a\n"),
+    "a comma at the end of the header": ("rows.csv", "text,label,\none,1\ntwo,0\n"),
+    "blank lines, other columns, quotes": ("rows.csv", 'id,Text,LABEL ,note\n1,"a, b",yes,x\n\n2,"c ""d""\nnext line",no\n3,e,yes,z,too many\n'),
+    "a column twice": ("rows.csv", "text,label,text\nfirst,1,last\nfirst,0,end\nleft out,1\n"),
+    "tabs, Windows line ends and a byte order mark": ("rows.tsv", "\ufefftext\tlabel\r\none\t1\r\ntwo\t0\r\n"),
+    "pairs": ("pairs.csv", "clean,corrupted,correct,incorrect,group,source\nWhen Mary met John,When Mary met Mary,John,Mary\nOne,Two,a,b,g,web\n"),
+}
+
+NEEDED = {"text", "label", "group", "clean", "corrupted", "correct", "incorrect"}
+
+
+@pytest.mark.parametrize("name", ORDINARY_FILES)
+def test_an_ordinary_csv_file_gives_its_needed_columns(name):
+    import csv
+    import io
+
+    from core.probes.datasets import _read_records
+
+    filename, content = ORDINARY_FILES[name]
+    content = content.encode().decode("utf-8-sig")
+    records = csv.DictReader(io.StringIO(content), dialect="excel-tab" if filename.endswith(".tsv") else "excel")
+    whole = [{(column or "").strip().lower(): value for column, value in record.items()} for record in records]
+    assert _read_records(filename, content) == [{column: value for column, value in record.items() if column in NEEDED} for record in whole]
+    assert len(whole) >= 2
+
+
+def test_uploaded_rows_and_pairs_take_the_columns_they_need(app):
+    def upload(path, name):
+        filename, content = ORDINARY_FILES[name]
+        return app.client.post(path, files={"file": (filename, content.encode(), "text/csv")})
+
+    assert upload("/probes/datasets/parse", "a group only where a row has one").json()["rows"] == [
+        {"text": "the sky is blue", "label": 1, "group": None}, {"text": "grass is red", "label": 0, "group": "b"},
+        {"text": "snow is white", "label": 1, "group": "a"},
+    ]
+    parsed = upload("/attribution/tasks/parse", "pairs").json()
+    assert [(row["clean"], row["corrupted"], row["correct"], row["group"]) for row in parsed["rows"]] == [
+        ("When Mary met John", "When Mary met Mary", " John", None), ("One", "Two", " a", "g"),
+    ]
+    refused = upload("/probes/datasets/parse", "pairs")
+    assert refused.status_code == 400 and refused.json()["detail"] == 'The file needs "text" and "label" columns'
+
+
+def test_columns_that_arent_needed_cost_next_to_nothing():
+    import time
+
+    from core.probes.datasets import parse_upload
+
+    data = ("text,label" + ",c" * 3000 + "\n" + "yes,1\nno,0\n" * 1500).encode()
+    started = time.perf_counter()
+    assert len(parse_upload("rows.csv", data)["rows"]) == 3000
+    assert time.perf_counter() - started < 0.1
