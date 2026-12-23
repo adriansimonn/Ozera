@@ -256,6 +256,37 @@ def test_layer_numbers_in_names_are_read_or_passed_over():
     assert layers("blocks.².w") == layers("blocks.w") == layers("x.²") == layers("x." + "9" * 5000) == layers("layer_²") == 2
 
 
+def test_a_tensor_has_the_shape_the_model_has(app, file_volumes, monkeypatch, tmp_path):  # noqa: F811
+    model = TransformerLM(SMALL)
+    names = [name for name in model.state_dict() if name != "token_embedding.weight"]
+    assert {"pos_embedding.weight", "blocks.1.feed_forward.fc2.weight", "ln_f.weight", "lm_head.weight"} <= set(names)
+    data = _saved(model, _metadata(SMALL))
+    size = struct.unpack("<Q", data[:8])[0]
+    header, body = json.loads(data[8:8 + size]), data[8 + size:]
+    assert _upload(app, data, replace=True).status_code == 200
+    kept = dict(file_volumes.models.files)
+    for name, shape, says in (("ln_f.weight", [32], "ln_f.weight has the shape [32], and the model described has [64]"),
+                              ("blocks.1.feed_forward.fc2.weight", [128, 64], "blocks.1.feed_forward.fc2.weight has the shape [128, 64]")):
+        other = _file({**header, name: {**header[name], "shape": shape}}, body)
+        refused = _upload(app, other, replace=True)
+        assert refused.status_code == 400 and says in refused.json()["detail"], refused.text
+    assert file_volumes.models.files == kept and len(_transactions(app)) == 1
+
+    # The worker finds the same in a file under other names (GPT-2's), and builds no model for it
+    pytest.importorskip("safetensors")
+    import services.modal_inference as mi
+    from core.transformer import checkpoint
+
+    path = tmp_path / "model.safetensors"
+    renamed = {"ln_f.weight": "transformer.ln_f.weight"}
+    path.write_bytes(_file({renamed.get(name, name): {**info, "shape": [32, 2]} if name in renamed else info for name, info in header.items()}, body))
+    tensors = checkpoint.model_tensors
+    monkeypatch.setattr(checkpoint, "model_tensors", lambda config: {**tensors(config), "final_norm.weight": [64]})
+    monkeypatch.setattr(TransformerLM, "to", lambda self, device: pytest.fail("a model was built"))
+    with pytest.raises(InvalidCheckpointError, match="final_norm.weight has the shape"):
+        object.__new__(mi._InferenceWorker)._load_safetensors_model(str(path))
+
+
 def test_a_files_order_of_tensors_doesnt_matter():
     # The library gives the worker its tensors in the order of their places, the header may list them in another
     tables = {"b.wte.weight": [5000, 64], "a.wte.weight": [50257, 64]}

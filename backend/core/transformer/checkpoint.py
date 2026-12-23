@@ -213,4 +213,27 @@ def config_from_checkpoint(
         raise InvalidCheckpointError(
             f"max_seq_len can be {longest:,} at most for a model with these layers, heads and neurons and {parameters:,} parameters"
         )
+    check_tensors(shapes, model_tensors(config))
     return config
+
+
+def model_tensors(config: TransformerConfig) -> dict[str, list[int]]:
+    """The shapes of a model's tensors by name (of one made without values, which costs next to nothing)."""
+    import torch
+
+    from core.transformer.model_torch import TransformerLM
+
+    with torch.device("meta"):
+        return {name: list(tensor.shape) for name, tensor in TransformerLM(config).state_dict().items()}
+
+
+def check_tensors(shapes: Mapping[str, Sequence[int]], tensors: Mapping[str, Sequence[int]]) -> None:
+    """
+    Check that a file's tensors can be loaded into a model (its model_tensors).
+
+    Raises:
+        InvalidCheckpointError: one has a name of the model's and another shape
+    """
+    for name, shape in tensors.items():
+        if name in shapes and list(shapes[name]) != shape:
+            raise InvalidCheckpointError(f"{name} has the shape {list(shapes[name])}, and the model described has {shape}")

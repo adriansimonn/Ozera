@@ -299,7 +299,7 @@ class _InferenceWorker:
         from safetensors import safe_open
 
         from core.transformer.model_torch import TransformerLM
-        from core.transformer.checkpoint import config_from_checkpoint
+        from core.transformer.checkpoint import check_tensors, config_from_checkpoint, model_tensors
 
         state_dict = load_file(checkpoint_path)
         with safe_open(checkpoint_path, framework="pt") as f:
@@ -309,19 +309,20 @@ class _InferenceWorker:
         shapes = {key: list(t.shape) for key, t in state_dict.items()}
         config = config_from_checkpoint(metadata, shapes, os.path.getsize(checkpoint_path))
 
+        # Map state dict keys if needed
+        tensors = model_tensors(config)
+        mapped_state_dict = self._map_safetensors_state_dict(state_dict, tensors)
+        check_tensors({key: list(t.shape) for key, t in mapped_state_dict.items()}, tensors)
+
         # Create model and load state dict
         model = TransformerLM(config).to("cuda")
-
-        # Map state dict keys if needed
-        mapped_state_dict = self._map_safetensors_state_dict(state_dict, model)
         model.load_state_dict(mapped_state_dict, strict=False)
 
         return model, config
 
-    def _map_safetensors_state_dict(self, state_dict: dict, model) -> dict:
-        """Map safetensors state dict keys to our model's expected keys."""
-        # Get the expected keys from our model
-        model_keys = set(model.state_dict().keys())
+    def _map_safetensors_state_dict(self, state_dict: dict, tensors: dict) -> dict:
+        """Map safetensors state dict keys to our model's expected keys (tensors: its model_tensors)."""
+        model_keys = set(tensors)
 
         # If keys already match, return as-is
         if set(state_dict.keys()) == model_keys:
