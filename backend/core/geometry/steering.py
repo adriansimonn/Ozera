@@ -337,6 +337,9 @@ def plan_steering(
     continuations = _continuations(
         target, eval_template, concept["values"][source], concept["values"], chat_template, prompts[source].ids,
     )
+    # A value the model has no token for can't be read, as one that starts like another can't
+    known = target.vocab()[0]
+    continuations = [c if c and max(c) < known else None for c in continuations]
     prefix, first_tokens, readable = readout_tokens(continuations)
     if len(readable) < 2:
         values = concept["values"]

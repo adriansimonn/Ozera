@@ -100,7 +100,7 @@ class ProbeTarget:
         return []
 
     def vocab(self) -> tuple[int, set[int]]:
-        """(the vocabulary's size, the IDs in it that are special tokens)."""
+        """(how many tokens both the tokenizer and the model know, the IDs in it that are special tokens)."""
         raise NotImplementedError
 
     def lens_model(self):
@@ -309,7 +309,9 @@ class OpenSourceTarget(ProbeTarget):
         return list(self.tokenizer("")["input_ids"])
 
     def vocab(self) -> tuple[int, set[int]]:
-        return len(self.tokenizer), set(self.tokenizer.all_special_ids)
+        # Gemma 3's tokenizer has an image token its text models have no row for
+        rows = self.loader.model.get_input_embeddings().num_embeddings
+        return min(len(self.tokenizer), rows), set(self.tokenizer.all_special_ids)
 
     def lens_model(self):
         from core.lens import LensModel
@@ -342,7 +344,7 @@ def encode_texts(target: ProbeTarget, texts: Sequence[str], chat_template: bool,
     Tokenize texts for a target.
 
     Raises:
-        ProbeInputError: a sequence is longer than the target can read
+        ProbeInputError: a sequence is longer than the target can read, or has a token it doesn't know
     """
     if read_span not in READ_SPANS:
         raise ProbeInputError(f"Unknown read span: {read_span}")
@@ -352,6 +354,13 @@ def encode_texts(target: ProbeTarget, texts: Sequence[str], chat_template: bool,
         raise ProbeInputError(
             f"{len(too_long)} example(s) are longer than {target.max_tokens} tokens "
             f"(the first is example {too_long[0] + 1}); shorten or remove them"
+        )
+    known = target.vocab()[0]
+    unknown = [i for i, e in enumerate(encoded) if max(e.ids, default=0) >= known]
+    if unknown:
+        raise ProbeInputError(
+            f"{len(unknown)} example(s) have a token this model doesn't know, its vocabulary has {known:,} "
+            f"(the first is example {unknown[0] + 1}); change or remove them"
         )
     return encoded
 

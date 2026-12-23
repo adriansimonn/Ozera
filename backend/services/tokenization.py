@@ -103,9 +103,11 @@ async def ozera_counts(db: Session, texts: Sequence[str]) -> list[int]:
 class HubVocabulary:
     """What preparing pairs needs of an open-weight model, from its tokenizer alone (see OzeraVocabulary)."""
 
-    def __init__(self, tokenizer, max_tokens: int):
+    def __init__(self, tokenizer, max_tokens: int, vocab_size: int):
         self.tokenizer = tokenizer
         self.max_tokens = max_tokens
+        # Tokens the model has embeddings for (Gemma 3's tokenizer has one more, for images)
+        self.vocab_size = vocab_size
 
     def encode_ids(self, text: str) -> list[int]:
         # With the tokenizer's own special tokens (a BOS where it adds one), as the workers encode plain text
@@ -119,7 +121,7 @@ class HubVocabulary:
 
     def vocab(self) -> tuple[int, set[int]]:
         special = {token_id for token_id, token in self.tokenizer.get_added_tokens_decoder().items() if token.special}
-        return self.tokenizer.get_vocab_size(with_added_tokens=True), special
+        return min(self.tokenizer.get_vocab_size(with_added_tokens=True), self.vocab_size), special
 
 
 def _load(model_id: str):
@@ -158,5 +160,5 @@ def vocabulary(model_id: str, max_seq_len: Optional[int] = None, vocab_size: Opt
     """
     if model_id in OPEN_SOURCE_MODELS:
         tokenizer = _tokenizers.get(model_id)
-        return HubVocabulary(tokenizer, MAX_PROMPT_TOKENS) if tokenizer is not None else None
+        return HubVocabulary(tokenizer, MAX_PROMPT_TOKENS, OPEN_SOURCE_MODELS[model_id].vocab_size) if tokenizer is not None else None
     return OzeraVocabulary(get_tokenizer(), min(MAX_PROMPT_TOKENS, max_seq_len or MAX_PROMPT_TOKENS), vocab_size)

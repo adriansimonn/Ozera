@@ -97,6 +97,7 @@ def _first_token(target, prompt: str, prompt_ids: list[int], answer: str) -> Opt
 
 def _text_pairs(target, rows: Sequence[dict]) -> tuple[list[Pair], list[dict]]:
     limit = min(MAX_PROMPT_TOKENS, target.max_tokens)
+    known = target.vocab()[0]
     pairs, dropped = [], []
 
     def drop(index: int, reason: str) -> None:
@@ -113,12 +114,18 @@ def _text_pairs(target, rows: Sequence[dict]) -> tuple[list[Pair], list[dict]]:
         if clean_ids == corrupted_ids:
             drop(index, "its prompts are the same tokens")
             continue
+        if max(clean_ids + corrupted_ids) >= known:
+            drop(index, "its prompts have a token this model doesn't know")
+            continue
         correct_id = incorrect_id = None
         if row.get("correct") is not None:
             correct_id = _first_token(target, row["clean"], clean_ids, row["correct"])
             incorrect_id = _first_token(target, row["clean"], clean_ids, row["incorrect"])
             if correct_id is None or incorrect_id is None:
                 drop(index, "an answer doesn't start a new token after the prompt")
+                continue
+            if max(correct_id, incorrect_id) >= known:
+                drop(index, "an answer starts with a token this model doesn't know")
                 continue
             if correct_id == incorrect_id:
                 drop(index, f"its answers start with the same token ({target.token_text(correct_id)!r})")
