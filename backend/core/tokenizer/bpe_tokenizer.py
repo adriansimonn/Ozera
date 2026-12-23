@@ -4,8 +4,42 @@ BPE Tokenizer for Ozera models.
 Uses GPT-2's tokenizer (via tiktoken) for efficient subword tokenization.
 """
 
+import re
+
 import tiktoken
-from typing import List, Union
+from typing import Iterator, List, Union
+
+# A longer text is encoded in pieces of one to two times this many characters, so that the time
+# and memory it takes grow with its length, whatever it is made of
+PIECE_CHARS = 20_000
+
+# Two characters a text can be cut between without changing a token. GPT-2's pattern splits a text
+# into words, numbers, signs and white space, which are encoded one by one, and starts a new one
+# here whatever else is around: at white space after anything else, at a sign after a letter or a
+# digit (but not at "|", which follows a letter inside <|endoftext|>), at a digit after a letter,
+# and at Chinese and Japanese punctuation, whose texts have no spaces. Only characters that every
+# version of Unicode puts in the same class are named.
+_CUT = re.compile(
+    r"\S[ \t\r\n]"
+    r"|[0-9A-Za-z][!-/:-@\[-`{}~]"
+    r"|[A-Za-z][0-9]"
+    r"|[ぁ-ゖァ-ヺ一-龥][、。，！？]"
+)
+
+
+def pieces(text: str, chars: int) -> Iterator[str]:
+    """
+    A text in pieces of `chars` to twice as many characters: cut where that changes no token
+    (_CUT), and anywhere only where `chars` characters hold no such place (an endless word, say).
+    """
+    start = 0
+    while len(text) - start > chars:
+        end = start + chars
+        place = _CUT.search(text, end - 1, end + chars)
+        end = place.start() + 1 if place else end + chars
+        yield text[start:end]
+        start = end
+    yield text[start:]
 
 
 class BPETokenizer:
@@ -40,7 +74,22 @@ class BPETokenizer:
         Returns:
             List of token IDs
         """
-        return self.tokenizer.encode(text, allowed_special="all")
+        ids: List[int] = []
+        for piece in pieces(text, PIECE_CHARS):
+            ids += self.tokenizer.encode(piece, allowed_special="all")
+        return ids
+
+    def count(self, text: str) -> int:
+        """
+        How many tokens a text has, without keeping them (a large file's take gigabytes as a list).
+
+        Args:
+            text: Input text
+
+        Returns:
+            Number of token IDs encode gives
+        """
+        return sum(len(self.tokenizer.encode(piece, allowed_special="all")) for piece in pieces(text, PIECE_CHARS))
 
     def decode(self, token_ids: Union[List[int], List[List[int]]]) -> str:
         """
