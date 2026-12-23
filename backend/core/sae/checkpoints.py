@@ -170,7 +170,7 @@ def load_sae_checkpoint(
             )
         params = load_file(weights_path, device=device)
     else:
-        params = torch.load(weights_path, map_location=device)
+        params = torch.load(weights_path, map_location=device, weights_only=True)
 
     # Create model
     model = SparseAutoencoderTorch(config)
@@ -203,7 +203,7 @@ def load_training_state(
 
     training_path = checkpoint_dir / "training_state.pt"
     if training_path.exists():
-        return torch.load(training_path, map_location=device)
+        return torch.load(training_path, map_location=device, weights_only=True)
     return None
 
 
