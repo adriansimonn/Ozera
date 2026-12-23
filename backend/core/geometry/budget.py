@@ -9,6 +9,7 @@ within the inference workers' timeouts.
 
 from typing import Optional
 
+from core import deadline
 from core.probes.budget import (
     CHAT_TEMPLATE_TOKENS,
     FIT_FLOPS_PER_SECOND,
@@ -170,6 +171,7 @@ def check_run_size(gpu_tier: str, model_name: str, estimated_seconds: float) -> 
             f"This run is too large for {model_name} (about {estimated_seconds:.0f}s of GPU time; "
             f"the limit is {MAX_RUN_SECONDS[gpu_tier]}s). Use fewer values or templates."
         )
+    deadline.check(estimated_seconds)
 
 
 # Atlas (feature statistics over a corpus): tokens per job, and how long one may be estimated

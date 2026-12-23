@@ -7,6 +7,8 @@ that wouldn't finish within the inference workers' timeouts, so it errs on the s
 
 from typing import Sequence
 
+from core import deadline
+
 from .sweep import CONTROL_SHUFFLES, L2_GRID
 
 
@@ -32,8 +34,9 @@ SECONDS_PER_EXAMPLE = 0.003
 # (warm-started), the refit, and the control task's fits, at up to ~10 steps each
 NEWTON_STEPS_PER_LAYER = 3 * (len(L2_GRID) + 1 + CONTROL_SHUFFLES) * 10
 
-# Longest a run may be estimated to take. The workers time out after 300s (L4) and 600s
-# (A10G) including loading the model, so this leaves room for a cold start and a slow GPU.
+# Longest a run may be estimated to take. The workers end a request after 280s (L4) and 580s
+# (A10G), loading the model and waiting for others included (core.deadline), so this leaves room
+# for a cold start and a slow GPU.
 MAX_RUN_SECONDS = {"l4": 120, "a10g": 240}
 
 # Tokens a chat template adds to each example, for estimates before tokenizing
@@ -201,3 +204,4 @@ def check_run_size(gpu_tier: str, model_name: str, estimated_seconds: float) -> 
             f"This run is too large for {model_name} (about {estimated_seconds:.0f}s of GPU time; "
             f"the limit is {MAX_RUN_SECONDS[gpu_tier]}s). Use fewer or shorter examples."
         )
+    deadline.check(estimated_seconds)

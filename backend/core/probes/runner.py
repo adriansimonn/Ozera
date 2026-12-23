@@ -12,6 +12,8 @@ from typing import Iterator, Sequence
 
 import torch
 
+from core import deadline
+
 from .budget import MAX_SEQUENCE_TOKENS, ProbeInputError
 from .capture import ResidualReader
 from .pooling import POOLINGS, pool_hidden, pool_scores
@@ -236,7 +238,7 @@ class OpenSourceTarget(ProbeTarget):
 
     def lock(self):
         # Hooks on the shared model must not see other requests' forward passes
-        return self.loader.lock
+        return deadline.held(self.loader.lock)
 
     def encode(self, text: str, chat_template: bool, read_span: str) -> EncodedText:
         if chat_template:
