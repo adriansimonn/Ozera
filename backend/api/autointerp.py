@@ -794,7 +794,7 @@ async def submit_job(
     The job counts its requests first, holding what that can cost; then it holds its upper bound
     (every request's exact input and max_tokens of output at batch prices, with markup) before
     anything is sent, and fails if the balance doesn't cover it. When it ends it's charged its
-    reported usage and CPU time, and refunded the rest. Poll GET /autointerp/jobs/{id}.
+    reported usage and CPU time, and refunded the rest. Poll POST /autointerp/status.
 
     With selection kind "communities", the job names the atlas's communities instead: one
     request per community with enough explained features, from the explanations stored now

@@ -16,7 +16,7 @@ A job can instead name the atlas's communities from the explanations already sto
 kind "communities"): its naming requests ride in the explain batches, and its names are imported
 with its results.
 
-The status endpoints advance a job when it's polled, and the reconciler advances any nobody polls.
+The status endpoint advances a job when it's polled, and the reconciler advances any nobody polls.
 Each step runs once however many polls race it: a stage is claimed before it's started, and a
 stage's end is recorded under the job's row lock (read afresh: populate_existing), committed
 with no await in between (sessions are synchronous on the event loop).
