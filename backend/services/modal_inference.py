@@ -174,30 +174,49 @@ def _stream_open_source(run: Callable, tokenizer, skip_special_tokens: bool) -> 
 def _method(method: Callable):
     """
     @modal.method(), with what every request of a worker needs around it: when one fails, a look at
-    whether the container's GPU still answers (see core.gpu).
+    whether the container's GPU still answers (see core.gpu); when it ran out of memory, room for the
+    next one (which the models the container keeps would otherwise take until it is idle).
     """
-    def failed():
-        from core import gpu
-
-        gpu.retire_if_broken()
-
     if inspect.isgeneratorfunction(method):
         @functools.wraps(method)
         def run(self, *args, **kwargs):
             try:
                 yield from method(self, *args, **kwargs)
-            except Exception:
-                failed()
-                raise
+                return
+            except Exception as e:
+                if not _ran_out_of_memory(e):
+                    raise
+            self._forget_models()
+            raise _no_memory()
     else:
         @functools.wraps(method)
         def run(self, *args, **kwargs):
             try:
                 return method(self, *args, **kwargs)
-            except Exception:
-                failed()
-                raise
+            except Exception as e:
+                if not _ran_out_of_memory(e):
+                    raise
+            # (outside the except block: the error held on to what the run had put on the GPU)
+            self._forget_models()
+            raise _no_memory()
     return modal.method()(run)
+
+
+def _ran_out_of_memory(error: Exception) -> bool:
+    import torch
+
+    from core import gpu
+
+    if isinstance(error, torch.cuda.OutOfMemoryError):
+        return True
+    gpu.retire_if_broken()
+    return False
+
+
+def _no_memory() -> Exception:
+    from core.input_guard import RunRefused
+
+    return RunRefused("The GPU ran out of memory for this run beside the others on it. Make it smaller, or try again in a few minutes")
 
 
 class _InferenceWorker:

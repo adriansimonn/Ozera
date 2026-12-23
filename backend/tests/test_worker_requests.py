@@ -8,6 +8,7 @@ Run from backend/: python -m pytest tests/test_worker_requests.py
 import inspect
 import os
 import sys
+import weakref
 from types import SimpleNamespace
 
 import pytest
@@ -389,3 +390,200 @@ def test_every_route_shows_why_a_run_was_refused():
     for module in (api.attribution, api.diff):
         refused = module._run_errors("model diff")(RunRefused("mine doesn't know one of this text's tokens"))
         assert (refused.status_code, refused.detail) == (400, "mine doesn't know one of this text's tokens")
+
+
+# Room on the GPU
+
+GB = 1e9
+# What each of the larger GPU's models takes in half precision
+LARGE = {"smollm3-3b": 6.15, "smollm3-3b-it": 6.15, "qwen3-4b": 8.04, "qwen3-4b-it": 8.04}
+
+
+class _Card:
+    """A GPU's memory: what is put on it stays as long as something holds it, and what doesn't fit raises what PyTorch raises."""
+
+    def __init__(self, size: float):
+        self.size, self.held = size, {}
+
+    def put(self, thing, size: float):
+        if self.free() < size:
+            raise torch.cuda.OutOfMemoryError("CUDA out of memory")
+        self.held[id(thing)] = size
+        weakref.finalize(thing, self.held.pop, id(thing))
+        return thing
+
+    def free(self) -> float:
+        return self.size - sum(self.held.values())
+
+
+class _Loader:
+    """An open-weight model as the worker caches it."""
+
+
+@pytest.fixture()
+def card(monkeypatch):
+    from core import gpu
+
+    made = _Card(23.2 * GB)
+    monkeypatch.setattr(gpu, "free_bytes", made.free)
+    monkeypatch.setattr(gpu, "total_bytes", lambda: made.size)
+    return made
+
+
+@pytest.fixture()
+def large(worker, card, monkeypatch):
+    """The larger GPU's worker, whose models take their real sizes; `loads` lists the loads, whether they worked or not."""
+    loads = []
+
+    def load(model_id):
+        loads.append(model_id)
+        # A load that fails has put some of it there already, which its error's frames hold
+        part = card.put(_Loader(), 1 * GB)
+        loader = card.put(_Loader(), LARGE[model_id] * GB)
+        del part
+        worker.itself._os_loaders[model_id] = loader
+        return loader
+
+    monkeypatch.setattr(worker.itself, "_load_open_source_model", load)
+    return SimpleNamespace(get=worker.itself._get_open_source_loader, cached=lambda: set(worker.itself._os_loaders), loads=loads, itself=worker.itself)
+
+
+def test_a_full_gpu_makes_room_for_the_model_asked_for(large, card):
+    """Three of the four large models fit: the fourth takes the others' place, and a model in use stays whole for the run that has it."""
+    for model_id in ("smollm3-3b", "qwen3-4b", "smollm3-3b-it"):
+        large.get(model_id)
+    running = large.get("smollm3-3b")
+    large.get("qwen3-4b-it")
+    assert large.cached() == {"qwen3-4b-it"} and large.loads[-2:] == ["qwen3-4b-it"] * 2
+    assert card.free() == pytest.approx((23.2 - 8.04 - 6.15) * GB), "only the model in use is still there beside the new one"
+
+    # Asked for again it is the one that is running, not a second copy; once nobody has it, it is loaded again
+    assert large.get("smollm3-3b") is running and len(large.loads) == 5
+    large.itself._forget_models()
+    del running
+    assert card.free() == card.size and large.get("smollm3-3b") is not None and len(large.loads) == 6
+
+
+def test_a_model_that_doesnt_fit_beside_the_runs_is_refused(large, card):
+    running = [large.get("qwen3-4b"), large.get("qwen3-4b-it")]
+    for _ in range(3):
+        with pytest.raises(RunRefused, match="no room for this model beside the runs"):
+            large.get("smollm3-3b")
+    # What the failed loads had put there is gone, and what runs is still the one copy of itself
+    assert len(card.held) == 2 and large.get("qwen3-4b") is running[0]
+
+
+def test_customers_models_and_saes_make_room_too(worker, card, monkeypatch):
+    itself = worker.itself
+    itself._os_loaders["smollm-135m"] = card.put(_Loader(), 23 * GB)
+
+    def load(model_id, owner_id, version):
+        model = card.put(TransformerLM(SMALL), 1 * GB)
+        itself._models[(model_id, owner_id, version)] = (model, SMALL)
+        return model, SMALL
+
+    monkeypatch.setattr(itself, "_load_model", load)
+    model, config = itself._get_model("mine", 1, "v1")
+    assert not itself._os_loaders and config is SMALL
+    itself._forget_models()
+    assert not itself._models and itself._get_model("mine", 1, "v1") == (model, SMALL), "the model a run holds is the one the next run gets"
+
+    # An SAE; the last one kept goes first, as before
+    import core.probes.sae as saes
+
+    itself._probe_sae = ("/before", _Loader(), {})
+    itself._os_loaders["smollm-135m"] = card.put(_Loader(), 22 * GB)
+    monkeypatch.setattr(saes, "load_sae", lambda directory, hidden_dim, device: (card.put(_Loader(), 1 * GB), {"directory": directory}))
+    monkeypatch.setattr(os.path, "exists", lambda path: True)
+    sae, metadata = itself._load_probe_sae({"kind": "ozera", "model": "nano", "layer": 0}, 32, "cpu")
+    assert not itself._os_loaders and itself._load_probe_sae({"kind": "ozera", "model": "nano", "layer": 0}, 32, "cpu")[0] is sae
+
+    # Two models at once, for a comparison
+    from core.diff.budget import DiffInputError
+
+    itself._os_loaders["smollm-135m"] = card.put(_Loader(), 20 * GB)
+    itself._gpu_room(15 * GB, "the second model")
+    assert not itself._os_loaders
+    itself._os_loaders["smollm-135m"] = card.put(_Loader(), 1 * GB)
+    with pytest.raises(DiffInputError, match="no room for the second model"):
+        itself._gpu_room(30 * GB, "the second model")
+    assert itself._os_loaders, "what would never fit costs the others nothing"
+
+
+def test_a_run_that_runs_out_of_memory_says_so_and_leaves_room(worker, card, monkeypatch):
+    itself = worker.itself
+    for name in ("generate_stream", "score_probe"):
+        itself._os_loaders["smollm-135m"] = card.put(_Loader(), 20 * GB)
+        monkeypatch.setattr(itself, "_get_model", lambda *a: card.put(_Loader(), 1 * GB) and card.put(_Loader(), 5 * GB))
+        with pytest.raises(RunRefused, match="ran out of memory"):
+            worker.run(name, **MINE, **_runs(KNOWN)[name])
+        assert not itself._os_loaders and card.free() == card.size
+
+
+class _Fits:
+    """A loader whose generation takes what eager attention takes on the card."""
+
+    def __init__(self, card, model_id: str):
+        from core.open_source.qwen import QwenLoader
+
+        self.loader = QwenLoader(model_id, device="cpu")
+        weights = card.put(torch.nn.Parameter(torch.zeros(1)), 0)
+        self.loader.model = SimpleNamespace(
+            config=SimpleNamespace(head_dim=128), generate=self.generate,
+            parameters=lambda: iter([SimpleNamespace(numel=lambda: int(4.02 * GB), element_size=lambda: 2)]),
+        )
+        self.card, self.weights, self.passes = card, weights, []
+        self.loader.tokenizer = SimpleNamespace(eos_token_id=0, convert_tokens_to_ids=lambda token: None, decode=lambda ids, **k: "", unk_token_id=None)
+
+    def generate(self, input_ids, max_new_tokens, use_cache, **kwargs):
+        c, tokens = self.loader.config, input_ids.shape[1] + (0 if use_cache else max_new_tokens)
+        attention = self.card.put(_Loader(), 10.4 * c.num_heads * tokens ** 2 + 4 * c.num_layers * c.num_kv_heads * 128 * tokens)
+        self.passes.append(tokens)
+        del attention
+        return torch.zeros(1, input_ids.shape[1] + max_new_tokens, dtype=torch.long)
+
+    def ask(self, tokens: int, new: int = 1, use_cache: bool = True):
+        inputs = SimpleNamespace(input_ids=torch.ones(1, tokens, dtype=torch.long))
+        return self.loader._generate(inputs, new, 0.0, None, None, False, False, None, use_cache=use_cache)
+
+
+def test_a_text_with_no_room_is_refused_with_the_length_that_fits(card):
+    fits = _Fits(card, "qwen3-4b")
+    made_room = []
+    model, others = card.put(_Loader(), 8.04 * GB), [card.put(_Loader(), 12.3 * GB)]
+    fits.loader.make_room = lambda: (made_room.append(True), others.clear())
+
+    # A text for an empty card: the models nobody runs go, and it is read
+    fits.ask(3000, new=200)
+    assert made_room == [True] and fits.passes == [3000]
+    # One that doesn't fit even then never reaches the GPU, and costs nobody their models
+    with pytest.raises(RunRefused) as refused:
+        fits.ask(9000)
+    room = int(str(refused.value).split("room for about ")[1].split(" ")[0].replace(",", ""))
+    assert "9,000 tokens long, and Qwen3 4B" in str(refused.value) and made_room == [True] and fits.passes == [3000]
+    # The length it names is one that works, and not much less than what does
+    assert 6000 < room < 7000 and fits.ask(room) and fits.passes[-1] == room
+    with pytest.raises(RunRefused):
+        fits.ask(room + 2)
+
+    # Without the cache every step reads the whole sequence: the new tokens count
+    fits.ask(room - 500, new=499, use_cache=False)
+    with pytest.raises(RunRefused):
+        fits.ask(room - 500, new=520, use_cache=False)
+    del model
+
+
+def test_a_pass_that_runs_out_of_memory_after_all_holds_nothing(card):
+    """Another request can take the room between the look and the pass: the error lets go of what the pass had put there."""
+    fits = _Fits(card, "qwen3-4b")
+    before = card.free()
+
+    def generate(*args, **kwargs):
+        half = card.put(_Loader(), 10 * GB)
+        card.put(_Loader(), 20 * GB)
+        return half
+
+    fits.loader.model.generate = generate
+    with pytest.raises(RunRefused, match="no memory left for this text right now") as refused:
+        fits.ask(100)
+    assert card.free() == before and refused.value is not None
