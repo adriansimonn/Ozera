@@ -6,6 +6,7 @@ Run from backend/: python -m pytest tests/test_worker_requests.py
 
 import inspect
 import os
+import subprocess
 import sys
 import weakref
 from types import SimpleNamespace
@@ -924,3 +925,24 @@ def test_the_worker_loads_a_model_beside_others(worker, monkeypatch):
     finally:
         torch.set_default_dtype(torch.float32)
     assert others == [torch.float32]
+
+
+def test_a_container_has_imported_everything_before_its_first_requests():
+    """Several of them importing a package and its parts side by side could fail one: only modules that import nothing of core's are left to them."""
+    ran = subprocess.run([sys.executable, "-c", """
+import ast, inspect, os, sys
+from services import modal_inference as mi
+raw = mi._InferenceWorker.__dict__["setup"]._get_raw_f()
+raw(object.__new__(mi._InferenceWorker))
+sources = {mi.__file__} | {m.__file__ for name, m in list(sys.modules.items()) if name.startswith("core.")}
+later = set()
+for source in sources:
+    for function in ast.walk(ast.parse(open(source, encoding="utf-8").read())):
+        if isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for node in ast.walk(function):
+                if isinstance(node, ast.ImportFrom) and node.level == 0 and (node.module or "").startswith("core"):
+                    names = [node.module] if node.module != "core" else [f"core.{a.name}" for a in node.names]
+                    later |= {".".join(name.split(".")[:2]) for name in names}
+print(len(sources) > 40, sorted(name for name in later if name not in sys.modules and os.path.isdir(name.replace(".", "/"))))
+"""], cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))), capture_output=True, text=True, timeout=120)
+    assert ran.stdout.split("\n")[0] == "True []", ran.stdout + ran.stderr

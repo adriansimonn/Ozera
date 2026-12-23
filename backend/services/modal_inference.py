@@ -303,6 +303,9 @@ class _InferenceWorker:
         import sys
         sys.path.insert(0, "/app/backend")
 
+        # Every package the requests import from, now: when several first requests import a package and its parts side
+        # by side, Python can fail one of them
+        from core import attribution, diff, geometry, lens, open_source, patching, probes, runs, sae, transformer  # noqa: F401
         from core.tokenizer import get_tokenizer
         self._tokenizer = get_tokenizer()
 
