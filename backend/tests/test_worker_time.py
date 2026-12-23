@@ -271,7 +271,8 @@ def test_a_text_whose_time_is_up_keeps_what_it_has(clocked, monkeypatch):
         assert items[-1]["finish_reason"] == "time" and items[-1]["generated_tokens"] == (100 - margin) // 10 + 1
     assert items[-1]["activations"] and len(items[-1]["tokens"]) == items[-1]["prompt_tokens"] + items[-1]["generated_tokens"]
 
-    # One whose time was up before its first word (its model took that long to load) is an error, not an empty text
+    # One whose time was up before its first word (its model took that long to load) is an error, not an empty text,
+    # and so is one with a few of the words it was to write
     get = mi._InferenceWorker._get_model
     monkeypatch.setattr(mi._InferenceWorker, "_get_model", lambda self, *args: (get(self, *args), setattr(clock, "now", clock.now + 95))[0])
     for name in ("generate_stream", "generate_with_activations"):

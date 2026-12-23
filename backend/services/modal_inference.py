@@ -150,13 +150,16 @@ class _StopWatcher:
         self._closed.set()
 
 
-def _check_turn(finish_reason: Optional[str], generated_tokens: int) -> None:
-    """A generation whose time was up before its turn came is an error (RunRefused), and refunded, not an empty text to pay for."""
+def _check_turn(finish_reason: Optional[str], generated_tokens: int, max_tokens: int) -> None:
+    """
+    A generation whose time was up before or just after its turn came, before a tenth of what it may
+    write, is an error (RunRefused), and refunded: not a few words to pay for.
+    """
     from core.deadline import BUSY
     from core.input_guard import RunRefused
     from core.transformer.sampling import FINISH_TIME
 
-    if finish_reason == FINISH_TIME and generated_tokens == 0:
+    if finish_reason == FINISH_TIME and generated_tokens < max(1, max_tokens / 10):
         raise RunRefused(BUSY)
 
 
@@ -730,7 +733,7 @@ class _InferenceWorker:
                         pieces.append(item)
                         yield item
                     elif "event" not in item:
-                        _check_turn(item["finish_reason"], item["generated_tokens"])
+                        _check_turn(item["finish_reason"], item["generated_tokens"], max_tokens)
                         if not report_usage:
                             continue
                         yield {
@@ -763,7 +766,7 @@ class _InferenceWorker:
                 yield from monitor.take_events()
 
             generated_tokens = stream.input_ids.size(1) - len(prompt_ids)
-            _check_turn(stream.finish_reason, generated_tokens)
+            _check_turn(stream.finish_reason, generated_tokens, max_tokens)
             if report_usage:
                 yield {
                     "prompt_tokens": len(prompt_ids),
@@ -901,7 +904,7 @@ class _InferenceWorker:
                     if monitor is not None:
                         yield from monitor.take_events()
                     if isinstance(item, dict) and "event" not in item:
-                        _check_turn(item["finish_reason"], item["generated_tokens"])
+                        _check_turn(item["finish_reason"], item["generated_tokens"], max_tokens)
                         item["model"] = model_id
                         item["top_k"] = top_k
                         item["top_p"] = top_p
@@ -933,7 +936,7 @@ class _InferenceWorker:
 
             input_ids = stream.input_ids
             token_list = input_ids[0].cpu().tolist()
-            _check_turn(stream.finish_reason, len(token_list) - len(prompt_ids))
+            _check_turn(stream.finish_reason, len(token_list) - len(prompt_ids), max_tokens)
             result = {
                 "text": self._tokenizer.decode(self._text_ids(token_list, stream.finish_reason)),
                 "prompt": prompt,
