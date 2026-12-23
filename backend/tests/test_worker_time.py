@@ -186,23 +186,61 @@ def test_nobody_waits_for_others_past_their_time(hurried):
 
 def test_nobody_waits_for_an_open_weight_model_past_their_time(hurried, small_open_model):  # noqa: F811
     hurried.itself._os_loaders["smollm-135m"] = small_open_model
-    for name in ("score_probe", "steer_probe", "run_patching_experiment", "generate_stream", "generate_with_activations"):
-        request = _runs("ab")[name]
+    probe = {"layer": 0, "weights": [0.1] * 32, "bias": 0.0}
+    for name, more in (
+        ("score_probe", {}), ("steer_probe", {}), ("run_patching_experiment", {}), ("generate_stream", {}), ("generate_with_activations", {}),
+        ("generate_stream", {"probe": probe}), ("generate_with_activations_stream", {"probe": probe}),
+    ):
+        request = {**_runs("ab")[name], **more}
         _, waited = _while_held(small_open_model.lock, lambda: hurried.run(name, model_id="smollm-135m", **request))
         assert 0.3 < waited < 3, name
     # Nothing is left held behind them, and their turn comes when the others are done
     assert hurried.run("generate_with_activations", model_id="smollm-135m", prompt="ab", max_tokens=1)["generated_tokens"] == 1
 
 
-def test_a_text_stopped_while_it_waits_gives_up_its_place():
+def _loader(generate=None):
+    """An open-weight model's loader, whose generation is a stand-in."""
     from core.open_source.smollm import SmolLMLoader
+
+    loader = SmolLMLoader("smollm-135m", device="cpu")
+    loader.model, loader.tokenizer = object(), SimpleNamespace(decode=lambda ids, **kwargs: "")
+    loader.encode_prompt = lambda prompt: SimpleNamespace(input_ids=torch.ones(1, 2, dtype=torch.long))
+    loader._generate = generate
+    return loader
+
+
+def test_texts_have_their_turn_in_the_order_they_came():
+    """Whoever has waited longest goes first: with a limit on the wait, it would be the one told that the worker is busy."""
+    order = []
+
+    def generate(inputs, new_tokens, *args, **kwargs):
+        order.append(new_tokens)
+        with loader.turn():  # (as the patching engine does, which holds the model already)
+            time.sleep(0.02)
+        return inputs.input_ids[0], "length"
+
+    loader, threads = _loader(generate), []
+    with loader.lock:
+        for number in range(8):
+            threads.append(threading.Thread(target=loader.generate, args=("ab", number)))
+            threads[-1].start()
+            while len(loader._line) <= number:
+                time.sleep(0.005)
+        # One that gives up leaves the line whole
+        gave_up = []
+        thread = threading.Thread(target=lambda: gave_up.append(loader.generate("ab", 99, should_stop=lambda: len(loader._line) > 8)))
+        thread.start()
+        thread.join()
+        assert gave_up[0]["generated_tokens"] == 0
+    for thread in threads:
+        thread.join()
+    assert order == list(range(8)) and not loader._line
+
+
+def test_a_text_stopped_while_it_waits_gives_up_its_place():
     from core.transformer.sampling import FINISH_STOP
 
-    small_open_model = SmolLMLoader("smollm-135m", device="cpu")
-    small_open_model.model, small_open_model.tokenizer = object(), SimpleNamespace(decode=lambda ids, **kwargs: "")
-    small_open_model.encode_prompt = lambda prompt: SimpleNamespace(input_ids=torch.ones(1, 2, dtype=torch.long))
-
-    taken, done = threading.Event(), threading.Event()
+    small_open_model, taken, done = _loader(), threading.Event(), threading.Event()
 
     def hold():
         with small_open_model.lock:
@@ -278,6 +316,52 @@ def test_what_takes_long_between_passes_looks_too(monkeypatch):
                 work()
 
 
+def test_long_comparisons_of_predictions_look_too(monkeypatch):
+    """Between the parts of a text's tokens, whose whole vocabulary is compared after a pass has ended."""
+    from core.diff import components
+    from core.probes import ablation
+
+    looks, look = [], deadline.check
+    monkeypatch.setattr(deadline, "check", lambda *seconds: (looks.append(seconds), look(*seconds)))
+    target = SimpleNamespace(logits=lambda hidden: hidden)
+    monkeypatch.setattr(ablation, "KL_CHUNK", 2)
+    ablation._prediction_shift(target, torch.randn(7, 5), torch.randn(7, 5))
+    assert len(looks) == 4
+
+    seen = {}
+    for chunk in (1000, 2):
+        monkeypatch.setattr(components, "KL_CHUNK", chunk)
+        looks.clear()
+        _tiny_directions()
+        seen[chunk] = len(looks)
+    assert seen[2] > seen[1000]
+
+
+def _tiny_directions():
+    from core import diff
+    from core.probes.runner import OzeraTarget
+    from core.tokenizer import get_tokenizer
+    from tests.test_shared_models import TEXTS
+
+    base, other = (OzeraTarget(_model(seed), CONFIG, get_tokenizer()) for seed in (0, 1))
+    return diff.directions(base, other, "l4", ("a", "b"), TEXTS, 1)
+
+
+def test_a_run_whose_estimate_no_longer_fits_isnt_started():
+    """In every lab: it would take minutes of GPU time and end with nothing."""
+    from core.attribution import budget as attribution
+    from core.diff import budget as diff
+    from core.geometry import budget as geometry
+    from core.probes import budget as probes
+
+    for lab in (attribution, diff, geometry, probes):
+        with deadline.until(time.monotonic() + 60):
+            lab.check_run_size("l4", "nano", 50)
+            with pytest.raises(RunRefused, match="busy with other runs"):
+                lab.check_run_size("l4", "nano", 70)
+        lab.check_run_size("l4", "nano", 70)  # (the backend's own check has no request's time to look at)
+
+
 def test_an_sae_that_wouldnt_be_loaded_in_time_isnt(tmp_path, monkeypatch):
     import json
 
@@ -310,7 +394,7 @@ def test_a_store_that_never_answers_doesnt_hold_a_request(monkeypatch):
     target = {"sink": "put", "parts": {"core": {"url": "https://store.invalid/x", "headers": {}}}}
     with deadline.until(clock.now + 25):
         result = capture.deliver({"core": b"data"}, target)
-    assert timeouts == [25] and result["stored"] is False and result["parts"] == {"core": b"data"}
+    assert timeouts == [pytest.approx(25)] and result["stored"] is False and result["parts"] == {"core": b"data"}
     timeouts.clear()
     assert capture.deliver({"core": b"data"}, target)["stored"] is False and timeouts == [capture.UPLOAD_TIMEOUT_SECONDS] * capture.UPLOAD_ATTEMPTS
 
@@ -323,3 +407,21 @@ def test_a_stored_visualization_says_why_its_text_ended(small_open_model):  # no
             "ab", max_new_tokens=9, do_sample=False, stop_at_eos=False, pack=True, should_stop=lambda: (looks.append(1), reason if len(looks) > 3 else None)[1],
         )
         assert result["finish_reason"] == result["capture"].core["metadata"]["finish_reason"] == reason and 0 < result["generated_tokens"] < 9
+
+
+def test_a_slow_store_doesnt_hold_a_request_either(monkeypatch):
+    """One that takes a little of the body at a time never runs into the limit for one step of the write."""
+    from core.runs import capture
+
+    slow = threading.Event()
+    monkeypatch.setattr(capture.urllib.request, "urlopen", lambda request, timeout: slow.wait(20))
+    target = {"sink": "put", "parts": {name: {"url": "https://store.invalid/x", "headers": {}} for name in ("core", "attn/000.bin")}}
+    began = time.monotonic()
+    with deadline.until(began + 0.3):
+        result = capture.deliver({"core": b"a", "attn/000.bin": b"b"}, target)
+        # (nested as nothing is today: the request's own deadline is the one that stays)
+        with deadline.until(began + 100):
+            pass
+        assert deadline.left() < 1
+    slow.set()
+    assert time.monotonic() - began < 5 and result["stored"] is False and result["parts"]["core"] == b"a"
