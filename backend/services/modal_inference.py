@@ -52,6 +52,8 @@ inference_image = (
     # Bake the GPT-2 BPE files into the image so cold starts don't download them
     .env({"TIKTOKEN_CACHE_DIR": "/root/tiktoken_cache"})
     .run_commands("python -c \"import tiktoken; tiktoken.get_encoding('gpt2')\"")
+    # In a layer of its own, so that the ones before it stay as they were built
+    .pip_install("tiktoken==0.14.0")
     .add_local_dir(os.path.join(BACKEND_DIR, "core"), remote_path="/app/backend/core")
     .add_local_dir(os.path.join(BACKEND_DIR, "inference"), remote_path="/app/backend/inference")
 )

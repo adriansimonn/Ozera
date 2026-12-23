@@ -83,6 +83,8 @@ sae_inference_image = (
         "protobuf>=3.20.0",  # For tokenizers
         "h5py>=3.0.0",  # Required for activation buffer
     )
+    # In a layer of its own, so that the ones before it stay as they were built
+    .pip_install("tiktoken==0.14.0")
     .add_local_dir(os.path.join(BACKEND_DIR, "core"), remote_path="/app/backend/core")
     .add_local_dir(os.path.join(BACKEND_DIR, "inference"), remote_path="/app/backend/inference")
 )

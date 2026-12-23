@@ -35,6 +35,8 @@ training_image = (
         "safetensors>=0.4.0",
         "packaging",
     )
+    # In a layer of its own, so that the ones before it stay as they were built
+    .pip_install("tiktoken==0.14.0")
     # Add only the necessary backend code directories
     .add_local_dir(os.path.join(BACKEND_DIR, "core"), remote_path="/app/backend/core")
     .add_local_dir(os.path.join(BACKEND_DIR, "services"), remote_path="/app/backend/services")

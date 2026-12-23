@@ -41,6 +41,8 @@ sae_training_image = (
         "datasets>=2.14.0",      # HuggingFace datasets for The Pile
         "huggingface_hub",       # For dataset access
     )
+    # In a layer of its own, so that the ones before it stay as they were built
+    .pip_install("tiktoken==0.14.0")
     # Add backend code
     .add_local_dir(os.path.join(BACKEND_DIR, "core"), remote_path="/app/backend/core")
     .add_local_dir(os.path.join(BACKEND_DIR, "inference"), remote_path="/app/backend/inference")
