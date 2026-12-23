@@ -215,6 +215,7 @@ async def parse_dataset(
     request: Request,
     file: UploadFile = File(...),
     current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ):
     """
     Read an uploaded CSV/TSV ("text" and "label" columns, optional "group") or JSONL file
@@ -223,7 +224,7 @@ async def parse_dataset(
     Nothing is stored: the rows are sent back to be used in a training request.
     """
     try:
-        parsed = await tokenization.read_file(parse_upload, file.filename or "", await file.read())
+        parsed = await tokenization.read_file(db, parse_upload, file.filename or "", await file.read())
     except DatasetParseError as e:
         raise HTTPException(status_code=400, detail=str(e))
     if len(parsed["rows"]) > MAX_EXAMPLES:

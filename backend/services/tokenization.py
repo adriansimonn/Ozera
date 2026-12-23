@@ -42,22 +42,24 @@ _lock = asyncio.Lock()
 _threads = ThreadPoolExecutor(max_workers=2, thread_name_prefix="tokenize")
 # Uploaded files are read one at a time: a file takes seconds, and many times its size in memory
 _file_thread = ThreadPoolExecutor(max_workers=1, thread_name_prefix="read-file")
-# Characters from which on a request gives its database connection back while they are tokenized
-LONG_CHARS = 20_000
 
 T = TypeVar("T")
 
 
-async def tokenize(db: Session, chars: int, work: Callable[..., T], *args) -> T:
-    """What work(*args) returns, which tokenizes `chars` characters in all: when they are many, with no database connection held."""
-    if chars > LONG_CHARS:
-        db.commit()
-    return await asyncio.get_running_loop().run_in_executor(_threads, work, *args)
+async def _wait(threads: ThreadPoolExecutor, db: Session, work: Callable[..., T], *args) -> T:
+    # The request's database connection goes back first: a queue here must not hold those that others need
+    db.commit()
+    return await asyncio.get_running_loop().run_in_executor(threads, work, *args)
 
 
-async def read_file(work: Callable[..., T], *args) -> T:
+async def tokenize(db: Session, work: Callable[..., T], *args) -> T:
+    """What work(*args) returns, which tokenizes a request's texts."""
+    return await _wait(_threads, db, work, *args)
+
+
+async def read_file(db: Session, work: Callable[..., T], *args) -> T:
     """What work(*args) returns, which reads (parses, counts) an uploaded file."""
-    return await asyncio.get_running_loop().run_in_executor(_file_thread, work, *args)
+    return await _wait(_file_thread, db, work, *args)
 
 
 async def ozera_counts(db: Session, texts: Sequence[str]) -> list[int]:
@@ -66,7 +68,7 @@ async def ozera_counts(db: Session, texts: Sequence[str]) -> list[int]:
         tokenizer = get_tokenizer()
         return [tokenizer.count(text) for text in texts]
 
-    return await tokenize(db, sum(map(len, texts)), count)
+    return await tokenize(db, count)
 
 
 class HubVocabulary:
@@ -99,12 +101,8 @@ def _load(model_id: str):
 
 
 async def ensure(model_id: str) -> bool:
-    """Load a model's tokenizer if it isn't yet; whether it's there to use. Ozera models' always is."""
-    if model_id not in OPEN_SOURCE_MODELS:
-        # The first time in a process its files are read (the image holds them)
-        await asyncio.get_running_loop().run_in_executor(_threads, get_tokenizer)
-        return True
-    if model_id in _tokenizers:
+    """Load an open-weight model's tokenizer if it isn't yet; whether it's there to use. Ozera models' always is."""
+    if model_id not in OPEN_SOURCE_MODELS or model_id in _tokenizers:
         return True
     if time.time() - _failed.get(model_id, 0.0) < RETRY_SECONDS:
         return False
@@ -124,7 +122,8 @@ def vocabulary(model_id: str, max_seq_len: Optional[int] = None, vocab_size: Opt
     """
     A model's vocabulary for preparing pairs and counting tokens, or None for an open-weight
     model whose tokenizer isn't loaded (ensure loads it). max_seq_len and vocab_size: an Ozera
-    or custom model's context window and vocabulary.
+    or custom model's context window and vocabulary. Called in the tokenizer's threads, since an
+    Ozera model's is read from its files the first time.
     """
     if model_id in OPEN_SOURCE_MODELS:
         tokenizer = _tokenizers.get(model_id)

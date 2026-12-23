@@ -1353,7 +1353,6 @@ async def count_tokens(db: Session, user: User, ctx: ToolContext, args: dict) ->
         return ToolOutcome({"error": f"{model}'s tokenizer can't be read on Ozera's backend right now, so its tokens are only "
                                      "counted when a run starts (the run reports the pairs it drops, and charges only for the rest)"},
                            error=True, chip=chip)
-    vocabulary = tokenization.vocabulary(model, specs.max_seq_len, specs.vocab_size)
     rows: list[dict] = []
     if pairs:
         rows, problem = check_pairs(pairs)
@@ -1361,6 +1360,7 @@ async def count_tokens(db: Session, user: User, ctx: ToolContext, args: dict) ->
             return ToolOutcome({"error": problem}, error=True, chip=chip)
 
     def count() -> tuple[int, dict[str, Any]]:
+        vocabulary = tokenization.vocabulary(model, specs.max_seq_len, specs.vocab_size)
         out: dict[str, Any] = {"model": model}
         if texts:
             counted = []
@@ -1384,8 +1384,7 @@ async def count_tokens(db: Session, user: User, ctx: ToolContext, args: dict) ->
             out["usable_pairs"] = f"{len(usable)} of {len(rows)}"
         return len(vocabulary.prefix_ids()), out
 
-    chars = sum(map(len, texts)) + sum(len(row["clean"]) + len(row["corrupted"]) for row in rows)
-    prefix, out = await tokenization.tokenize(db, chars, count)
+    prefix, out = await tokenization.tokenize(db, count)
     out["note"] = (
         "Token counts as this model's tokenizer gives them for plain text"
         + (f", each with the {prefix} special token(s) it puts first" if prefix else "")

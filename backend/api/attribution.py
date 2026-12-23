@@ -90,6 +90,7 @@ async def parse_pairs(
     request: Request,
     file: UploadFile = File(...),
     current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ):
     """
     Read an uploaded CSV/TSV ("clean" and "corrupted" columns; "correct", "incorrect" and
@@ -98,7 +99,7 @@ async def parse_pairs(
     Nothing is stored: the rows are sent back to be used in a run.
     """
     try:
-        parsed = await tokenization.read_file(parse_upload, file.filename or "", await file.read())
+        parsed = await tokenization.read_file(db, parse_upload, file.filename or "", await file.read())
     except DatasetParseError as e:
         raise HTTPException(status_code=400, detail=str(e))
     return {"filename": file.filename or "", **parsed}
@@ -213,13 +214,17 @@ async def _sizes(db: Session, model_id: str, specs: ModelSpecs, spec: dict) -> _
     if spec.get("induction") and model_id in OPEN_SOURCE_MODELS:
         n = spec["induction"]["n"]
         return _Sizes(n, n * 2 * INDUCTION_LENGTH, False, [])
-    vocabulary = tokenization.vocabulary(model_id, specs.max_seq_len, specs.vocab_size)
-    if vocabulary is not None:
-        chars = sum(len(row["clean"]) + len(row["corrupted"]) for row in spec.get("rows") or [])
-        try:
-            pairs, dropped = await tokenization.tokenize(db, chars, prepare, vocabulary, spec)
-        except AttributionInputError as e:
-            raise HTTPException(status_code=400, detail=str(e))
+
+    def read() -> Optional[tuple]:
+        vocabulary = tokenization.vocabulary(model_id, specs.max_seq_len, specs.vocab_size)
+        return prepare(vocabulary, spec) if vocabulary is not None else None
+
+    try:
+        prepared = await tokenization.tokenize(db, read)
+    except AttributionInputError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if prepared is not None:
+        pairs, dropped = prepared
         return _Sizes(len(pairs), sum(pair.tokens for pair in pairs), True, dropped)
     rows = spec["rows"]
     return _Sizes(len(rows), estimate_tokens(sum(len(row["clean"]) for row in rows), len(rows)), False, [])

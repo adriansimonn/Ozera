@@ -15,6 +15,7 @@ import re
 import sys
 import threading
 import time
+from datetime import datetime
 from decimal import Decimal
 
 import pytest
@@ -152,19 +153,18 @@ def test_texts_are_tokenized_in_threads_of_their_own():
             assert go.wait(20)
             return threading.current_thread().name
 
-        short, long = tokenization.LONG_CHARS, tokenization.LONG_CHARS + 1
-        jobs = [asyncio.create_task(tokenization.tokenize(db, chars, work)) for chars in (short, long) * 20]
-        file = asyncio.create_task(tokenization.read_file(work))
+        jobs = [asyncio.create_task(tokenization.tokenize(db, work)) for _ in range(40)]
+        file = asyncio.create_task(tokenization.read_file(db, work))
         await asyncio.sleep(0.05)
-        # Meanwhile nothing others need is held: not the event loop, nor the threads they share, nor the database for long
-        assert db.commits == 20 and not any(job.done() for job in [*jobs, file])
+        # Meanwhile nothing others need is held: not the event loop, nor the threads they share, nor a database connection
+        assert db.commits == 41 and not any(job.done() for job in [*jobs, file])
         assert await asyncio.wait_for(asyncio.to_thread(lambda: "free"), 5) == "free"
         go.set()
         names = set(await asyncio.gather(*jobs))
         assert len(names) == 2 and all(name.startswith("tokenize") for name in names)
         assert (await file).startswith("read-file")
         with pytest.raises(ZeroDivisionError):
-            await tokenization.tokenize(db, 1, lambda: 1 / 0)
+            await tokenization.tokenize(db, lambda: 1 / 0)
 
     # Two event loops, one after the other
     asyncio.run(main())
@@ -185,6 +185,63 @@ def test_the_tokenizer_is_first_loaded_in_its_threads(app):  # noqa: F811
     # A model's sizes are known without it
     loaded.clear()
     assert app.client.get(f"/models/{CUSTOM}").json()["vocab_size"] == 50257 and not loaded
+
+
+WAITING = {
+    "a visualized generation": lambda client: client.post("/generate/with-activations/stream", json={"model": CUSTOM, "prompt": "word " * 70, "max_tokens": 5}),
+    "a price for Model Diff": lambda client: client.post("/diff/estimate", json={"base": "nano", "other": CUSTOM, "kind": "patch", "prompt": "One two three"}),
+    "a price for Geometry": lambda client: client.post("/geometry/estimate", json={"model": CUSTOM, "concept": {"builtin_id": "days"}}),
+    "a price for Attribution": lambda client: client.post("/attribution/estimate", json={"model": CUSTOM, "pairs": {"task": "ioi", "n": 8, "seed": 0}}),
+    "a file of rows": lambda client: client.post("/probes/datasets/parse", files={"file": ("rows.csv", b"text,label\na,1\nb,0\n", "text/csv")}),
+    "a file of pairs": lambda client: client.post("/attribution/tasks/parse", files={"file": ("pairs.csv", b"clean,corrupted\na,b\n", "text/csv")}),
+    "a dataset": lambda client: client.post("/datasets/upload", files={"file": ("text.txt", b"Some words. " * 1000, "text/plain")}),
+}
+
+
+@pytest.mark.parametrize("name", WAITING)
+def test_a_request_waiting_for_its_turn_holds_no_connection(app, file_volumes, name):  # noqa: F811
+    import httpx
+    from sqlalchemy import event
+    from sqlalchemy.pool import Pool
+
+    import api.main as main
+    from middleware import auth_middleware
+    from models.database import User
+    from services import tokenization
+
+    # The real sign-in, whose session is the route's
+    main.app.dependency_overrides.pop(auth_middleware.get_current_user)
+    user = app.db.get(User, app.users[0])
+    user.supabase_user_id, user.last_seen_at = "login-1", datetime.utcnow()
+    app.db.commit()
+    app.monkeypatch.setattr(auth_middleware, "verify_supabase_token", lambda token: {"sub": "login-1", "email": "runs@example.com"})
+    held, go = [], threading.Event()
+
+    def taken(connection, record, proxy):
+        held.append(record)
+
+    def returned(connection, record):
+        held.remove(record)
+
+    async def run():
+        signed_in = {"Authorization": "Bearer token"}
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://test", headers=signed_in) as client:
+            request = asyncio.create_task(WAITING[name](client))
+            await asyncio.sleep(0.4)
+            assert not request.done() and not held
+            go.set()
+            return await request
+
+    event.listen(Pool, "checkout", taken)
+    event.listen(Pool, "checkin", returned)
+    busy = [threads.submit(go.wait, 20) for threads in (tokenization._threads, tokenization._threads, tokenization._file_thread)]
+    try:
+        assert asyncio.run(run()).status_code in (200, 400)
+    finally:
+        go.set()
+        event.remove(Pool, "checkout", taken)
+        event.remove(Pool, "checkin", returned)
+    assert all(work.result(5) for work in busy)
 
 
 def test_uploaded_files_are_read_off_the_event_loop_one_at_a_time(app, file_volumes):  # noqa: F811

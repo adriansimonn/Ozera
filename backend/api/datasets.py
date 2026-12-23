@@ -149,7 +149,7 @@ async def upload_dataset(
     db.commit()
 
     # In its turn: until then a large file is only on disk, where it was received
-    content, num_tokens = await tokenization.read_file(_read_text, file.file)
+    content, num_tokens = await tokenization.read_file(db, _read_text, file.file)
 
     # Generate dataset ID
     dataset_id = str(uuid.uuid4())[:8]
