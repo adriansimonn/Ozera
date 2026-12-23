@@ -5,7 +5,6 @@ Verifies Supabase JWTs and resolves to local User records via the
 supabase_user_id bridge column.
 """
 import logging
-import os
 from datetime import datetime, timedelta
 from typing import Optional
 
@@ -24,17 +23,6 @@ security = HTTPBearer()
 
 # A signed-in user's last_seen_at is written at most this often
 SEEN_EVERY = timedelta(days=1)
-
-
-def admin_user_ids() -> set[int]:
-    """The users ADMIN_USER_IDS names (comma-separated user IDs; unset: nobody)."""
-    return {int(part) for part in os.getenv("ADMIN_USER_IDS", "").replace(" ", "").split(",") if part.isdigit()}
-
-
-def require_admin(user: User) -> None:
-    """403 unless the user is an administrator (ADMIN_USER_IDS): for actions on what every user shares."""
-    if user.id not in admin_user_ids():
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not allowed")
 
 
 def _seen(db: Session, user: User) -> None:

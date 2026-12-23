@@ -941,23 +941,9 @@ def test_modals_costs_were_read_lately():
     assert c.MODAL_GPU_PRICE_PER_SEC == {"t4": 0.000164, "l4": 0.000222, "a10g": 0.000306, "a100": 0.000583}
 
 
-def test_shared_weights_are_for_administrators(monkeypatch):
-    from fastapi import HTTPException
-    from types import SimpleNamespace
-
+def test_only_a_users_own_uploaded_sae_folder_is_ever_removed():
     from api.sae import _own_upload
-    from middleware.auth_middleware import admin_user_ids, require_admin
 
-    monkeypatch.delenv("ADMIN_USER_IDS", raising=False)
-    with pytest.raises(HTTPException) as e:
-        require_admin(SimpleNamespace(id=1))
-    assert e.value.status_code == 403
-    monkeypatch.setenv("ADMIN_USER_IDS", "1, 12,x")
-    assert admin_user_ids() == {1, 12}
-    require_admin(SimpleNamespace(id=12))
-    with pytest.raises(HTTPException):
-        require_admin(SimpleNamespace(id=2))
-    # Only a user's own uploaded SAE folder is ever removed from the shared volume
     assert _own_upload(1, "upload__u1-mine") and not _own_upload(1, "upload__u12-theirs") and not _own_upload(1, "gemma-scope-2b")
     assert not _own_upload(1, "upload__u1-../../models")
 

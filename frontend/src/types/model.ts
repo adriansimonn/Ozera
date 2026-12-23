@@ -29,44 +29,6 @@ export interface OpenSourceModelInfo {
   is_instruct: boolean  // Instruction-tuned (prompts are wrapped in its chat template)
 }
 
-/**
- * Cache status for an open-source model
- */
-export interface ModelCacheStatus {
-  status: 'ready' | 'not_cached' | 'incomplete' | 'error'
-  hf_id: string
-  path?: string
-  has_model?: boolean
-  has_tokenizer?: boolean
-  total_size_mb?: number
-  file_count?: number
-  error?: string
-}
-
-/**
- * Response from model download request
- */
-export interface ModelDownloadResponse {
-  status: 'downloading' | 'cached' | 'error'
-  hf_id: string
-  path?: string
-  error?: string
-}
-
-/**
- * Model family metadata for UI grouping
- */
-export interface ModelFamilyInfo {
-  name: string
-  display_name: string
-  models: {
-    id: string
-    display_name: string
-    parameters: number
-    gpu_tier: string
-  }[]
-}
-
 export interface TransformerConfig {
   vocab_size: number
   d_model: number

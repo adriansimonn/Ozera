@@ -53,7 +53,6 @@ from api.auth import router as auth_router
 from api.credits import router as credits_router
 from api.payments import router as payments_router
 from api.webhooks import router as webhooks_router
-from api.open_source import router as open_source_router
 from api.patching import router as patching_router
 from api.attribution import router as attribution_router
 from api.circuits import router as circuits_router
@@ -190,14 +189,13 @@ model_loader = ModelLoader(models_dir=MODELS_DIR)
 # Inference router for local/Modal routing
 inference_router = get_inference_router(models_dir=MODELS_DIR)
 
-# Register routers for authentication, datasets, training, credits, payments, webhooks, and open-source models
+# Register routers for authentication, datasets, training, credits, payments, webhooks, and the instruments
 app.include_router(auth_router)
 app.include_router(datasets_router)
 app.include_router(training_router)
 app.include_router(credits_router)
 app.include_router(payments_router)
 app.include_router(webhooks_router)
-app.include_router(open_source_router)
 app.include_router(patching_router)
 app.include_router(attribution_router)
 app.include_router(circuits_router)
