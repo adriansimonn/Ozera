@@ -87,6 +87,8 @@ LONG_TEXTS = {
     "Chinese without spaces": lambda: "该领域的研究包括机器人、语言识别、图像识别和专家系统等。它企图了解智能的实质，并生产出一种新的智能机器！" * 3000,
     "blank lines and indents": lambda: "\n\n\n        def f(x):\n\n            return x\n\t\t\n" * 3000,
 }
+# These have no place to cut, and get a token or two more at each
+ONE_LONG_WORD = {"a genome": lambda: "".join(random.Random(4).choices("ACGT", k=100_000)), "a banner": lambda: "=" * 100_000}
 
 
 @pytest.mark.parametrize("name", LONG_TEXTS)
@@ -118,17 +120,16 @@ def test_a_short_text_is_one_call():
     assert get_tokenizer().encode("") == [] and get_tokenizer().encode("One <|endoftext|> two") == [3198, 220, 50256, 734]
 
 
-def test_encoding_takes_time_in_proportion_to_the_text():
-    tokenizer = get_tokenizer()
+@pytest.mark.parametrize("name", [*LONG_TEXTS, *ONE_LONG_WORD])
+def test_a_long_text_is_counted_in_a_moment(name):
+    text = (LONG_TEXTS.get(name) or ONE_LONG_WORD[name])()
+    tokenizer, started = get_tokenizer(), time.perf_counter()
+    tokenizer.count(text)
+    assert time.perf_counter() - started < 0.5
 
-    def seconds(text: str) -> float:
-        started = time.perf_counter()
-        assert tokenizer.count(text) > 0
-        return time.perf_counter() - started
 
-    for run in ("a", "7", "-", "\n", "中"):
-        assert seconds(run * 80_000) < 0.5, repr(run)
-    assert tokenizer.count(" " * 1_000_001 + "a") == 1_000_001
+def test_a_million_blanks_are_counted():
+    assert get_tokenizer().count(" " * 1_000_001 + "a") == 1_000_001
 
 
 # Off the event loop
@@ -263,6 +264,71 @@ def test_a_request_waiting_for_its_turn_holds_no_connection(app, file_volumes, n
     assert all(work.result(5) for work in busy)
 
 
+CALL = {"model": CUSTOM, "prompt": "Once upon a time", "max_tokens": 20, "temperature": 0.8, "top_k": 0, "until_eos": False}
+
+
+def _waiting_run(app):  # noqa: F811
+    """A chat whose assistant waits for an Allow to generate, priced as it was asked."""
+    from core.assistant.loop import quote_dict
+    from models.database import AssistantChat
+    from services import assistant_runs
+    from services.assistant_tools import ToolContext
+
+    quote = asyncio.run(assistant_runs.quote("generate", ToolContext(app.users[0]), CALL))
+    chat = AssistantChat(user_id=app.users[0], title="A chat", model="claude-haiku-5-5", status="awaiting_approval", pending={
+        "calls": 1, "order": ["a"], "answered": {}, "chips": {"a": {}}, "turn": 0, "page": None, "last_call": False,
+        "runs": [{"id": "a", "name": "generate", "args": CALL, "quote": quote_dict(quote)}],
+    })
+    app.db.add(chat)
+    app.db.commit()
+    return chat, quote
+
+
+def test_an_allow_holds_no_connection_while_its_run_is_priced(app):  # noqa: F811
+    from sqlalchemy import event
+    from sqlalchemy.pool import Pool
+
+    from services import assistant, tokenization
+
+    chat, quote = _waiting_run(app)
+    held, count = [], tokenization.ozera_counts
+
+    def taken(connection, record, proxy):
+        held.append(record)
+
+    def returned(connection, record):
+        held.remove(record)
+
+    async def waits(db, texts):
+        # As in tokenize: the session that prices the run gives its connection back, and so has the chat's
+        db.commit()
+        assert not held
+        return await count(db, texts)
+
+    app.monkeypatch.setattr(tokenization, "ozera_counts", waits)
+    app.db.commit()
+    event.listen(Pool, "checkout", taken)
+    event.listen(Pool, "checkin", returned)
+    try:
+        pending, decisions, errors, skipped = asyncio.run(assistant.check_approval(app.db, chat, app.users[0], {"a": "run"}))
+    finally:
+        event.remove(Pool, "checkout", taken)
+        event.remove(Pool, "checkin", returned)
+    assert decisions == {"a": "run"} and not errors and not skipped and pending["runs"][0]["quote"]["estimate"] == pytest.approx(quote.estimate)
+
+
+def test_a_tokenizer_is_fetched_with_the_connection_given_back(monkeypatch):
+    from services import tokenization
+
+    db, seen = _Session(), []
+    monkeypatch.setattr(tokenization, "_tokenizers", {})
+    monkeypatch.setattr(tokenization, "_failed", {})
+    monkeypatch.setattr(tokenization, "_load", lambda model_id: seen.append((model_id, db.commits)) or object())
+    assert asyncio.run(tokenization.ensure(db, "smollm-135m")) and seen == [("smollm-135m", 1)]
+    # There already, or Ozera's own: nothing to wait for
+    assert asyncio.run(tokenization.ensure(db, "smollm-135m")) and asyncio.run(tokenization.ensure(db, "nano")) and (len(seen), db.commits) == (1, 1)
+
+
 def test_long_uploads_take_turns_and_nobody_else_waits_for_them(app, file_volumes):  # noqa: F811
     import httpx
 
@@ -340,7 +406,7 @@ def test_a_file_of_rows_is_read_in_its_turn_and_no_further_than_its_limit(app, p
     assert read == [(len(data), len(data)), (MAX_UPLOAD_BYTES, MAX_UPLOAD_BYTES + 1)]
 
 
-def test_an_uploaded_dataset_without_spaces_is_taken(app, file_volumes):  # noqa: F811
+def test_an_uploaded_dataset_neednt_be_prose(app, file_volumes):  # noqa: F811
     text = "ACGTTGCA" * 12_000
     answer = app.client.post("/datasets/upload", files={"file": ("genome.txt", text.encode(), "text/plain")})
     assert answer.status_code == 200 and answer.json()["size_bytes"] == len(text) and answer.json()["num_tokens"] == get_tokenizer().count(text)
@@ -407,6 +473,45 @@ def test_a_run_nobody_can_pay_for_is_refused_before_its_texts_are_tokenized(app,
     app.db.commit()
     assert app.client.post(path, json=RUNS[path]).status_code in (200, 500)
     assert threads and threads[0].startswith("tokenize")
+
+
+@pytest.mark.parametrize("path", [path for path in RUNS if path != "/probes/score"])
+def test_a_run_dearer_than_the_balance_is_refused(app, path):  # noqa: F811
+    import api.attribution
+    import api.diff
+    import api.geometry
+    import api.probes
+    from models.database import CreditBalance
+
+    def no_worker(model_id):
+        raise RuntimeError("no GPU starts here")
+
+    for module in (api.attribution, api.diff, api.geometry, api.probes):
+        app.monkeypatch.setattr(module, "_get_inference_worker", no_worker)
+    # The balance covers the smallest charge and not the run's own price, which is known once its texts are counted
+    app.monkeypatch.setattr(api.probes, "min_gpu_request_charge", lambda model_id: 0.01)
+    for balance in ({"balance_usd": 0.05}, {"balance_usd": 10, "reserved_usd": 9.95}):
+        app.db.query(CreditBalance).update(balance)
+        app.db.commit()
+        assert app.client.post(path, json=RUNS[path]).status_code == 402, balance
+    assert not _transactions(app)
+
+
+def test_the_assistants_card_shows_a_price_whatever_the_balance(app):  # noqa: F811
+    from core.assistant.loop import RunQuote
+    from models.database import CreditBalance
+    from services import assistant, assistant_runs
+    from services.assistant_tools import ToolContext
+
+    chat, quote = _waiting_run(app)
+    app.db.query(CreditBalance).update({"balance_usd": 0})
+    app.db.commit()
+    for model in (CUSTOM, "nano", "smollm-135m"):
+        shown = asyncio.run(assistant_runs.quote("generate", ToolContext(app.users[0]), {**CALL, "model": model}))
+        assert isinstance(shown, RunQuote) and shown.estimate >= 0.1, model
+    # An Allow the balance no longer covers says so, and the card stays
+    with pytest.raises(assistant.BalanceShort):
+        asyncio.run(assistant.check_approval(app.db, chat, app.users[0], {"a": "run"}))
 
 
 @pytest.mark.parametrize("path", [*RUNS, "/generate/stream"])
