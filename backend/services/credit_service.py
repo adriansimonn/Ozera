@@ -670,7 +670,7 @@ def _deduct(
     return transaction
 
 
-def available_balance(db: Session, user_id: int) -> Decimal:
+def spendable_balance(db: Session, user_id: int) -> Decimal:
     """
     What the user can spend: the balance without what is reserved for training jobs.
 
@@ -685,8 +685,8 @@ def available_balance(db: Session, user_id: int) -> Decimal:
 
 
 def check_sufficient_balance(db: Session, user_id: int, required_amount: float) -> bool:
-    """Check if user has sufficient available balance (a plain read, see available_balance)."""
-    return available_balance(db, user_id) >= required_amount
+    """Check if user has sufficient available balance (a plain read, see spendable_balance)."""
+    return spendable_balance(db, user_id) >= required_amount
 
 
 # Base inference pricing (per 1000 tokens, 30% markup on Modal GPU costs)

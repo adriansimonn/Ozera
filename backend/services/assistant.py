@@ -78,7 +78,7 @@ from core.autointerp.client import Usage
 from db import SessionLocal
 from models.database import AssistantChat, AssistantFreeUsage, AssistantMessage, TransactionType
 from services import assistant_billing as billing
-from services.credit_service import PRICE_MARKUP, InsufficientBalanceError, credit_refund, get_credit_balance
+from services.credit_service import PRICE_MARKUP, InsufficientBalanceError, credit_refund, spendable_balance
 from services.runs import usage as storage_usage
 
 logger = logging.getLogger(__name__)
@@ -170,9 +170,7 @@ def claim_free(db: Session, user_id: int) -> bool:
 # Chats
 
 def available_balance(db: Session, user_id: int) -> float:
-    balance = get_credit_balance(db, user_id)
-    db.commit()
-    return float(balance.available_balance) if balance else 0.0
+    return float(spendable_balance(db, user_id))
 
 
 def initial_model(db: Session, user_id: int) -> str:
@@ -877,6 +875,8 @@ async def check_approval(db: Session, chat: AssistantChat, user_id: int, decisio
     errors: dict = {}
     changed = False
     runs = []
+    # Read before the runs are priced, which can take a wait: meanwhile this session holds no connection
+    left, available = budget_left(chat), available_balance(db, user_id)
     for entry in pending["runs"]:
         entry = dict(entry)
         if decisions[entry["id"]] == "run" and entry.get("quote"):
@@ -894,10 +894,8 @@ async def check_approval(db: Session, chat: AssistantChat, user_id: int, decisio
         db.commit()
         raise PricesChanged()
     needed = sum(quote_needs(r.get("quote")) for r in runs if decisions[r["id"]] == "run" and r["id"] not in errors)
-    left = budget_left(chat)
     if needed > 0 and left is not None and needed > left + 1e-9:
         raise OverBudget()
-    available = available_balance(db, user_id)
     if needed > 0 and available < needed:
         raise BalanceShort(needed, available)
     # Skipped runs the balance couldn't have paid for (the card adds up every waiting run)

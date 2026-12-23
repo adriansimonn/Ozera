@@ -87,7 +87,6 @@ from middleware.rate_limit import limiter
 from models.database import Probe, TransactionType, User, UserExternalSAE
 from services.credit_service import (
     InsufficientBalanceError,
-    available_balance,
     calculate_probe_ablation_cost,
     calculate_probe_cost,
     calculate_probe_matrix_cost,
@@ -96,6 +95,7 @@ from services.credit_service import (
     charge_flat,
     check_sufficient_balance,
     min_gpu_request_charge,
+    spendable_balance,
 )
 from services.custom_models import ModelRef, list_custom_model_names, resolve_model
 from services import tokenization
@@ -151,7 +151,7 @@ def _check_least(db: Session, user_id: int, model_id: str) -> Decimal:
     What the user can spend, read once, before a run's texts are tokenized to price it (its price
     is then checked with _check_price). Refuses (402) one who couldn't pay for the model's smallest run.
     """
-    balance = available_balance(db, user_id)
+    balance = spendable_balance(db, user_id)
     _check_price(balance, min_gpu_request_charge(model_id))
     return balance
 
