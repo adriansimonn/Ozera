@@ -1,0 +1,330 @@
+"""
+Tokenizing (core/tokenizer, services/tokenization.py): a long text is encoded in pieces, which
+changes no token and takes time in proportion to it; a request's texts are tokenized in threads
+of their own, after the checks that need no tokens, and uploaded files are read in another, one
+at a time; and a generation's prompt is one its model can read.
+Run from backend/: python -m pytest tests/test_tokenizer.py
+"""
+
+import asyncio
+import base64
+import json
+import os
+import random
+import re
+import sys
+import threading
+import time
+from decimal import Decimal
+
+import pytest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from core.tokenizer import bpe_tokenizer, get_tokenizer  # noqa: E402
+from tests.test_run_kinds import _stream_events, text_gen  # noqa: E402, F401
+from tests.test_runs import CUSTOM, _balance, _transactions, app  # noqa: E402, F401
+
+BACKEND = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _plain(text: str) -> list[int]:
+    """A text's tokens from one call of the tokenizer, however long it is."""
+    return get_tokenizer().tokenizer.encode(text, allowed_special="all")
+
+
+def _read(*path: str) -> str:
+    with open(os.path.join(BACKEND, *path), encoding="utf-8") as f:
+        return f.read()
+
+
+# Encoding in pieces
+
+WORDS = [
+    "the", "Paris", "don't", "we'll", "they've", "I'm", "'s", "'", "3.14", "(a)", "naïve", "x=1;", "a1b2", "snake_case", "é,", "--", "http://a.b/c?d=e&f",
+    "<|endoftext|>", "<|endoftext", "|>", "|", "\n", "\n\n", "\r\n", "\t", " ", "  ", "\u00a0", "\u3000", "\u200b", "\x1c", "\x85", "\x00",
+    "东京", "人工智能，", "です。", "カー、", "안녕", "สวัสดี", "नमस्ते", "مرحبا", "Ⅷ", "½", "٤٥", "e\u0301", "\u0301", "🙂", "👩\u200d🚀", "\ufeff",
+]
+
+
+def _texts(count: int):
+    """Texts of odd neighbours: words and signs of many scripts, then letters and signs of code, then all of Unicode."""
+    draw = random.Random(0)
+    signs = "aeInt019'_-_=+()[]{}<>|/\\.,:;!?#%&*\"` \n"
+    for number in range(count):
+        length = draw.choice((2, 5, 20, 60))
+        if number % 3 == 0:
+            yield draw.choice(("", "", " ")).join(draw.choice(WORDS) for _ in range(length))
+        elif number % 3 == 1:
+            yield "".join(draw.choice(signs) for _ in range(length))
+        else:
+            yield "".join(chr(draw.choice((draw.randrange(0x80), draw.randrange(0x3000), draw.randrange(0xD800), draw.randrange(0xE000, 0x110000)))) for _ in range(length))
+
+
+def test_a_cut_changes_no_token():
+    cuts = 0
+    for text in _texts(6000):
+        places = [i for i in range(1, len(text)) if bpe_tokenizer._CUT.fullmatch(text, i - 1, i + 1)]
+        cuts += len(places)
+        whole = _plain(text)
+        for cut in (places, places[len(places) // 2:][:1]):
+            parts = [text[a:b] for a, b in zip([0, *cut], [*cut, len(text)])]
+            assert [token for part in parts for token in _plain(part)] == whole, (text, cut)
+    assert cuts > 20_000
+
+
+def _json(name: str) -> str:
+    return json.dumps(json.loads(_read("core", "probes", "datasets", name)), separators=(",", ":"), ensure_ascii=False)
+
+
+LONG_TEXTS = {
+    "source code": lambda: _read("api", "main.py") + _read("api", "probes.py") + _read("services", "assistant_runs.py"),
+    "JSON on one line": lambda: "".join(_json(name) for name in sorted(os.listdir(os.path.join(BACKEND, "core", "probes", "datasets"))) if name.endswith(".json")),
+    "numbers with commas": lambda: ",".join(str(random.Random(1).random() * i) for i in range(9000)),
+    "base64": lambda: base64.b64encode(random.Random(2).randbytes(120_000)).decode(),
+    "hexadecimal": lambda: random.Random(3).randbytes(70_000).hex(),
+    "Chinese without spaces": lambda: "该领域的研究包括机器人、语言识别、图像识别和专家系统等。它企图了解智能的实质，并生产出一种新的智能机器！" * 3000,
+    "blank lines and indents": lambda: "\n\n\n        def f(x):\n\n            return x\n\t\t\n" * 3000,
+}
+
+
+@pytest.mark.parametrize("name", LONG_TEXTS)
+def test_a_long_text_keeps_its_tokens(name):
+    text = LONG_TEXTS[name]()
+    pieces = list(bpe_tokenizer.pieces(text, bpe_tokenizer.PIECE_CHARS))
+    assert len(pieces) > 2 and "".join(pieces) == text and max(map(len, pieces)) <= 2 * bpe_tokenizer.PIECE_CHARS
+    tokenizer = get_tokenizer()
+    assert tokenizer.encode(text) == _plain(text) and tokenizer.count(text) == len(_plain(text))
+
+
+@pytest.mark.parametrize("run", ["a", "ACGT", "7", "=", " ", "\n", "中", "🙂", "é"])
+def test_a_text_with_no_place_to_cut_is_cut_all_the_same(run, monkeypatch):
+    monkeypatch.setattr(bpe_tokenizer, "PIECE_CHARS", 500)
+    text = (run * 3000)[:3000]
+    assert [len(piece) for piece in bpe_tokenizer.pieces(text, 500)] == [1000, 1000, 1000, 0]
+    tokenizer = get_tokenizer()
+    ids = tokenizer.encode(text)
+    assert tokenizer.decode(ids) == text and tokenizer.count(text) == len(ids)
+    assert abs(len(ids) - len(_plain(text))) <= 6, "a token or two more at each of the cuts"
+    # Around it the words keep their tokens
+    around = "Before it, " + text + " and after it. "
+    assert tokenizer.encode(around)[:3] == _plain(around)[:3] and tokenizer.encode(around)[-4:] == _plain(around)[-4:]
+
+
+def test_a_short_text_is_one_call():
+    for text in ("", "a", "Hello world!", "a" * bpe_tokenizer.PIECE_CHARS):
+        assert list(bpe_tokenizer.pieces(text, bpe_tokenizer.PIECE_CHARS)) == [text]
+    assert get_tokenizer().encode("") == [] and get_tokenizer().encode("One <|endoftext|> two") == [3198, 220, 50256, 734]
+
+
+def test_encoding_takes_time_in_proportion_to_the_text():
+    tokenizer = get_tokenizer()
+
+    def seconds(text: str) -> float:
+        started = time.perf_counter()
+        assert tokenizer.count(text) > 0
+        return time.perf_counter() - started
+
+    for run in ("a", "7", "-", "\n", "中"):
+        assert seconds(run * 80_000) < 0.5, repr(run)
+    assert tokenizer.count(" " * 1_000_001 + "a") == 1_000_001
+
+
+# Off the event loop
+
+class _Session:
+    """Counts what a database session is asked: only to end its transaction."""
+
+    def __init__(self):
+        self.commits = 0
+
+    def commit(self):
+        self.commits += 1
+
+
+def test_texts_are_tokenized_in_threads_of_their_own():
+    from services import tokenization
+
+    async def main():
+        db, go = _Session(), threading.Event()
+
+        def work():
+            assert go.wait(20)
+            return threading.current_thread().name
+
+        short, long = tokenization.LONG_CHARS, tokenization.LONG_CHARS + 1
+        jobs = [asyncio.create_task(tokenization.tokenize(db, chars, work)) for chars in (short, long) * 20]
+        file = asyncio.create_task(tokenization.read_file(work))
+        await asyncio.sleep(0.05)
+        # Meanwhile nothing others need is held: not the event loop, nor the threads they share, nor the database for long
+        assert db.commits == 20 and not any(job.done() for job in [*jobs, file])
+        assert await asyncio.wait_for(asyncio.to_thread(lambda: "free"), 5) == "free"
+        go.set()
+        names = set(await asyncio.gather(*jobs))
+        assert len(names) == 2 and all(name.startswith("tokenize") for name in names)
+        assert (await file).startswith("read-file")
+        with pytest.raises(ZeroDivisionError):
+            await tokenization.tokenize(db, 1, lambda: 1 / 0)
+
+    # Two event loops, one after the other
+    asyncio.run(main())
+    asyncio.run(main())
+
+
+def test_uploaded_files_are_read_off_the_event_loop_one_at_a_time(app, file_volumes):  # noqa: F811
+    import httpx
+
+    import api.main as main
+
+    text = "The quick brown fox jumps over the lazy dog. " * 700
+    seen, go, count = [], threading.Event(), bpe_tokenizer.BPETokenizer.count
+
+    def slow(self, given):
+        if given == text:
+            seen.append(threading.current_thread().name)
+            assert go.wait(20)
+        return count(self, given)
+
+    app.monkeypatch.setattr(bpe_tokenizer.BPETokenizer, "count", slow)
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://test") as client:
+            uploads = [
+                asyncio.create_task(client.post("/datasets/upload", files={"file": (f"{i}.txt", text.encode(), "text/plain")})) for i in range(3)
+            ]
+            for _ in range(200):
+                await asyncio.sleep(0.01)
+                if seen:
+                    break
+            rows = asyncio.create_task(client.post("/probes/datasets/parse", files={"file": ("rows.csv", b"text,label\na,1\nb,0\n", "text/csv")}))
+            await asyncio.sleep(0.1)
+            # Meanwhile the site answers and prompts are tokenized, and the other files wait for their turn
+            assert (await client.get("/robots.txt")).status_code == 200 and len(seen) == 1 and not rows.done()
+            priced = await client.post("/diff/estimate", json={"base": "nano", "other": CUSTOM, "kind": "patch", "prompt": "One two three"})
+            assert priced.status_code == 200 and priced.json()["estimated_tokens"] == 3
+            go.set()
+            return await asyncio.gather(rows, *uploads)
+
+    rows, *answers = asyncio.run(run())
+    assert len(rows.json()["rows"]) == 2 and [answer.status_code for answer in answers] == [200] * 3
+    assert {answer.json()["num_tokens"] for answer in answers} == {len(_plain(text))}
+    assert len(seen) == 3 and all(name.startswith("read-file") for name in seen)
+
+
+def test_an_uploaded_dataset_without_spaces_is_taken(app, file_volumes):  # noqa: F811
+    text = "ACGTTGCA" * 12_000
+    answer = app.client.post("/datasets/upload", files={"file": ("genome.txt", text.encode(), "text/plain")})
+    assert answer.status_code == 200 and answer.json()["size_bytes"] == len(text) and answer.json()["num_tokens"] == get_tokenizer().count(text)
+    for content, reason in ((b"x" * 100, "too small"), (b"\xff" * 20_000, "UTF-8"), (b"\x00" * 20_000, "binary")):
+        refused = app.client.post("/datasets/upload", files={"file": ("x.txt", content, "text/plain")})
+        assert refused.status_code == 400 and reason in refused.json()["detail"]
+
+
+# Checks before tokens
+
+LONG = "A sentence of the user's own, with enough words in it to be read. " * 25
+ROWS = [{"text": f"{i} {LONG}", "label": i % 2} for i in range(40)]
+TEXTS = [f"{i} {LONG}" for i in range(30)]
+SEASONS = {"custom": {
+    "name": "Seasons", "structure": "cyclic", "values": ["spring", "summer", "autumn", "winter", "monsoon"],
+    "templates": [f"{LONG[:200]} {i} {{x}}." for i in range(30)],
+}}
+PROBE = {"layer": 1, "weights": [0.5] * 192, "bias": 0.0, "pooling": "mean", "method": "logreg", "class_gap": 1.0}
+RUNS = {
+    "/generate/with-activations/stream": {"model": "nano", "prompt": LONG, "max_tokens": 5},
+    "/probes/train": {"model": "nano", "dataset": {"rows": ROWS}},
+    "/probes/score": {"model": "nano", "probe": PROBE, "texts": TEXTS[:5]},
+    "/probes/steer": {"model": "nano", "probe": PROBE, "prompt": LONG[:500], "alphas": [1.0], "max_tokens": 5},
+    "/probes/ablate": {"model": "nano", "probe": PROBE, "dataset": {"rows": ROWS}},
+    "/probes/sae": {"model": "nano", "probe": PROBE, "dataset": {"rows": ROWS}, "sae": {"kind": "ozera", "model": "nano", "layer": 1}},
+    "/probes/generalize": {"model": "nano", "pooling": "mean", "datasets": [{"rows": ROWS}, {"rows": ROWS[::-1]}]},
+    "/geometry/run": {"model": "nano", "concept": SEASONS},
+    "/attribution/run": {"model": "nano", "pairs": {"rows": [{"clean": f"{i} {LONG[:300]} one", "corrupted": f"{i} {LONG[:300]} two"} for i in range(30)]}},
+    "/diff/layers": {"base": "nano", "other": CUSTOM, "texts": {"texts": TEXTS}},
+    "/diff/directions": {"base": "nano", "other": CUSTOM, "layer": 2, "texts": {"texts": TEXTS}},
+    "/diff/patch": {"base": "nano", "other": CUSTOM, "prompt": LONG[:200]},
+}
+
+
+@pytest.mark.parametrize("path", RUNS)
+def test_a_run_nobody_can_pay_for_is_refused_before_its_texts_are_tokenized(app, path):  # noqa: F811
+    import api.attribution
+    import api.diff
+    import api.geometry
+    import api.probes
+    from models.database import CreditBalance
+
+    def no_worker(model_id):
+        raise RuntimeError("the runs of this test end where a GPU would start")
+
+    for module in (api.attribution, api.diff, api.geometry, api.probes):
+        app.monkeypatch.setattr(module, "_get_inference_worker", no_worker)
+    threads = []
+    encode, count = bpe_tokenizer.BPETokenizer.encode, bpe_tokenizer.BPETokenizer.count
+
+    def noted(work):
+        return lambda self, text: threads.append(threading.current_thread().name) or work(self, text)
+
+    app.monkeypatch.setattr(bpe_tokenizer.BPETokenizer, "encode", noted(encode))
+    app.monkeypatch.setattr(bpe_tokenizer.BPETokenizer, "count", noted(count))
+    app.db.query(CreditBalance).update({"balance_usd": 0})
+    app.db.commit()
+    refused = app.client.post(path, json=RUNS[path])
+    assert refused.status_code == 402 and refused.json()["detail"].upper().startswith("INSUFFICIENT"), refused.text
+    assert not threads and not _transactions(app)
+
+    # With a balance they are, and none of them on the event loop
+    app.db.query(CreditBalance).update({"balance_usd": 10})
+    app.db.commit()
+    assert app.client.post(path, json=RUNS[path]).status_code in (200, 500)
+    assert threads and threads[0].startswith("tokenize")
+
+
+# How long a prompt may be
+
+def test_a_prompt_is_one_its_model_can_read(text_gen, monkeypatch):  # noqa: F811
+    from core.open_source import OPEN_SOURCE_MODELS
+    from services import tokenization
+
+    app = text_gen
+    counted = []
+
+    async def count(db, texts):
+        counted.extend(texts)
+        return [1 for _ in texts]
+
+    monkeypatch.setattr(tokenization, "ozera_counts", count)
+
+    def generate(model: str, chars: int, path: str = "/generate/stream"):
+        # One word, so that the estimate a prompt is charged by first stays small
+        return app.client.post(path, json={"model": model, "prompt": "w" * chars, "max_tokens": 5})
+
+    for model, tokens in (("nano", 512), (CUSTOM, 64), *((model, OPEN_SOURCE_MODELS[model].max_seq_len) for model in ("smollm-135m", "qwen3-0.6b", "smollm3-3b"))):
+        limit = max(16 * tokens, 20_000)
+        before, calls = _balance(app), len(app.gen.calls)
+        for path in ("/generate/stream", "/generate/with-activations/stream"):
+            refused = generate(model, limit + 1, path)
+            assert refused.status_code == 400, (model, path)
+            assert refused.json()["detail"] == f"This prompt has {limit + 1:,} characters; {model} takes at most {limit:,}. Shorten it."
+        assert _balance(app) == before and len(app.gen.calls) == calls and not counted, "nothing charged, started or tokenized"
+        assert _stream_events(generate(model, limit))[-1]["type"] == "done", model
+        assert len(app.gen.calls[-1]["prompt"]) == limit
+
+
+def test_a_visualized_prompt_past_the_context_window_is_refused_with_its_tokens(text_gen):  # noqa: F811
+    app = text_gen
+    refused = app.client.post("/generate/with-activations/stream", json={"model": "nano", "prompt": "word " * 600, "max_tokens": 5})
+    assert refused.status_code == 400 and "limited to its context window of 512 tokens" in refused.json()["detail"]
+    assert f"This prompt has {len(_plain('word ' * 600))} tokens" in refused.json()["detail"] and _balance(app) == Decimal(10)
+
+
+# The workers count as the backend does
+
+def test_every_worker_has_the_backends_tokenizer():
+    version = re.search(r"^tiktoken==(\S+)$", _read("requirements-deploy.txt"), re.M)[1]
+    assert re.search(r"^tiktoken==(\S+)", _read("requirements.txt"), re.M)[1] == version
+    images = [name for name in os.listdir(os.path.join(BACKEND, "services")) if name.startswith("modal_") and '"tiktoken' in _read("services", name)]
+    assert {"modal_inference.py", "modal_worker.py", "modal_feature_stats.py", "modal_sae_inference.py"} <= set(images)
+    for name in images:
+        text = _read("services", name)
+        assert 0 < text.find(f'.pip_install("tiktoken=={version}")') < text.index(".add_local_dir("), name
