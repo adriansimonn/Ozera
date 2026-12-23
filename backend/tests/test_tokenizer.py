@@ -468,16 +468,21 @@ def test_without_a_connection_after_a_wait_nothing_is_charged(app):  # noqa: F81
     from services import assistant
 
     chat, _ = _waiting_run(app)
+    connection, tries = Session.connection, []
 
-    def none_free(self, *args, **kwargs):
-        raise NoneFree("every connection is taken")
+    def none_free_at_first(self, *args, **kwargs):
+        tries.append(1)
+        if len(tries) == 1:
+            raise NoneFree("every connection is taken")
+        return connection(self, *args, **kwargs)
 
-    app.monkeypatch.setattr(Session, "connection", none_free)
+    app.monkeypatch.setattr(Session, "connection", none_free_at_first)
     refused = app.client.post("/generate/with-activations/stream", json={"model": "nano", "prompt": "One two three", "max_tokens": 5})
     assert refused.status_code == 503 and refused.json()["detail"] == "The server is busy, please try again"
+    tries.clear()
     with pytest.raises(HTTPException) as busy:
         asyncio.run(assistant.check_approval(app.db, chat, app.users[0], {"a": "run"}))
-    assert busy.value.status_code == 503 and chat.status == "awaiting_approval" and chat.pending
+    assert busy.value.status_code == 503 and chat.status == "awaiting_approval" and chat.pending, "the run isn't answered as failed"
     assert not _transactions(app) and app.db.query(Run).count() == 0
 
 
