@@ -1688,8 +1688,8 @@ class OzeraAPIClient {
       headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
       body: JSON.stringify(request),
     }, GPU_TIMEOUT_MS)
-    if (!response.ok) throw await responseError(response, 'Probe scoring failed')
     notifyCreditsChanged()
+    if (!response.ok) throw await responseError(response, 'Probe scoring failed')
     return response.json()
   }
 

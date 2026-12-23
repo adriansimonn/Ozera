@@ -665,6 +665,7 @@ async def score_probe_for(db: Session, current_user: User, body: ScoreProbeReque
     except Exception:
         logger.exception("Probe scoring failed")
         raise HTTPException(status_code=500, detail="Probe scoring failed")
+    _check_finite(sum(result["score"] + sum(result["scores"]) for result in results), model_id)
 
     out = {
         "model": model_id,

@@ -373,6 +373,7 @@ def test_missing_specs_are_read_from_the_file_by_the_same_rule(app, file_volumes
 
 
 PAIRS = {"rows": [{"clean": "One two", "corrupted": "Two one"}]}
+PROBE = {"layer": 1, "weights": [0.5] * 192, "bias": 0.0, "pooling": "mean", "method": "logreg", "class_gap": 1.0}
 RUNS_OF_A_BROKEN_MODEL = {
     "/attribution/run": {"model": CUSTOM, "pairs": PAIRS},
     "/attribution/verify": {"model": CUSTOM, "pairs": PAIRS, "cells": [{"kind": "resid", "layer": 1}]},
@@ -380,9 +381,8 @@ RUNS_OF_A_BROKEN_MODEL = {
     "/diff/layers": {"base": "nano", "other": CUSTOM, "texts": {"texts": [f"Text {i} of a few words" for i in range(12)]}},
     "/diff/directions": {"base": "nano", "other": CUSTOM, "layer": 1, "texts": {"texts": [f"Text {i} of a few words" for i in range(12)]}},
     "/diff/patch": {"base": "nano", "other": CUSTOM, "prompt": "One two three"},
-    "/probes/ablate": {"model": CUSTOM, "dataset": {"builtin_id": "sentiment"}, "probe": {
-        "layer": 1, "weights": [0.5] * 192, "bias": 0.0, "pooling": "mean", "method": "logreg", "class_gap": 1.0,
-    }},
+    "/probes/ablate": {"model": CUSTOM, "dataset": {"builtin_id": "sentiment"}, "probe": PROBE},
+    "/probes/score": {"model": CUSTOM, "texts": ["One two three"], "probe": PROBE},
 }
 
 
@@ -397,13 +397,16 @@ def test_a_run_whose_model_gives_no_numbers_says_so(app, path):  # noqa: F811
 
     nan = float("nan")
 
+    async def scores(**kwargs):
+        return [{"tokens": ["One", " two", " three"], "scores": [0.5, nan, 0.5], "score": 0.5, "probability": 0.6}]
+
     async def worker(**kwargs):
         return {"num_pairs": 1, "total_tokens": 4, "cell_tokens": 4, "num_texts": 12, "fit_texts": 6, "test_texts": 6, "prompt_tokens": 3,
                 "kind": "resid", "gap": nan, "kl": nan, "kl_base": nan, "test": {"kl_base": nan}, "behaviour": {"probe": {"kl": nan}}}
 
     class Worker:
         def __getattr__(self, name):
-            return SimpleNamespace(remote=SimpleNamespace(aio=worker))
+            return SimpleNamespace(remote=SimpleNamespace(aio=scores if name == "score_probe" else worker))
 
     for module in (api.attribution, api.diff, api.probes):
         app.monkeypatch.setattr(module, "_get_inference_worker", lambda model_id: Worker)
