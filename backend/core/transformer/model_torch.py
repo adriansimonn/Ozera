@@ -15,6 +15,7 @@ import sys
 import os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../..'))
 
+from core.input_guard import finite
 from core.transformer.config import TransformerConfig
 
 
@@ -373,7 +374,7 @@ class TransformerLM(nn.Module):
 
                 # Sample from distribution
                 probs = F.softmax(logits, dim=-1)
-                next_token = torch.multinomial(probs, num_samples=1)
+                next_token = torch.multinomial(finite(probs), num_samples=1)
 
             # Append to sequence
             input_ids = torch.cat([input_ids, next_token], dim=1)

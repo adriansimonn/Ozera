@@ -10,6 +10,8 @@ from typing import Callable, Iterator, Optional
 import torch
 import torch.nn.functional as F
 
+from core.input_guard import finite
+
 # Why a generation ended (reported to the client)
 FINISH_LENGTH = "length"  # Generated the requested number of tokens
 FINISH_EOS = "eos"  # The model generated an end-of-sequence token
@@ -54,7 +56,7 @@ def sample_next_token(
         logits[indices_to_remove] = float("-inf")
 
     probs = F.softmax(logits, dim=-1)
-    return torch.multinomial(probs, num_samples=1)
+    return torch.multinomial(finite(probs), num_samples=1)
 
 
 class TokenStream:

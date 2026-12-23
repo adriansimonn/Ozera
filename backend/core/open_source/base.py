@@ -9,6 +9,7 @@ import threading
 import torch
 
 from core.activation_limits import ActivationLimitError, max_capture_tokens
+from core.input_guard import finite_logits
 from core.lens import open_source_readouts, top_k_table
 from core.patching.hooks import add_input_hook
 from core.tensor_codec import encode_tensor
@@ -230,6 +231,10 @@ class OpenSourceModelLoader(ABC):
             gen_kwargs["top_p"] = top_p
         if streamer is not None:
             gen_kwargs["streamer"] = streamer
+        if do_sample:
+            from transformers import LogitsProcessorList
+
+            gen_kwargs["logits_processor"] = LogitsProcessorList([finite_logits()])
 
         stop = None
         if should_stop is not None:
