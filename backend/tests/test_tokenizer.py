@@ -171,6 +171,22 @@ def test_texts_are_tokenized_in_threads_of_their_own():
     asyncio.run(main())
 
 
+def test_the_tokenizer_is_first_loaded_in_its_threads(app):  # noqa: F811
+    loaded, get = [], bpe_tokenizer.tiktoken.get_encoding
+    app.monkeypatch.setattr(bpe_tokenizer.tiktoken, "get_encoding", lambda name: loaded.append(threading.current_thread().name) or get(name))
+    for path, body in (
+        ("/geometry/estimate", {"model": "nano", "concept": {"builtin_id": "days"}}),
+        ("/attribution/estimate", {"model": CUSTOM, "pairs": {"task": "ioi", "n": 8, "seed": 0}}),
+        ("/diff/estimate", {"base": "nano", "other": CUSTOM, "kind": "patch", "prompt": "One two three"}),
+    ):
+        loaded.clear()
+        assert app.client.post(path, json=body).status_code == 200, path
+        assert loaded[0].startswith("tokenize"), path
+    # A model's sizes are known without it
+    loaded.clear()
+    assert app.client.get(f"/models/{CUSTOM}").json()["vocab_size"] == 50257 and not loaded
+
+
 def test_uploaded_files_are_read_off_the_event_loop_one_at_a_time(app, file_volumes):  # noqa: F811
     import httpx
 

@@ -9,6 +9,9 @@ import re
 import tiktoken
 from typing import Iterator, List, Union
 
+# GPT-2's tokens, <|endoftext|> included
+VOCAB_SIZE = 50257
+
 # A longer text is encoded in pieces of one to two times this many characters, so that the time
 # and memory it takes grow with its length, whatever it is made of
 PIECE_CHARS = 20_000
@@ -49,7 +52,7 @@ class BPETokenizer:
     Much more efficient than character-level tokenization.
     """
 
-    def __init__(self, vocab_size: int = 50257):
+    def __init__(self, vocab_size: int = VOCAB_SIZE):
         """
         Initialize BPE tokenizer.
 
@@ -126,7 +129,7 @@ class BPETokenizer:
         return self.vocab_size
 
 
-def get_tokenizer(vocab_size: int = 50257) -> BPETokenizer:
+def get_tokenizer(vocab_size: int = VOCAB_SIZE) -> BPETokenizer:
     """
     Get BPE tokenizer instance.
 

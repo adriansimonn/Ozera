@@ -12,7 +12,7 @@ from typing import Optional
 from sqlalchemy.orm import Session
 
 from core.open_source import OPEN_SOURCE_MODELS
-from core.tokenizer import get_tokenizer
+from core.tokenizer.bpe_tokenizer import VOCAB_SIZE
 from core.transformer.checkpoint import (
     InvalidCheckpointError,
     config_from_checkpoint,
@@ -66,7 +66,7 @@ def trained_model_config(job: TrainingJob) -> TransformerConfig:
     """The config a completed training job's model was built with (see training_logic.py)."""
     base = get_config(job.model_config)
     return TransformerConfig(
-        vocab_size=get_tokenizer().vocab_size,
+        vocab_size=VOCAB_SIZE,
         max_seq_len=job.seq_len,
         d_model=base.d_model,
         num_layers=base.num_layers,

@@ -62,8 +62,11 @@ async def read_file(work: Callable[..., T], *args) -> T:
 
 async def ozera_counts(db: Session, texts: Sequence[str]) -> list[int]:
     """How many tokens each text has on an Ozera model (they share the GPT-2 tokenizer)."""
-    tokenizer = get_tokenizer()
-    return await tokenize(db, sum(map(len, texts)), lambda: [tokenizer.count(text) for text in texts])
+    def count() -> list[int]:
+        tokenizer = get_tokenizer()
+        return [tokenizer.count(text) for text in texts]
+
+    return await tokenize(db, sum(map(len, texts)), count)
 
 
 class HubVocabulary:
@@ -96,8 +99,12 @@ def _load(model_id: str):
 
 
 async def ensure(model_id: str) -> bool:
-    """Load an open-weight model's tokenizer if it isn't yet; whether it's there to use. Ozera models' always is."""
-    if model_id not in OPEN_SOURCE_MODELS or model_id in _tokenizers:
+    """Load a model's tokenizer if it isn't yet; whether it's there to use. Ozera models' always is."""
+    if model_id not in OPEN_SOURCE_MODELS:
+        # The first time in a process its files are read (the image holds them)
+        await asyncio.get_running_loop().run_in_executor(_threads, get_tokenizer)
+        return True
+    if model_id in _tokenizers:
         return True
     if time.time() - _failed.get(model_id, 0.0) < RETRY_SECONDS:
         return False
