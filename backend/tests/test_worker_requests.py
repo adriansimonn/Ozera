@@ -170,6 +170,84 @@ def test_a_steering_vector_past_the_models_precision_is_refused():
             steer(value, dtype, blend)
 
 
+def test_a_generation_checks_a_steering_vector_in_its_models_precision():
+    """A vector that a probe's own numbers gave (they are float32's) and half precision can't hold."""
+    from core.patching.engine import PatchError, PatchingEngine
+    from core.probes.directions import steering_patch
+    from core.tokenizer import get_tokenizer
+
+    patch = steering_patch(0, torch.full((WIDTH,), 3.4e38))
+    steer = lambda model: PatchingEngine().run_generation("The", [patch], model, "ozera", get_tokenizer(), max_new_tokens=1)  # noqa: E731
+    steer(TransformerLM(SMALL).eval())
+    with pytest.raises(PatchError, match="too large for this model"):
+        steer(TransformerLM(SMALL).to(torch.bfloat16).eval())
+
+
+def test_labs_say_which_words_a_model_doesnt_know():
+    """Before any pass, and on the backend before any GPU: the text that has one is named, or left out as others that can't be used are."""
+    from core.attribution.pairs import OzeraVocabulary, prepare
+    from core.probes.runner import OzeraTarget, encode_texts
+    from core.tokenizer import get_tokenizer
+    from services.tokenization import HubVocabulary
+
+    vocabulary = OzeraVocabulary(get_tokenizer(), 64, SMALL.vocab_size)
+    row = {"clean": "All of the", "corrupted": "Some of the", "correct": " a", "incorrect": " in", "group": None}
+    pairs, dropped = prepare(vocabulary, {"rows": [
+        row, {**row, "correct": UNKNOWN}, {**row, "clean": f"All of{UNKNOWN}", "corrupted": f"Some of{UNKNOWN}"},
+    ]})
+    assert len(pairs) == 1 and [d["index"] for d in dropped] == [1, 2]
+    assert ["an answer" in d["reason"] for d in dropped] == [True, False] and all("doesn't know" in d["reason"] for d in dropped)
+
+    target = OzeraTarget(TransformerLM(SMALL).eval(), SMALL, get_tokenizer())
+    assert len(encode_texts(target, ["The water", "of the"], False, "text")) == 2
+    with pytest.raises(ProbeInputError, match=r"1 example\(s\) have a token this model doesn't know, its vocabulary has 5,000 \(the first is example 2\)"):
+        encode_texts(target, ["The water", f"in{UNKNOWN}"], False, "text")
+
+    # Gemma 3's tokenizer has a token for images, which its text models have no row for
+    tokenizer = SimpleNamespace(get_added_tokens_decoder=lambda: {}, get_vocab_size=lambda with_added_tokens: 262145)
+    assert HubVocabulary(tokenizer, 64, 262144).vocab() == (262144, set())
+
+
+def test_a_value_a_model_has_no_word_for_isnt_read(monkeypatch):
+    """Steering along a shape reads each value's first token: one past the model's predictions is left out, as one that isn't unique."""
+    from core.geometry import steering
+    from core.probes.runner import OzeraTarget
+    from core.tokenizer import get_tokenizer
+
+    target = OzeraTarget(TransformerLM(SMALL).eval(), SMALL, get_tokenizer())
+    monkeypatch.setattr(steering, "_continuations", lambda *args: [[7], [SMALL.vocab_size], [9], [11], [11], [13], [15]])
+    concept = {**CONCEPT, "values": ["one", "two", "three", "four", "five", "six", "seven"], "structure": "cyclic"}
+    plan = steering.plan_steering(target, concept, "value_last", False, 1, 2, 0, 3, 4, "It is {x} and")
+    assert plan.readable == [0, 2, 5, 6] and plan.first_tokens[1] is None
+
+
+def test_a_generation_test_shows_why_its_texts_werent_read(monkeypatch):
+    import asyncio
+
+    from services import autointerp
+
+    async def one(*args):
+        return 1.0
+
+    async def replies(*args):
+        return [SimpleNamespace(model="m", usage=None, maybe_billed=False, error=None)]
+
+    stands_in = {
+        "_stored_test": lambda *a: None, "claude_client": lambda: SimpleNamespace(count_all=one, send_all=replies), "feature_maximum": one,
+        "generation_prompt": lambda *a: SimpleNamespace(params={}), "exact_bounds": lambda *a: [], "autointerp_bound": lambda *a: 0.1, "charge_flat": lambda *a: None,
+        "calculate_autointerp_cost": lambda *a: 0.02, "parse_generation": lambda reply: (["a"], ["b"]), "_refund": lambda db, user, hold, charged, why: charged,
+    }
+    for name, value in stands_in.items():
+        monkeypatch.setattr(autointerp, name, value)
+    source, db = SimpleNamespace(text="fires on harbors", explanation=None), SimpleNamespace(commit=lambda: None)
+
+    async def busy(texts):
+        raise RunRefused("The GPU worker is busy with other runs")
+
+    with pytest.raises(autointerp.AutointerpFailed, match="^The GPU worker is busy with other runs; you were charged"):
+        asyncio.run(autointerp.generation_test(db, 1, SimpleNamespace(directory="d"), 5, source, "g", busy, 0.1, lambda *a: 0.0, "x"))
+
+
 def test_noise_in_one_neuron_of_a_one_token_prompt(worker):
     """One value has no spread: replaced with noise like itself, it stays what it was."""
     patch = {"layer": 0, "patch_type": "mlp", "neurons": [5], "intervention_type": "noise_ablate"}
@@ -293,37 +371,103 @@ def test_a_target_word_the_traced_model_doesnt_know_is_refused():
         encode_prompt(model, config, "ab#")
 
 
-def test_every_model_a_container_loads_is_checked(monkeypatch):
-    """An atlas job's models and the SAE service's, as well as the inference worker's."""
+def test_every_model_a_container_loads_is_checked(monkeypatch, tmp_path):
+    """The inference worker's, an atlas job's and the SAE service's: Ozera's by their vocabulary and their window, open-weight ones by their vocabulary."""
     import services.modal_feature_stats as stats
+    import services.modal_inference as mi
     import services.modal_sae_inference as sae
     from core import open_source
     from core.probes import runner
 
-    table = torch.nn.Embedding(10, 4)
-    loader = SimpleNamespace(load=lambda path: None, model=SimpleNamespace(get_input_embeddings=lambda: table))
-    monkeypatch.setattr(open_source, "get_loader_for_model", lambda model_id: loader)
-    monkeypatch.setattr(runner, "OpenSourceTarget", lambda loader: loader)
-    stats._load_target("smollm-135m")
-    with pytest.raises(RunRefused):
-        table(torch.tensor([[10]]))
+    worker = object.__new__(mi._InferenceWorker)
+    mi._InferenceWorker.__dict__["setup"]._get_raw_f()(worker)
 
+    def refuses(table, *ids):
+        for wrong in ids:
+            with pytest.raises(RunRefused):
+                table(torch.tensor([wrong]))
+        table(torch.tensor([[1, 2]]))
+
+    # Open-weight models
+    monkeypatch.setattr(runner, "OpenSourceTarget", lambda loader: loader)
+    for load in (lambda: stats._load_target("smollm-135m"), lambda: worker._get_open_source_loader("smollm-135m")):
+        table = torch.nn.Embedding(10, 4)
+        loader = SimpleNamespace(load=lambda path: None, model=SimpleNamespace(get_input_embeddings=lambda: table))
+        monkeypatch.setattr(open_source, "get_loader_for_model", lambda model_id: loader)
+        load()
+        refuses(table, [10])
+
+    # Ozera's own
+    monkeypatch.setattr(TransformerLM, "to", lambda self, device: self)
+    path = tmp_path / "model.pt"
+    torch.save({"config": SMALL, "model_state_dict": TransformerLM(SMALL).state_dict()}, path)
+    monkeypatch.setattr("core.transformer.model_torch.load_checkpoint", lambda path, device: torch.load(path, weights_only=False))
+    for module, load in ((stats, lambda: stats._load_target("nano").model), (mi, lambda: worker._get_model("nano")[0])):
+        monkeypatch.setitem(module.BASE_MODEL_PATHS, "nano", str(path))
+        refuses(load().token_embedding, [SMALL.vocab_size], [1] * (SMALL.max_seq_len + 1))
+
+    # The SAE service's, which a customer's SAE names
     table = torch.nn.Embedding(10, 4)
-    model = SimpleNamespace(eval=lambda: None, get_input_embeddings=lambda: table, config=SimpleNamespace(max_position_embeddings=8))
-    transformers = SimpleNamespace(
+    model = SimpleNamespace(eval=lambda: None, get_input_embeddings=lambda: table)
+    monkeypatch.setitem(sys.modules, "transformers", SimpleNamespace(
         AutoModelForCausalLM=SimpleNamespace(from_pretrained=lambda name, **k: model),
         AutoTokenizer=SimpleNamespace(from_pretrained=lambda name, **k: None),
-    )
-    monkeypatch.setitem(sys.modules, "transformers", transformers)
+    ))
     monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda: True)
-    cache = SimpleNamespace(get=lambda key, load: load())
     service = object.__new__(sae.SAEInferenceService)
-    service._models = cache
+    service._models = SimpleNamespace(get=lambda key, load: load())
     service.load_hf_model("org/name", "cpu")
-    with pytest.raises(RunRefused):
-        table(torch.tensor([[10]]))
-    # A base model with fewer positions than a text is read to
-    assert sae._tokens_read(model) == 8 and sae._tokens_read(SimpleNamespace(config=SimpleNamespace())) == 256
+    refuses(table, [10])
+
+
+class _BaseModel(torch.nn.Module):
+    """A base model with 8 positions, as a customer's SAE can name one, whose layers are found where the SAE says (or not)."""
+
+    def __init__(self, layers: bool):
+        super().__init__()
+        self.config, self.read = SimpleNamespace(max_position_embeddings=8, num_hidden_layers=1), []
+        if layers:
+            self.model = torch.nn.Module()
+            self.model.layers = torch.nn.ModuleList([torch.nn.Identity()])
+
+    def forward(self, ids):
+        self.read.append(ids.shape[1])
+        hidden = torch.ones(1, ids.shape[1], 4)
+        return self.model.layers[0](hidden) if hasattr(self, "model") else hidden
+
+
+def test_the_sae_service_reads_no_further_than_a_base_models_positions(monkeypatch, tmp_path):
+    import services.modal_sae_inference as sae
+    from fastapi.testclient import TestClient
+
+    model, service = _BaseModel(layers=True), object.__new__(sae.SAEInferenceService)
+    encoder = SimpleNamespace(eval=lambda: None, encode=lambda x: torch.relu(x), W_dec=torch.eye(4))
+    metadata = {"base_model": "org/name", "hookpoint": "layers.0", "source": "huggingface"}
+    service.load_external_sae_model = lambda sae_id, device: (encoder, SimpleNamespace(d_hidden=4), metadata)
+    service.load_hf_model = lambda name, device: (model, tokenizer)
+
+    class tokenizer:
+        def __new__(cls, text, return_tensors):
+            return {"input_ids": torch.ones(1, len(text), dtype=torch.long)}
+
+        decode = staticmethod(lambda ids: "a")
+
+    (tmp_path / "mine").mkdir()
+    monkeypatch.setattr(sae, "EXTERNAL_SAES_ROOT", str(tmp_path))
+    monkeypatch.setattr(sae, "get_service", lambda: service)
+    monkeypatch.setenv("SAE_API_SECRET", "secret")
+    client = TestClient(sae.web_app, headers={"X-API-Secret": "secret"})
+    ask = {
+        "/sae/external/analyze": {"sae_id": "mine"}, "/sae/compare": {"external_id_a": "mine", "external_id_b": "mine"},
+        "/sae/compare-layers": {"external_id_a": "mine", "external_id_b": "mine"},
+    }
+    for path, body in ask.items():
+        model.read.clear()
+        answer = client.post(path, json={**body, "text": "a" * 50}).json()
+        assert model.read and set(model.read) == {8} and "error" not in answer, (path, answer)
+    # One whose layers aren't where the others have them is never run: nothing of it could be read
+    model = _BaseModel(layers=False)
+    assert "error" in client.post("/sae/compare-layers", json={**ask["/sae/compare-layers"], "text": "a" * 50}).json() and not model.read
 
 
 # A container whose GPU is gone
@@ -353,7 +497,7 @@ def gpu(monkeypatch):
 GONE = RuntimeError("CUDA error: device-side assert triggered")
 
 
-def test_a_container_whose_gpu_is_gone_takes_no_more_requests(worker, gpu):
+def test_a_container_whose_gpu_is_gone_takes_no_more_requests(worker, gpu, monkeypatch):
     fails = {"model_id": "none", "owner_id": 1, "version": "v1"}
     works = {**MINE, "prompt": KNOWN, "max_tokens": 1}
     for error, stops in ((None, 0), (torch.cuda.OutOfMemoryError("CUDA out of memory"), 0), (RuntimeError("CUDA error: out of memory"), 0), (GONE, 1)):
@@ -366,6 +510,17 @@ def test_a_container_whose_gpu_is_gone_takes_no_more_requests(worker, gpu):
     gpu.stopped = 0
     worker.run("generate_stream", **works)
     assert gpu.stopped == 0
+
+    # An error of another kind while the GPU starts, and a container that came up without one: gone as well
+    import modal
+    from core import gpu as looks
+
+    gpu.error = Exception("CUDA call failed lazily at initialization")
+    assert not looks.answers()
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    assert looks.answers()
+    monkeypatch.setattr(modal, "is_local", lambda: False)
+    assert not looks.answers()
 
 
 def test_every_request_of_the_inference_worker_is_looked_after():
@@ -403,6 +558,10 @@ def test_the_other_gpu_services_look_too(gpu, monkeypatch):
     monkeypatch.setattr(stats, "_load_target", lambda model_id: (_ for _ in ()).throw(GONE))
     built = stats._run("job", "nano", {"kind": "ozera", "model": "nano", "layer": 0}, "", 0, "openwebtext", 1000, 0)
     assert (built["status"], built["error"], gpu.stopped) == ("failed", "The atlas job failed", 3)
+    gpu.error = None
+    monkeypatch.setattr(stats, "_load_target", lambda model_id: (_ for _ in ()).throw(RunRefused("it has a token it doesn't know")))
+    assert stats._run("job", "nano", {"kind": "ozera", "model": "nano", "layer": 0}, "", 0, "openwebtext", 1000, 0)["error"] == "it has a token it doesn't know"
+    gpu.error = GONE
 
     # The SAE service answers its errors as JSON: it looks after every request that used the GPU
     from fastapi.testclient import TestClient
@@ -416,11 +575,13 @@ def test_the_other_gpu_services_look_too(gpu, monkeypatch):
     assert gpu.stopped == 4
 
 
-def test_every_route_shows_why_a_run_was_refused():
-    """The labs' own errors and the worker's are one family: what the sender reads is the sentence, not "Invalid request"."""
+def test_every_route_shows_why_a_run_was_refused(monkeypatch):
+    """The labs' own errors and the worker's are one family: what the sender reads in production is the sentence, not "Invalid request"."""
     import api.attribution
     import api.diff
+    from api import error_utils
 
+    monkeypatch.setattr(error_utils, "_IS_PRODUCTION", True)
     for module in (api.attribution, api.diff):
         refused = module._run_errors("model diff")(RunRefused("mine doesn't know one of this text's tokens"))
         assert (refused.status_code, refused.detail) == (400, "mine doesn't know one of this text's tokens")
