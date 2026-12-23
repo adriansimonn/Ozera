@@ -8,6 +8,7 @@ Run from backend/: python -m pytest tests/test_worker_answers.py
 
 import ast
 import asyncio
+import contextlib
 import os
 import pickle
 import subprocess
@@ -71,6 +72,7 @@ CRAFTED = {
     "a listed class through its module": _named("core.patching.engine", "torch.load"),
     "a type that isn't an error": _named("builtins", "dict"),
     "an error that ends the process": _named("builtins", "SystemExit"),
+    "an error that names a module": pickle.dumps(ImportError("no", name="scripts.assistant_pilot"), 4),
     "Modal's own": _named("modal.exception", "ExecutionError"),
     "a NumPy number": pickle.dumps(np.float64(1.5), 4),
     "a date": pickle.dumps(datetime(2026, 1, 1), 4),
@@ -134,6 +136,23 @@ def test_what_the_workers_send_passes():
         raise_from_a_worker(Odd("from a library"))
 
 
+def test_an_answer_comes_in_the_workers_format(monkeypatch):
+    """The sender names it: another one is refused unread, and a message that is cut off is an answer that can't be read."""
+    done = api_pb2.GeneratorDone(items_total=3).SerializeToString()
+    ok = api_pb2.GenericResult.GENERIC_STATUS_SUCCESS
+
+    def read(data: bytes, data_format: int):
+        return asyncio.run(function_utils._process_result(api_pb2.GenericResult(status=ok, data=data), data_format, None))
+
+    assert read(pickle.dumps({"a": 1}, 4), api_pb2.DATA_FORMAT_PICKLE) == {"a": 1} and read(done, api_pb2.DATA_FORMAT_GENERATOR_DONE).items_total == 3
+    for data, data_format in (
+        (b"\xa1aa\x01", api_pb2.DATA_FORMAT_CBOR), (done, api_pb2.DATA_FORMAT_ASGI), (done, api_pb2.DATA_FORMAT_UNSPECIFIED), (done, 99),
+        (b"\xff\xff", api_pb2.DATA_FORMAT_GENERATOR_DONE), (pickle.dumps({"a": 1}, 4)[:-3], api_pb2.DATA_FORMAT_PICKLE), (b"", api_pb2.DATA_FORMAT_PICKLE),
+    ):
+        with pytest.raises(modal.exception.DeserializationError):
+            read(data, data_format)
+
+
 # Errors of core/ that never leave a container (or are never raised in one)
 STAY_INSIDE = {"StopForward", "DatasetParseError", "FigureSizeError", "InsufficientCredits", "CallFailed"}
 
@@ -174,6 +193,52 @@ def test_the_list_is_there_before_anything_reads_from_modal():
         assert done.stdout.strip() == "services.worker_answers", done.stderr
 
 
+def test_the_jobs_reports_pass(monkeypatch, tmp_path):
+    """
+    Atlas jobs, explanation jobs' stages and training are functions, not a worker's methods, and nothing else takes their
+    reports from them: finished and failed, each goes the way it goes to the backend.
+    """
+    import core.geometry.atlas as atlas
+    import core.probes.sae as saes
+    import services.modal_feature_stats as stats
+    import services.modal_worker as training
+    import services.training_logic as logic
+    from core.autointerp import client
+
+    monkeypatch.setattr(stats, "saes_volume", SimpleNamespace(reload=lambda: None, commit=lambda: None))
+    kept = {}
+    monkeypatch.setattr(stats, "progress_dict", kept)
+    target = SimpleNamespace(hidden_dim=8, device="cpu", lock=lambda: contextlib.nullcontext())
+    monkeypatch.setattr(stats, "_load_target", lambda model_id: target if model_id == "nano" else 1 / 0)
+    monkeypatch.setattr(saes, "load_sae", lambda *args: (None, {}))
+    monkeypatch.setattr(atlas, "build_atlas", lambda *args: (args[-1]("Reading the corpus", 0.5), {"tokens": 1000, "l0": 3.5})[1])
+    for model_id, status in (("nano", "completed"), ("mini", "failed")):
+        report = stats._run("job", model_id, {"kind": "ozera", "model": "nano", "layer": 1}, "tiny", 1, "openwebtext", 1000, 0)
+        assert from_a_worker(report) == report and report["status"] == status and report["seconds"] >= 0
+    assert from_a_worker(kept) == kept and kept["job"]["fraction"] == 1.0
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "none")
+    monkeypatch.setattr(client, "ClaudeClient", lambda api_key: None)
+
+    async def stage(claude, progress):
+        return {"batches": ["b"], "usage": {}}
+
+    async def fails(claude, progress):
+        raise RuntimeError("no")
+
+    for run, status in ((stage, "completed"), (fails, "failed")):
+        report = stats._autointerp_stage("job", "submit", run)
+        assert from_a_worker(report) == report and report["status"] == status
+
+    monkeypatch.setattr(training, "models_volume", SimpleNamespace(commit=lambda: None))
+    monkeypatch.setattr(training, "send_progress_update", lambda *args: True)
+    monkeypatch.setattr(training, "job_should_continue", lambda *args: True)
+    for result in (("completed", "/x", None), ("failed", None, "no")):
+        monkeypatch.setattr(logic, "run_training", lambda *args, **kwargs: result)
+        report = training._run_training_impl("job", 1, "generic:x", "nano", "m", 1, 8, 1e-3, 16, "x", "t4")
+        assert from_a_worker(report) == report and (report["status"], report["error_message"]) == (result[0], result[2])
+
+
 # An answer that can't be read ends what asked for it
 
 def _spoilt(kind: str):
@@ -197,7 +262,7 @@ def _jobs(db, user_id: int) -> dict:
     explained.details = {"stages": 2, "call": autointerp_jobs.COLLECT_SCORE, "spawned_at": (now - timedelta(minutes=5)).isoformat(), "prepared": {"bound": {"explain": {}, "score": {}}}}
     trained = TrainingJob(
         job_id="job-2", user_id=user_id, dataset_id="d", model_config="nano", model_name="m", epochs=1, batch_size=8, learning_rate=1e-3, seq_len=64, status=JobStatus.RUNNING,
-        estimated_cost_usd=1.6, estimated_minutes=40, reserved_credits_usd=2.0, gpu_type="t4", created_at=now - timedelta(minutes=41),
+        estimated_cost_usd=1.6, estimated_minutes=90, reserved_credits_usd=2.0, gpu_type="t4", created_at=now - timedelta(minutes=41),
     )
     db.add(trained)
     db.query(CreditBalance).filter(CreditBalance.user_id == user_id).update({"reserved_usd": 2.0})
@@ -241,9 +306,12 @@ def test_an_unreadable_answer_ends_its_job(app, monkeypatch, answer):  # noqa: F
         assert getattr(job.status, "value", job.status) == "failed" and "result couldn't be read" in job.error_message, kind
         if least is not None:
             assert _balance(app, user) - before >= least, kind
-    # The training job paid for the time it ran out of what it had reserved
+    # The training job paid for the 40 minutes it ran, not for its estimate or its time limit, out of what it had reserved
+    from services.job_orchestrator import training_charge
+
+    paid = [-float(t.amount_usd) for t in _transactions(app, user) if t.transaction_type == TransactionType.TRAINING_CHARGE]
+    assert paid == [pytest.approx(float(training_charge("t4", 40)), rel=0.02)]
     assert float(app.db.query(CreditBalance).filter(CreditBalance.user_id == user).one().reserved_usd) == 0
-    assert _transactions(app, user)
 
 
 def test_an_unreadable_answer_ends_its_request(app, monkeypatch):  # noqa: F811

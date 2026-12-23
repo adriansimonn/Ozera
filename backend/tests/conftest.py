@@ -276,7 +276,6 @@ def from_a_worker(value):
 
 def raise_from_a_worker(error: BaseException):
     """Raise a worker's error as the backend's call of it does."""
-    import asyncio
     import traceback
 
     from modal._runtime.container_io_manager import pickle_exception
@@ -284,7 +283,11 @@ def raise_from_a_worker(error: BaseException):
     from modal_proto import api_pb2
 
     failed = api_pb2.GenericResult(status=api_pb2.GenericResult.GENERIC_STATUS_FAILURE, exception=repr(error), data=pickle_exception(error), traceback="".join(traceback.format_exception(error)))
-    asyncio.run(_process_result(failed, api_pb2.DATA_FORMAT_PICKLE, None))
+    # (nothing in it waits, so it needs no event loop: a caller may be in one)
+    try:
+        _process_result(failed, api_pb2.DATA_FORMAT_PICKLE, None).send(None)
+    except StopIteration:
+        pass
     raise AssertionError("the error became a result")
 
 
