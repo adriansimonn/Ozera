@@ -11,6 +11,7 @@ from typing import Optional
 
 import torch
 
+from core import deadline
 from core.activation_limits import ActivationLimitError
 from core.probes.budget import ProbeInputError
 
@@ -35,6 +36,8 @@ def check_model_input(embedding: torch.nn.Embedding, model_name: str, max_tokens
     rows = embedding.num_embeddings
 
     def check(module, args, kwargs):
+        # Every pass of every run starts here, so this is also where one whose time is up ends
+        deadline.check()
         ids = args[0] if args else kwargs["input"]
         if ids.numel() == 0:
             raise RunRefused("There is no text to read: write at least one word")

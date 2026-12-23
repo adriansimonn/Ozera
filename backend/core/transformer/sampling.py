@@ -16,6 +16,7 @@ from core.input_guard import finite
 FINISH_LENGTH = "length"  # Generated the requested number of tokens
 FINISH_EOS = "eos"  # The model generated an end-of-sequence token
 FINISH_STOP = "stop"  # Stopped on request
+FINISH_TIME = "time"  # The GPU worker's time for one request was up
 
 
 def sample_next_token(
