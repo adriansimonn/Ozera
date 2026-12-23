@@ -166,10 +166,12 @@ def _check_price(balance: Decimal, cost: float) -> None:
 def _check_finite(value: float, models: str) -> None:
     """
     Refuse (400) to show a run of a model whose answers aren't numbers, as an uploaded one's can be.
-    JSON has no NaN, and a page would take the gaps in its place for zeros. (The run was made, and is charged.)
+    JSON has no NaN, and a page would take the gaps in its place for zeros. Called after the charge: the run was made.
     """
     if not math.isfinite(value):
-        raise HTTPException(status_code=400, detail=f"{models} gives NaN on this input, so there is nothing to compare")
+        raise HTTPException(
+            status_code=400, detail=f"{models} gives NaN instead of numbers, so there is nothing to compare. The run was charged.",
+        )
 
 
 async def _read_rows(db: Session, file: UploadFile, parse: Callable[[str, bytes], dict]) -> dict:
@@ -913,6 +915,7 @@ async def ablate_probe_for(db: Session, current_user: User, body: AblateProbeReq
     except Exception:
         logger.exception("Probe ablation failed")
         raise HTTPException(status_code=500, detail="Probe ablation failed")
+    _check_finite(result["behaviour"]["probe"]["kl"], model_id)
 
     out = {
         "model": model_id,

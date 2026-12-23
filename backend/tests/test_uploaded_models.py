@@ -338,6 +338,9 @@ RUNS_OF_A_BROKEN_MODEL = {
     "/diff/layers": {"base": "nano", "other": CUSTOM, "texts": {"texts": [f"Text {i} of a few words" for i in range(12)]}},
     "/diff/directions": {"base": "nano", "other": CUSTOM, "layer": 1, "texts": {"texts": [f"Text {i} of a few words" for i in range(12)]}},
     "/diff/patch": {"base": "nano", "other": CUSTOM, "prompt": "One two three"},
+    "/probes/ablate": {"model": CUSTOM, "dataset": {"builtin_id": "sentiment"}, "probe": {
+        "layer": 1, "weights": [0.5] * 192, "bias": 0.0, "pooling": "mean", "method": "logreg", "class_gap": 1.0,
+    }},
 }
 
 
@@ -347,22 +350,24 @@ def test_a_run_whose_model_gives_no_numbers_says_so(app, path):  # noqa: F811
 
     import api.attribution
     import api.diff
+    import api.probes
     from models.database import Run
 
     nan = float("nan")
 
     async def worker(**kwargs):
         return {"num_pairs": 1, "total_tokens": 4, "cell_tokens": 4, "num_texts": 12, "fit_texts": 6, "test_texts": 6, "prompt_tokens": 3,
-                "kind": "resid", "gap": nan, "kl": nan, "kl_base": nan, "test": {"kl_base": nan}}
+                "kind": "resid", "gap": nan, "kl": nan, "kl_base": nan, "test": {"kl_base": nan}, "behaviour": {"probe": {"kl": nan}}}
 
     class Worker:
         def __getattr__(self, name):
             return SimpleNamespace(remote=SimpleNamespace(aio=worker))
 
-    for module in (api.attribution, api.diff):
+    for module in (api.attribution, api.diff, api.probes):
         app.monkeypatch.setattr(module, "_get_inference_worker", lambda model_id: Worker)
     answer = app.client.post(path, json=RUNS_OF_A_BROKEN_MODEL[path])
-    assert answer.status_code == 400 and f"{CUSTOM} gives NaN on this input" in answer.json()["detail"], answer.text
+    assert answer.status_code == 400 and f"{CUSTOM} gives NaN instead of numbers" in answer.json()["detail"], answer.text
+    assert answer.json()["detail"].endswith("The run was charged.")
     assert len(_transactions(app)) == 1 and app.db.query(Run).count() == 0, "charged for its GPU time, and nothing kept"
 
 

@@ -160,7 +160,8 @@ function getAuthHeaders(): Record<string, string> {
 
 /**
  * Refresh the user's credit balance in the auth store (fire-and-forget).
- * Called after credit-consuming API operations so the navbar updates immediately.
+ * Called after credit-consuming API operations so the navbar updates immediately (before a
+ * refusal is thrown where a refused run can have been charged: one of a model that gives NaN).
  */
 function notifyCreditsChanged() {
   useAuthStore.getState().refreshUser().catch(() => {})
@@ -1252,8 +1253,8 @@ class OzeraAPIClient {
       headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
       body: JSON.stringify(request),
     }, GPU_TIMEOUT_MS)
-    if (!response.ok) throw await responseError(response, 'The sweep failed')
     notifyCreditsChanged()
+    if (!response.ok) throw await responseError(response, 'The sweep failed')
     return decodeAttributionRun(await response.json())
   }
 
@@ -1274,8 +1275,8 @@ class OzeraAPIClient {
       headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
       body: JSON.stringify(request),
     }, GPU_TIMEOUT_MS)
-    if (!response.ok) throw await responseError(response, 'Patching failed')
     notifyCreditsChanged()
+    if (!response.ok) throw await responseError(response, 'Patching failed')
     return response.json()
   }
 
@@ -1298,8 +1299,8 @@ class OzeraAPIClient {
       headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
       body: JSON.stringify(request),
     }, GPU_TIMEOUT_MS)
-    if (!response.ok) throw await responseError(response, 'The ablation failed')
     notifyCreditsChanged()
+    if (!response.ok) throw await responseError(response, 'The ablation failed')
     return response.json()
   }
 
@@ -1352,8 +1353,8 @@ class OzeraAPIClient {
       headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
       body: JSON.stringify(request),
     }, GPU_TIMEOUT_MS)
-    if (!response.ok) throw await responseError(response, 'The comparison failed')
     notifyCreditsChanged()
+    if (!response.ok) throw await responseError(response, 'The comparison failed')
     return decodeLayersRun(await response.json())
   }
 
@@ -1373,8 +1374,8 @@ class OzeraAPIClient {
       headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
       body: JSON.stringify(request),
     }, GPU_TIMEOUT_MS)
-    if (!response.ok) throw await responseError(response, 'Finding directions failed')
     notifyCreditsChanged()
+    if (!response.ok) throw await responseError(response, 'Finding directions failed')
     return response.json()
   }
 
@@ -1394,8 +1395,8 @@ class OzeraAPIClient {
       headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
       body: JSON.stringify(request),
     }, GPU_TIMEOUT_MS)
-    if (!response.ok) throw await responseError(response, 'Patching failed')
     notifyCreditsChanged()
+    if (!response.ok) throw await responseError(response, 'Patching failed')
     return response.json()
   }
 
@@ -1734,8 +1735,8 @@ class OzeraAPIClient {
       headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
       body: JSON.stringify(request),
     }, GPU_TIMEOUT_MS)
-    if (!response.ok) throw await responseError(response, 'Ablation failed')
     notifyCreditsChanged()
+    if (!response.ok) throw await responseError(response, 'Ablation failed')
     return response.json()
   }
 
