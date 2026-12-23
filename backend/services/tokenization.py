@@ -11,7 +11,7 @@ for that model and callers fall back to what they did before: estimating from ch
 letting the worker check.
 
 Every route reads its texts, and an uploaded file of them, in the threads kept for that here
-(tokenize, ozera_counts).
+(tokenize, ozera_counts), and takes its database connection again afterwards with reconnect.
 """
 
 import asyncio
@@ -23,6 +23,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, Optional, Sequence, TypeVar
 
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from core.attribution.budget import MAX_PROMPT_TOKENS
 from core.attribution.pairs import OzeraVocabulary
@@ -60,6 +61,14 @@ async def tokenize(db: Session, size: int, work: Callable[..., T], *args) -> T:
     db.commit()
     threads = _short if size <= SHORT else _long if size <= LONG else _longest
     return await asyncio.get_running_loop().run_in_executor(threads, work, *args)
+
+
+async def reconnect(db: Session) -> None:
+    """
+    Take a connection for a session that gave its own back for a wait, before it's asked anything
+    again. In a thread: when none is free, those that have them need the event loop to go on.
+    """
+    await run_in_threadpool(db.connection)
 
 
 async def ozera_counts(db: Session, texts: Sequence[str]) -> list[int]:

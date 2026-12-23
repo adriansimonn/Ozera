@@ -509,6 +509,7 @@ async def generate_with_activations_for(db: Session, current_user: User, body: G
     context_len = await _visualized_window(db, user_id, body)
     _check_balance(db, user_id, body)
     await _check_visualizable(db, body, context_len)
+    await tokenization.reconnect(db)
 
     plan = captures.plan(model, body)
     run_id = run_store.open_stream(db, user_id, body.model, None, capture=plan)
@@ -615,6 +616,7 @@ async def generate_with_activations_stream(
     # What is read is read, and the balance checked, before the prompt is tokenized
     _check_balance(db, user_id, body)
     await _check_visualizable(db, body, context_len)
+    await tokenization.reconnect(db)
     plan = captures.plan(model, body)
     charged_usd, hold_id = _charge_before_streaming(db, user_id, body, capture=plan)
     job = await _capture_job(db, user_id, body, hold_id, plan)

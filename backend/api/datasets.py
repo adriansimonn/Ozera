@@ -142,8 +142,9 @@ async def upload_dataset(
         )
 
     # The file takes the user's dataset slot: one that wouldn't fit their storage is refused
-    if not storage_usage.slot_fits(db, current_user.id, "dataset", size_bytes):
-        refusal = storage_usage.full(db, current_user.id, "This dataset")
+    user_id = current_user.id
+    if not storage_usage.slot_fits(db, user_id, "dataset", size_bytes):
+        refusal = storage_usage.full(db, user_id, "This dataset")
         db.rollback()
         raise refusal
     db.commit()
@@ -167,7 +168,7 @@ async def upload_dataset(
     # Upload directly to Modal volume (no local storage), into a folder of its own: the
     # dataset the user has stays where it is until this one is stored
     success = await upload_dataset_to_volume(
-        user_id=current_user.id,
+        user_id=user_id,
         dataset_id=dataset_id,
         content=content,
         metadata_json=metadata_json,
@@ -180,10 +181,11 @@ async def upload_dataset(
 
     # Then the ones it replaces. One that couldn't be removed is no longer the dataset in use
     # (the newest is), and goes with the next upload
-    if not await delete_user_datasets(current_user.id, keep=dataset_id):
-        logger.error("Couldn't remove the dataset(s) of user %s that %s replaces", current_user.id, dataset_id)
+    if not await delete_user_datasets(user_id, keep=dataset_id):
+        logger.error("Couldn't remove the dataset(s) of user %s that %s replaces", user_id, dataset_id)
 
-    _sync_dataset_slot(db, current_user.id, size_bytes)
+    await tokenization.reconnect(db)
+    _sync_dataset_slot(db, user_id, size_bytes)
     return DatasetMetadata(**metadata)
 
 

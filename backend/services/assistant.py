@@ -864,7 +864,7 @@ async def check_approval(db: Session, chat: AssistantChat, user_id: int, decisio
         OverBudget: the approved runs don't fit in what's left of the chat's budget
         BalanceShort: the available balance doesn't cover the approved runs
     """
-    from services import assistant_runs
+    from services import assistant_runs, tokenization
     from services.assistant_tools import ToolContext
 
     pending = chat.pending
@@ -875,8 +875,8 @@ async def check_approval(db: Session, chat: AssistantChat, user_id: int, decisio
     errors: dict = {}
     changed = False
     runs = []
-    # Read before the runs are priced, which can take a wait: meanwhile this session holds no connection
-    left, available = budget_left(chat), available_balance(db, user_id)
+    # A price can take a wait: meanwhile this session holds no connection
+    db.commit()
     for entry in pending["runs"]:
         entry = dict(entry)
         if decisions[entry["id"]] == "run" and entry.get("quote"):
@@ -889,13 +889,16 @@ async def check_approval(db: Session, chat: AssistantChat, user_id: int, decisio
             else:
                 errors[entry["id"]] = (fresh.content or {}).get("error") if isinstance(fresh.content, dict) else str(fresh.content)
         runs.append(entry)
+    await tokenization.reconnect(db)
     if changed:
         chat.pending = {**pending, "runs": runs}
         db.commit()
         raise PricesChanged()
     needed = sum(quote_needs(r.get("quote")) for r in runs if decisions[r["id"]] == "run" and r["id"] not in errors)
+    left = budget_left(chat)
     if needed > 0 and left is not None and needed > left + 1e-9:
         raise OverBudget()
+    available = available_balance(db, user_id)
     if needed > 0 and available < needed:
         raise BalanceShort(needed, available)
     # Skipped runs the balance couldn't have paid for (the card adds up every waiting run)

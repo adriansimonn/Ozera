@@ -205,6 +205,14 @@ def test_the_assistants_token_counter_reads_in_the_threads_too(app):  # noqa: F8
 SIGNED_IN = {"Authorization": "Bearer token"}
 
 
+def _on_the_event_loop() -> bool:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
+
+
 def _sign_in(app) -> None:  # noqa: F811
     """Requests with SIGNED_IN go through the real sign-in as the fixture's user: its session is then the route's, as it is in production."""
     import api.main as main
@@ -239,10 +247,11 @@ def test_a_request_waiting_for_its_turn_holds_no_connection(app, file_volumes, n
     from services import tokenization
 
     _sign_in(app)
-    held, go = [], threading.Event()
+    held, again, go = [], [], threading.Event()
 
     def taken(connection, record, proxy):
         held.append(record)
+        again.append(go.is_set() and _on_the_event_loop())
 
     def returned(connection, record):
         held.remove(record)
@@ -272,6 +281,86 @@ def test_a_request_waiting_for_its_turn_holds_no_connection(app, file_volumes, n
         event.remove(Pool, "checkout", taken)
         event.remove(Pool, "checkin", returned)
     assert all(work.result(5) for work in busy)
+    assert not any(again), "a connection taken again is waited for in a thread, never on the event loop"
+
+
+@pytest.mark.parametrize("path", ["/generate/with-activations/stream", "the assistant's tool"])
+def test_the_site_answers_while_a_generation_waits_for_a_connection(app, tmp_path, path):  # noqa: F811
+    """One connection in all: when a generation's prompt is tokenized, another request's sign-in has it."""
+    import httpx
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    import api.main as main
+    import db as database
+    from middleware import auth_middleware
+    from models.database import Base, CreditBalance, User
+    from services import tokenization
+
+    engine = create_engine(f"sqlite:///{tmp_path}/one.db", pool_size=1, max_overflow=0, pool_timeout=3)
+    Base.metadata.create_all(engine)
+    Session = sessionmaker(bind=engine, autoflush=False)
+    app.monkeypatch.setattr(database, "SessionLocal", Session)
+    main.app.dependency_overrides.clear()
+    with Session() as db:
+        for number in (1, 2):
+            user = User(email=f"{number}@example.com", is_active=True, supabase_user_id=f"login-{number}", last_seen_at=datetime.utcnow())
+            db.add(user)
+            db.flush()
+            db.add(CreditBalance(user_id=user.id, balance_usd=10, reserved_usd=0))
+        db.commit()
+    signing_in, go, find = threading.Event(), threading.Event(), auth_middleware._get_or_create_user
+
+    def slow(db, **who):
+        user = find(db, **who)
+        if who["supabase_user_id"] == "login-2":
+            signing_in.set()
+            assert go.wait(20)
+        return user
+
+    app.monkeypatch.setattr(auth_middleware, "_get_or_create_user", slow)
+    app.monkeypatch.setattr(auth_middleware, "verify_supabase_token", lambda token: {"sub": f"login-{token}", "email": f"{token}@example.com"})
+    waiting, counted = asyncio.Event(), asyncio.Event()
+
+    async def count(db, texts):
+        db.commit()
+        waiting.set()
+        await counted.wait()
+        return [4 for _ in texts]
+
+    async def generated(**kwargs):
+        yield {"prompt_tokens": 4, "generated_tokens": 0, "finish_reason": "stop"}
+
+    async def generated_at_once(**kwargs):
+        return {"prompt_tokens": 4, "generated_tokens": 0, "finish_reason": "stop"}
+
+    app.monkeypatch.setattr(tokenization, "ozera_counts", count)
+    app.monkeypatch.setattr(main.inference_router, "generate_with_activations_stream", generated)
+    app.monkeypatch.setattr(main.inference_router, "generate_with_activations", generated_at_once)
+    request = {"model": "nano", "prompt": "Once upon a time", "max_tokens": 5}
+
+    async def tool():
+        with Session() as db:
+            await main.generate_with_activations_for(db, db.get(User, 1), main.GenerateRequest(**request))
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://test", timeout=30) as client:
+            generation = asyncio.create_task(tool() if not path.startswith("/") else client.post(path, json=request, headers={"Authorization": "Bearer 1"}))
+            await waiting.wait()
+            other = asyncio.create_task(client.get("/credits/balance", headers={"Authorization": "Bearer 2"}))
+            while not signing_in.is_set():
+                await asyncio.sleep(0.01)
+            counted.set()
+            started = time.perf_counter()
+            await asyncio.sleep(0.05)
+            assert (await client.get("/robots.txt")).status_code == 200
+            stood = time.perf_counter() - started
+            go.set()
+            return stood, await generation, await other
+
+    stood, generation, other = asyncio.run(run())
+    engine.dispose()
+    assert stood < 1 and other.status_code == 200 and (generation is None or generation.status_code == 200)
 
 
 CALL = {"model": CUSTOM, "prompt": "Once upon a time", "max_tokens": 20, "temperature": 0.8, "top_k": 0, "until_eos": False}
@@ -301,10 +390,11 @@ def test_an_allow_holds_no_connection_while_its_run_is_priced(app):  # noqa: F81
     from services import assistant, tokenization
 
     chat, quote = _waiting_run(app)
-    held, count = [], tokenization.ozera_counts
+    held, waited, again, count = [], [], [], tokenization.ozera_counts
 
     def taken(connection, record, proxy):
         held.append(record)
+        again.append((bool(waited), _on_the_event_loop()))
 
     def returned(connection, record):
         held.remove(record)
@@ -313,6 +403,7 @@ def test_an_allow_holds_no_connection_while_its_run_is_priced(app):  # noqa: F81
         # As in tokenize: the session that prices the run gives its connection back, and so has the chat's
         db.commit()
         assert not held
+        waited.append(True)
         return await count(db, texts)
 
     app.monkeypatch.setattr(tokenization, "ozera_counts", waits)
@@ -325,6 +416,27 @@ def test_an_allow_holds_no_connection_while_its_run_is_priced(app):  # noqa: F81
         event.remove(Pool, "checkout", taken)
         event.remove(Pool, "checkin", returned)
     assert decisions == {"a": "run"} and not errors and not skipped and pending["runs"][0]["quote"]["estimate"] == pytest.approx(quote.estimate)
+    assert [on_loop for after, on_loop in again if after] == [False], "its connection is taken again in a thread"
+
+
+def test_an_allow_whose_balance_falls_meanwhile_keeps_its_card(app):  # noqa: F811
+    from models.database import CreditBalance
+    from services import assistant, tokenization
+
+    chat, _ = _waiting_run(app)
+    count = tokenization.ozera_counts
+
+    async def spent_meanwhile(db, texts):
+        with app.Session() as other:
+            other.query(CreditBalance).update({"balance_usd": 0.05})
+            other.commit()
+        return await count(db, texts)
+
+    app.monkeypatch.setattr(tokenization, "ozera_counts", spent_meanwhile)
+    with pytest.raises(assistant.BalanceShort):
+        asyncio.run(assistant.check_approval(app.db, chat, app.users[0], {"a": "run"}))
+    app.db.expire_all()
+    assert chat.status == "awaiting_approval" and chat.pending["runs"][0]["id"] == "a"
 
 
 def test_a_tokenizer_is_fetched_with_the_connection_given_back(monkeypatch):
@@ -536,7 +648,10 @@ def test_the_assistants_card_shows_a_price_whatever_the_balance(app):  # noqa: F
 
 @pytest.mark.parametrize("path", [*RUNS, "/generate/stream"])
 def test_a_runs_checks_take_one_connection(app, path):  # noqa: F811
-    """Taking a connection again costs two more trips to the database and back, which everyone waits for."""
+    """
+    Taking a connection again costs two more trips to the database and back, which everyone waits for. A visualized
+    generation needs one again after its prompt is tokenized, for its charge: it's taken in a thread.
+    """
     import api.attribution
     import api.diff
     import api.geometry
@@ -546,7 +661,7 @@ def test_a_runs_checks_take_one_connection(app, path):  # noqa: F811
     from sqlalchemy import event
     from sqlalchemy.pool import Pool
 
-    taken, checks = [], []
+    taken, on_loop, checks = [], [], []
 
     def checked(*args, **kwargs):
         # Here a generation would be charged, and the GPU of another run start
@@ -560,13 +675,15 @@ def test_a_runs_checks_take_one_connection(app, path):  # noqa: F811
 
     def note(connection, record, proxy):
         taken.append(record)
+        on_loop.append(_on_the_event_loop())
 
     event.listen(Pool, "checkout", note)
     try:
         answer = app.client.post(path, json=RUNS.get(path) or {"model": "nano", "prompt": LONG, "max_tokens": 5}, headers=SIGNED_IN)
     finally:
         event.remove(Pool, "checkout", note)
-    assert answer.status_code in (418, 500) and checks == [1], answer.text
+    assert answer.status_code in (418, 500) and checks == [2 if path == "/generate/with-activations/stream" else 1], answer.text
+    assert not any(on_loop[:checks[0]])
 
 
 # How long a prompt may be
