@@ -14,7 +14,7 @@ import time
 from contextlib import contextmanager
 
 BUSY = "The GPU worker is busy with other runs; try again in a few minutes"
-OVER = "This run reached the GPU worker's time limit. Make it smaller, or try again in a few minutes, when others aren't ahead of it"
+OVER = "This run reached the GPU worker's time limit; make it smaller, or try again when the worker is less busy"
 
 _request = threading.local()
 

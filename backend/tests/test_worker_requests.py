@@ -671,7 +671,7 @@ def test_a_full_gpu_makes_room_for_the_model_asked_for(large, card):
 def test_a_model_that_doesnt_fit_beside_the_runs_is_refused(large, card):
     running = [large.get("qwen3-4b"), large.get("qwen3-4b-it")]
     for _ in range(3):
-        with pytest.raises(RunRefused, match="no room for this model beside the runs"):
+        with pytest.raises(RunRefused, match="no room for this model or SAE beside the runs"):
             large.get("smollm3-3b")
     # What the failed loads had put there is gone, and what runs is still the one copy of itself
     assert len(card.held) == 2 and large.get("qwen3-4b") is running[0]

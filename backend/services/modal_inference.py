@@ -271,7 +271,7 @@ def _ran_out_of_memory(error: Exception) -> bool:
 def _no_memory() -> Exception:
     from core.input_guard import RunRefused
 
-    return RunRefused("The GPU ran out of memory for this run beside the others on it. Make it smaller, or try again in a few minutes")
+    return RunRefused("The GPU ran out of memory on this run; make it smaller, or try again in a few minutes")
 
 
 class _InferenceWorker:
@@ -343,7 +343,7 @@ class _InferenceWorker:
                     raise
                 # Leaving this block lets go of what the failed load had already put on the GPU
             make_room()
-        raise RunRefused("The GPU worker has no room for this model beside the runs it's busy with; try again in a few minutes")
+        raise RunRefused("The GPU worker has no room for this model or SAE beside the runs it's busy with; try again in a few minutes")
 
     def _get_open_source_loader(self, model_id: str):
         """Get or load an open-source model loader."""

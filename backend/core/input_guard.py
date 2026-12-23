@@ -16,7 +16,7 @@ from core.activation_limits import ActivationLimitError
 from core.probes.budget import ProbeInputError
 
 
-NOT_NUMBERS = "The model's predictions aren't numbers, so no token can be chosen from them"
+NOT_NUMBERS = "The model's predictions aren't numbers, so no token can be chosen from them; try a weaker patch, or another model"
 
 
 class RunRefused(ActivationLimitError, ProbeInputError):
@@ -50,7 +50,7 @@ def check_model_input(embedding: torch.nn.Embedding, model_name: str, max_tokens
         if lowest < 0 or highest >= rows:
             raise RunRefused(
                 f"{model_name} doesn't know one of this text's tokens: it has number {highest if highest >= rows else lowest:,}, "
-                f"and the model's vocabulary ends at {rows - 1:,}"
+                f"and the model's vocabulary ends at {rows - 1:,}. Use other words"
             )
 
     embedding.register_forward_pre_hook(check, with_kwargs=True)

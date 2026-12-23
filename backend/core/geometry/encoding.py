@@ -139,7 +139,7 @@ def encode_concept(
         for v, value in enumerate(values):
             example = encode_example(target, template, value, chat_template)
             if len(example.ids) > target.max_tokens:
-                raise GeometryInputError(f"Template {t + 1} is longer than {target.max_tokens} tokens")
+                raise GeometryInputError(f'Template {t + 1} with "{value}" is longer than {target.max_tokens} tokens')
             start, end = read_span(example, read)
             encoded.append(EncodedText(example.ids, start, end))
             info[v]["counts"].add(example.value_end - example.value_start)

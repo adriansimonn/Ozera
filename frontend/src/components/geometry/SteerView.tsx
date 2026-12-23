@@ -181,7 +181,7 @@ function steerFindings(result: SteerResult): Finding[] {
   }
   const dropped = k - result.readable.length
   if (dropped > 0) {
-    findings.push({ level: 'warning', text: `${dropped} of ${k} values share their first token with another and aren't read.` })
+    findings.push({ level: 'warning', text: `${dropped} of ${k} values can't be told apart by their first token and aren't read.` })
   }
   return findings
 }
