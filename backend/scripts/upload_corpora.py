@@ -23,6 +23,13 @@ from typing import Optional
 
 import modal
 
+if modal.is_local():
+    # `modal run` reads its containers' answers in this process (see services/worker_answers.py)
+    import sys
+
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+    from services import worker_answers  # noqa: F401
+
 app = modal.App("ozera-upload-corpora")
 
 datasets_volume = modal.Volume.from_name("ozera-datasets", create_if_missing=True)

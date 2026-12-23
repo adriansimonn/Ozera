@@ -344,8 +344,12 @@ def test_every_request_of_the_inference_worker_is_looked_after():
     methods = {name: f for name, f in vars(mi._InferenceWorker).items() if type(f).__name__.endswith("PartialFunction") and name != "setup"}
     assert {"generate_stream", "train_probes", "diff_patch"} <= set(methods)
     for name, method in methods.items():
-        code = method._get_raw_f().__wrapped__.__code__
-        assert (code.co_name, code.co_filename) == ("run", mi._method.__code__.co_filename), f"{name} isn't made with @_method"
+        # (what the tests, Modal and @_method each put around it)
+        made, around = method._get_raw_f(), set()
+        while made is not None:
+            around.add((made.__code__.co_name, made.__code__.co_filename))
+            made = getattr(made, "__wrapped__", None)
+        assert ("run", mi._method.__code__.co_filename) in around, f"{name} isn't made with @_method"
 
 
 def test_the_other_gpu_services_look_too(gpu, monkeypatch):

@@ -27,6 +27,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
 logger = logging.getLogger(__name__)
 
+# First of all, before anything can read an answer from Modal: what one may be made of
+from services import worker_answers  # noqa: F401
 from inference import ModelLoader
 from services.inference_router import get_inference_router
 from services.custom_models import resolve_model

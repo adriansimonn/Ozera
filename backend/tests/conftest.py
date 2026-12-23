@@ -264,3 +264,76 @@ def worker_outcomes(monkeypatch):
         monkeypatch.setattr(mi, "run_outcomes", outcomes.LocalRecord())
         yield outcomes
     outcomes.clear()
+
+
+def from_a_worker(value):
+    """An answer (or a stream's item) as the backend gets it: packed by Modal's code in the container, read by its client here."""
+    from modal._serialization import deserialize_data_format, serialize_data_format
+    from modal_proto import api_pb2
+
+    return deserialize_data_format(serialize_data_format(value, api_pb2.DATA_FORMAT_PICKLE), api_pb2.DATA_FORMAT_PICKLE, None)
+
+
+def raise_from_a_worker(error: BaseException):
+    """Raise a worker's error as the backend's call of it does."""
+    import asyncio
+    import traceback
+
+    from modal._runtime.container_io_manager import pickle_exception
+    from modal._utils.function_utils import _process_result
+    from modal_proto import api_pb2
+
+    failed = api_pb2.GenericResult(status=api_pb2.GenericResult.GENERIC_STATUS_FAILURE, exception=repr(error), data=pickle_exception(error), traceback="".join(traceback.format_exception(error)))
+    asyncio.run(_process_result(failed, api_pb2.DATA_FORMAT_PICKLE, None))
+    raise AssertionError("the error became a result")
+
+
+@pytest.fixture(autouse=True)
+def worker_answers(monkeypatch):
+    """
+    Whatever a test takes from a worker's own method comes to it as it would to the backend: through
+    Modal's code, and past the list of what an answer may hold (services/worker_answers.py). So a
+    method that starts to answer with something else (a NumPy number, a new error class) fails here.
+    """
+    import functools
+    import inspect
+
+    try:
+        from modal.partial_function import PartialFunction
+
+        from services import worker_answers  # noqa: F401
+    except ImportError:
+        yield
+        return
+    raw_f = PartialFunction._get_raw_f
+
+    def items(generator):
+        try:
+            while True:
+                try:
+                    item = next(generator)
+                except StopIteration:
+                    return
+                except Exception as e:
+                    raise_from_a_worker(e)
+                yield from_a_worker(item)
+        finally:
+            generator.close()
+
+    def get_raw_f(self):
+        raw = raw_f(self)
+        if raw.__name__ == "setup":
+            return raw
+
+        @functools.wraps(raw)
+        def call(*args, **kwargs):
+            try:
+                value = raw(*args, **kwargs)
+            except Exception as e:
+                raise_from_a_worker(e)
+            return items(value) if inspect.isgenerator(value) else from_a_worker(value)
+
+        return call
+
+    monkeypatch.setattr(PartialFunction, "_get_raw_f", get_raw_f)
+    yield
