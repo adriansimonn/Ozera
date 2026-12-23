@@ -41,6 +41,9 @@ def _page_calls() -> set[tuple[str, str]]:
         os.path.join(root, name): _read(root, name) for root, _, names in os.walk(FRONTEND) for name in names if name.endswith((".ts", ".tsx"))
     }
     client = sources.pop(os.path.join(FRONTEND, "api", "client.ts"))
+    # Requests made anywhere else would go unseen here
+    stray = sorted(os.path.relpath(path, FRONTEND) for path, text in sources.items() if re.search(r"\b(?:fetch|EventSource|XMLHttpRequest|sendBeacon)\(", text))
+    assert not stray, f"requests are made in api/client.ts or with axios, not in {stray}"
     others = "\n".join(sources.values())
     axios = re.findall(r"\b(?:apiClient|axiosClient)\s*\.(get|post|put|patch|delete)(?:<[^(]*>)?\(\s*[`']([^`']+)[`']", others)
     calls = {(verb.upper(), _address(path)) for verb, path in axios}
@@ -74,7 +77,10 @@ def test_every_route_has_a_caller_and_every_request_a_route():
     routes = {(verb.upper(), path) for path, verbs in app.openapi()["paths"].items() for verb in verbs}
     calls = _page_calls()
     uncalled = {(verb, path) for verb, path in routes if not any(verb == v and _serves(path, address) for v, address in calls)}
-    assert uncalled == set(OUTSIDE), f"nothing calls {sorted(uncalled - set(OUTSIDE))}; called, or gone: {sorted(set(OUTSIDE) - uncalled)}"
+    assert uncalled == set(OUTSIDE), (
+        f"nothing calls {sorted(uncalled - set(OUTSIDE))}, or the page writes the address in a way this test doesn't read; "
+        f"called, or gone: {sorted(set(OUTSIDE) - uncalled)}"
+    )
     missing = {(verb, address) for verb, address in calls if not any(verb == v and _serves(path, address) for v, path in routes)}
     assert not missing, f"the page asks for {sorted(missing)}"
 
