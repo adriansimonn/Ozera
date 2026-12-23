@@ -421,24 +421,39 @@ def test_an_allow_holds_no_connection_while_its_run_is_priced(app):  # noqa: F81
     assert [on_loop for after, on_loop in again if after] == [False] * 2, "for the second run and at the end, taken again in a thread"
 
 
-def test_an_allow_whose_balance_falls_meanwhile_keeps_its_card(app):  # noqa: F811
-    from models.database import CreditBalance
+@pytest.mark.parametrize("change", ["the balance falls", "the budget is lowered", "another tab answers", "another tab is at a new card"])
+def test_an_allow_goes_by_what_is_so_once_its_run_is_priced(app, change):  # noqa: F811
+    from models.database import AssistantChat, CreditBalance
     from services import assistant, tokenization
 
     chat, _ = _waiting_run(app)
+    card = chat.pending
+    if "tab" in change:
+        # Its price has risen since, too: alone, that shows the card again
+        chat.pending = {**card, "runs": [{**card["runs"][0], "quote": {**card["runs"][0]["quote"], "estimate": 0.01}}]}
+        app.db.commit()
+    there = {
+        "the balance falls": {"balance_usd": 0.05},
+        "the budget is lowered": {"budget_usd": 0.05},
+        "another tab answers": {"status": "idle", "pending": None},
+        "another tab is at a new card": {"pending": {**card, "order": ["b"], "chips": {"b": {}}, "runs": [{**card["runs"][0], "id": "b"}]}},
+    }[change]
     count = tokenization.ozera_counts
 
-    async def spent_meanwhile(db, texts):
+    async def meanwhile(db, texts):
+        db.commit()
         with app.Session() as other:
-            other.query(CreditBalance).update({"balance_usd": 0.05})
+            other.query(CreditBalance if "balance" in change else AssistantChat).update(there)
             other.commit()
         return await count(db, texts)
 
-    app.monkeypatch.setattr(tokenization, "ozera_counts", spent_meanwhile)
-    with pytest.raises(assistant.BalanceShort):
+    app.monkeypatch.setattr(tokenization, "ozera_counts", meanwhile)
+    refusal = assistant.BalanceShort if "balance" in change else assistant.OverBudget if "budget" in change else assistant.NothingPending
+    with pytest.raises(refusal):
         asyncio.run(assistant.check_approval(app.db, chat, app.users[0], {"a": "run"}))
     app.db.expire_all()
-    assert chat.status == "awaiting_approval" and chat.pending["runs"][0]["id"] == "a"
+    # The card stays, or what the other tab made of the chat
+    assert (chat.status, chat.pending) == (there.get("status", "awaiting_approval"), there.get("pending", card))
 
 
 def test_a_tokenizer_is_fetched_with_the_connection_given_back(monkeypatch):

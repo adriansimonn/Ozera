@@ -890,6 +890,9 @@ async def check_approval(db: Session, chat: AssistantChat, user_id: int, decisio
                 errors[entry["id"]] = (fresh.content or {}).get("error") if isinstance(fresh.content, dict) else str(fresh.content)
         runs.append(entry)
     await tokenization.reconnect(db)
+    if chat.status != "awaiting_approval" or {r["id"] for r in (chat.pending or {}).get("runs", [])} != ids:
+        # Answered meanwhile, in another tab
+        raise NothingPending()
     if changed:
         chat.pending = {**pending, "runs": runs}
         db.commit()
