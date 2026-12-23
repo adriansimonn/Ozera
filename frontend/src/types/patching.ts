@@ -86,15 +86,6 @@ export interface PatchingResult {
 }
 
 /**
- * Layer info for patching configuration.
- */
-export interface LayerPatchInfo {
-  index: number
-  patch_types: PatchType[]
-  num_heads: number
-}
-
-/**
  * Model layer info response.
  */
 export interface ModelLayerInfo {
@@ -104,7 +95,6 @@ export interface ModelLayerInfo {
   num_heads: number
   /** Neurons per MLP layer (null if unknown) */
   mlp_neurons: number | null
-  layers: LayerPatchInfo[]
   patch_types: PatchType[]
 }
 

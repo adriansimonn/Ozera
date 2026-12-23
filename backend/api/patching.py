@@ -3,7 +3,7 @@ API endpoints for activation patching experiments: baseline against patched gene
 (the Attribution page's Continuation view).
 """
 
-from fastapi import APIRouter, HTTPException, Depends
+from fastapi import APIRouter, HTTPException, Depends, Request
 from api.error_utils import safe_detail
 from sqlalchemy.orm import Session
 from typing import Optional
@@ -20,6 +20,7 @@ from api.schemas.patching import (
     ChangedToken,
 )
 from middleware.auth_middleware import get_optional_current_user, get_current_user
+from middleware.rate_limit import limiter
 from services.credit_service import InsufficientBalanceError
 from services.custom_models import resolve_model
 from services.model_specs import BASE_MODEL_CONFIGS, model_specs
@@ -298,7 +299,9 @@ def _convert_modal_result_to_response(result: dict, patches: list[PatchSpec]) ->
 # Model info endpoint for patching
 
 @router.get("/models/{model_id}/layers")
+@limiter.limit("240/minute")
 async def get_model_layers(
+    request: Request,
     model_id: str,
     current_user: Optional[User] = Depends(get_optional_current_user),
     db: Session = Depends(get_db),
@@ -307,7 +310,7 @@ async def get_model_layers(
     Get layer information for a model.
 
     Returns the number of layers and heads, the neurons per MLP layer (null if unknown),
-    and the patch points of each layer. Every patch type applies to every model; heads can be
+    and the patch points every layer has. Every patch type applies to every model; heads can be
     chosen for attention patches, neurons for MLP patches.
     """
     if current_user is None and model_id not in BASE_MODEL_CONFIGS and model_id not in OPEN_SOURCE_MODELS:
@@ -319,23 +322,11 @@ async def get_model_layers(
     if specs.layers is None or specs.heads is None:
         raise HTTPException(status_code=503, detail="Couldn't read the model's file, please try again")
 
-    # Available patch types at each layer
-    patch_types = ['attention', 'mlp', 'residual', 'attn_output', 'ff_output', 'post_attn', 'post_ff']
-
-    layers = []
-    for i in range(specs.layers):
-        layers.append({
-            "index": i,
-            "patch_types": patch_types,
-            "num_heads": specs.heads,
-        })
-
     return {
         "model_id": model_id,
         "model_type": _get_model_type(model_id),
         "num_layers": specs.layers,
         "num_heads": specs.heads,
         "mlp_neurons": specs.mlp_neurons,
-        "layers": layers,
-        "patch_types": patch_types,
+        "patch_types": ['attention', 'mlp', 'residual', 'attn_output', 'ff_output', 'post_attn', 'post_ff'],
     }

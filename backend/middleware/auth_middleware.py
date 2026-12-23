@@ -154,13 +154,15 @@ def get_current_active_user(
 
 
 def get_optional_current_user(
+    request: Request,
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(
         HTTPBearer(auto_error=False)
     ),
     db: Session = Depends(get_db),
 ) -> Optional[User]:
     """
-    Dependency: returns the current User if authenticated, None otherwise.
+    Dependency: returns the current User if authenticated (recorded on request.state, as
+    get_current_user does), None otherwise.
     """
     if credentials is None:
         return None
@@ -184,4 +186,5 @@ def get_optional_current_user(
     if not user.is_active:
         return None
 
+    request.state.user_id = user.id
     return user
