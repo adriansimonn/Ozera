@@ -393,12 +393,3 @@ async def open(db: Session, user_id: int, activation_id: str) -> Capture:
         cache.put(cache.Entry(user_id, activation_id, "generation", None, {"core": core}, inputs, info, kept=True, size=size))
     attention = {name: part for name, part in parts.items() if codec.attention_layer(name) is not None}
     return Capture(activation_id, info, core, inputs, parts=attention, store_name=store_name)
-
-
-def forget(user_id: int, activation_id: str) -> bool:
-    """Drop a capture that is only in memory (deleting one that couldn't be kept). True when there was one."""
-    held = cache.get(user_id, activation_id)
-    if held is None or held.kept or held.kind != "generation":
-        return False
-    cache.drop(user_id, activation_id)
-    return True

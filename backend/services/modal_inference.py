@@ -462,67 +462,6 @@ class _InferenceWorker:
         with loader.lock, monitor.watch_open_source(loader):
             yield
 
-    @modal.method()
-    def generate(
-        self,
-        model_id: str,
-        prompt: str,
-        max_tokens: int = 200,
-        temperature: float = 0.8,
-        top_k: Optional[int] = 40,
-        top_p: Optional[float] = None,
-        owner_id: Optional[int] = None,
-        version: Optional[str] = None,
-        stop_at_eos: bool = False,
-    ) -> dict:
-        """
-        Generate text from a model (Ozera or open-source).
-
-        With stop_at_eos, generation ends at the model's end-of-sequence token (or after
-        max_tokens); otherwise it generates exactly max_tokens.
-        """
-        # Handle open-source models
-        if self._is_open_source_model(model_id):
-            loader = self._get_open_source_loader(model_id)
-            result = loader.generate(
-                prompt=prompt,
-                max_new_tokens=max_tokens,
-                temperature=temperature,
-                top_k=top_k,
-                top_p=top_p,
-                do_sample=temperature > 0,
-                stop_at_eos=stop_at_eos,
-            )
-            result["model"] = model_id
-            result["top_k"] = top_k
-            result["top_p"] = top_p
-            result["temperature"] = temperature
-            return result
-
-        # Handle Ozera models
-        _, prompt_ids, stream = self._ozera_tokens(
-            model_id, prompt, max_tokens, temperature, top_k, top_p, owner_id, version,
-            stop_at_eos,
-        )
-        for _ in stream:
-            pass
-
-        token_list = stream.input_ids[0].cpu().tolist()
-        generated_text = self._tokenizer.decode(self._text_ids(token_list, stream.finish_reason))
-
-        return {
-            "text": generated_text,
-            "prompt": prompt,
-            "model": model_id,
-            "prompt_tokens": len(prompt_ids),
-            "generated_tokens": len(token_list) - len(prompt_ids),
-            "total_tokens": len(token_list),
-            "temperature": temperature,
-            "top_k": top_k,
-            "top_p": top_p,
-            "finish_reason": stream.finish_reason,
-        }
-
     @staticmethod
     def _text_ids(token_list: list[int], finish_reason: Optional[str]) -> list[int]:
         """An Ozera sequence's token IDs to show as text: without the EOS that ended it."""
@@ -1014,24 +953,6 @@ class _InferenceWorker:
                 available.append({"id": model_id, "type": "base"})
 
         return available
-
-    @modal.method()
-    def warmup(
-        self,
-        model_id: str,
-        owner_id: Optional[int] = None,
-        version: Optional[str] = None,
-    ) -> bool:
-        """Pre-load a model into memory (Ozera or open-source)."""
-        try:
-            if self._is_open_source_model(model_id):
-                self._get_open_source_loader(model_id)
-            else:
-                self._get_model(model_id, owner_id, version)
-            return True
-        except Exception as e:
-            print(f"Warmup failed for {model_id}: {e}")
-            return False
 
     @modal.method()
     def run_patching_experiment(

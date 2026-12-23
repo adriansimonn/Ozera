@@ -3,15 +3,9 @@
  */
 
 import { useState, useCallback, useRef, useEffect } from 'react'
-import { apiClient, GenerateRequest, GenerateResponse, FinishReason, GenerationDone } from '../api/client'
+import { apiClient, GenerateRequest, FinishReason, GenerationDone } from '../api/client'
 import type { MonitorTrace } from '../types/probes'
 import { appendMonitorScores } from '../components/probes/probeUtils'
-
-export interface GenerationState {
-  loading: boolean
-  error: string | null
-  result: GenerateResponse | null
-}
 
 export interface StreamingState {
   loading: boolean  // Request sent, no tokens yet (includes the model warming up)
@@ -51,41 +45,6 @@ function newGenerationId(): string {
     return crypto.randomUUID()
   }
   return Array.from({ length: 32 }, () => Math.floor(Math.random() * 16).toString(16)).join('')
-}
-
-/**
- * Hook for non-streaming text generation.
- */
-export function useGeneration() {
-  const [state, setState] = useState<GenerationState>({
-    loading: false,
-    error: null,
-    result: null,
-  })
-
-  const generate = useCallback(async (request: GenerateRequest) => {
-    setState({ loading: true, error: null, result: null })
-
-    try {
-      const result = await apiClient.generate(request)
-      setState({ loading: false, error: null, result })
-      return result
-    } catch (error) {
-      const errorMessage = error instanceof Error ? error.message : 'Unknown error'
-      setState({ loading: false, error: errorMessage, result: null })
-      throw error
-    }
-  }, [])
-
-  const reset = useCallback(() => {
-    setState({ loading: false, error: null, result: null })
-  }, [])
-
-  return {
-    ...state,
-    generate,
-    reset,
-  }
 }
 
 /**

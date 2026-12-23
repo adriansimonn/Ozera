@@ -782,35 +782,6 @@ def calculate_inference_cost(prompt_tokens: int, generated_tokens: int, model_id
     return max(input_cost + output_cost, min_gpu_request_charge(model_id))
 
 
-def charge_inference(
-    db: Session,
-    user_id: int,
-    prompt_tokens: int,
-    generated_tokens: int,
-    model_name: str,
-    description: Optional[str] = None,
-) -> Transaction:
-    """
-    Charge credits for an inference request.
-
-    Args:
-        db: Database session
-        user_id: User ID
-        prompt_tokens: Number of input tokens
-        generated_tokens: Number of output tokens
-        model_name: Name of the model used (also used for size-based pricing)
-        description: Optional description
-
-    Returns:
-        Created transaction record
-    """
-    cost = calculate_inference_cost(prompt_tokens, generated_tokens, model_id=model_name)
-    return _deduct(
-        db, user_id, cost, TransactionType.INFERENCE_CHARGE,
-        description or f"Inference ({model_name}): {prompt_tokens} input + {generated_tokens} output tokens",
-    )
-
-
 def settle_inference_uncommitted(
     db: Session,
     user_id: int,

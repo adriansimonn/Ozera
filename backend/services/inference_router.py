@@ -42,10 +42,6 @@ class InferenceRouter:
         self._local_loader = None
         self._local_generators = {}
 
-    def get_inference_mode(self) -> str:
-        """Get current inference mode."""
-        return INFERENCE_MODE
-
     def is_modal_mode(self) -> bool:
         """Check if using Modal for inference."""
         return INFERENCE_MODE == "modal"
@@ -98,93 +94,6 @@ class InferenceRouter:
         # Open-source models run on the tier registered for them (3-4B models need A10G);
         # base and custom Ozera models use L4
         return get_gpu_tier(model_id)
-
-    async def generate(
-        self,
-        model: "ModelRef",
-        prompt: str,
-        max_tokens: int = 200,
-        temperature: float = 0.8,
-        top_k: Optional[int] = 40,
-        top_p: Optional[float] = None,
-        stop_at_eos: bool = False,
-    ) -> dict:
-        """
-        Generate text using the appropriate backend.
-
-        Args:
-            model: Model to use (resolved for the requesting user)
-            prompt: Input prompt
-            max_tokens: Maximum tokens to generate
-            temperature: Sampling temperature
-            top_k: Top-k sampling
-            top_p: Nucleus sampling
-            stop_at_eos: End at the model's end-of-sequence token; otherwise generate
-                exactly max_tokens
-
-        Returns:
-            Generation result dict
-        """
-        if self.is_modal_mode():
-            return await self._generate_modal(
-                model, prompt, max_tokens, temperature, top_k, top_p, stop_at_eos
-            )
-        else:
-            return self._generate_local(
-                model, prompt, max_tokens, temperature, top_k, top_p, stop_at_eos
-            )
-
-    def _generate_local(
-        self,
-        model: "ModelRef",
-        prompt: str,
-        max_tokens: int,
-        temperature: float,
-        top_k: Optional[int],
-        top_p: Optional[float],
-        stop_at_eos: bool,
-    ) -> dict:
-        """Generate using local inference."""
-        generator = self._get_local_generator(model)
-        result = generator.generate(
-            prompt=prompt,
-            max_tokens=max_tokens,
-            temperature=temperature,
-            top_k=top_k,
-            top_p=top_p,
-            return_metadata=True,
-            stop_at_eos=stop_at_eos,
-        )
-        result["model"] = model.name
-        return result
-
-    async def _generate_modal(
-        self,
-        model: "ModelRef",
-        prompt: str,
-        max_tokens: int,
-        temperature: float,
-        top_k: Optional[int],
-        top_p: Optional[float],
-        stop_at_eos: bool,
-    ) -> dict:
-        """Generate using Modal inference."""
-        from services.modal_inference import get_inference_worker
-
-        gpu_tier = self.get_gpu_tier(model.name)
-        worker = get_inference_worker(gpu_tier)
-
-        result = await worker().generate.remote.aio(
-            model_id=model.name,
-            prompt=prompt,
-            max_tokens=max_tokens,
-            temperature=temperature,
-            top_k=top_k,
-            top_p=top_p,
-            stop_at_eos=stop_at_eos,
-            **model.worker_kwargs(),
-        )
-        return result
 
     async def generate_stream(
         self,
@@ -417,30 +326,6 @@ class InferenceRouter:
         else:
             loader = self._get_local_loader()
             return [{"id": name, "type": "base"} for name in loader.list_available_models()]
-
-    async def warmup_model(self, model: "ModelRef") -> bool:
-        """
-        Pre-load a model.
-
-        Args:
-            model: Model to warm up (resolved for the requesting user)
-
-        Returns:
-            True if successful
-        """
-        if self.is_modal_mode():
-            from services.modal_inference import get_inference_worker
-
-            gpu_tier = self.get_gpu_tier(model.name)
-            worker = get_inference_worker(gpu_tier)
-            return await worker().warmup.remote.aio(model.name, **model.worker_kwargs())
-        else:
-            try:
-                self._get_local_generator(model)
-                return True
-            except Exception:
-                return False
-
 
 # Global router instance
 _router: Optional[InferenceRouter] = None

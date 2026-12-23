@@ -418,18 +418,6 @@ export interface GenerateRequest {
   probe_id?: number
 }
 
-export interface GenerateResponse {
-  text: string
-  prompt: string
-  model: string
-  prompt_tokens: number
-  generated_tokens: number
-  total_tokens: number
-  temperature: number
-  top_k: number | null
-  top_p: number | null
-}
-
 export interface ModelInfo {
   name: string
   // null only for an uploaded model whose file the backend couldn't read yet
@@ -600,19 +588,6 @@ class OzeraAPIClient {
   }
 
   /**
-   * List available models.
-   */
-  async listModels(): Promise<string[]> {
-    const response = await fetchWithTimeout(`${this.baseUrl}/models`)
-
-    if (!response.ok) {
-      throw new Error(`Failed to list models: ${response.statusText}`)
-    }
-
-    return response.json()
-  }
-
-  /**
    * Get information about a specific model (free: answered without a GPU).
    */
   async getModelInfo(modelName: string): Promise<ModelInfo> {
@@ -624,50 +599,6 @@ class OzeraAPIClient {
       throw new Error(`Failed to get model info: ${response.statusText}`)
     }
 
-    return response.json()
-  }
-
-  /**
-   * Prepare a model for inference (pre-loads and caches it).
-   * For custom models, this triggers download from Modal volume if needed.
-   */
-  async prepareModel(modelName: string): Promise<{ status: string; model: string; parameters: number | null; layers: number | null }> {
-    const response = await fetchWithTimeout(`${this.baseUrl}/models/${modelName}/prepare`, {
-      method: 'POST',
-      headers: getAuthHeaders(),
-    }, GPU_TIMEOUT_MS)
-
-    if (!response.ok) {
-      const error = await response.json()
-      throw new Error(error.detail || `Failed to prepare model: ${response.statusText}`)
-    }
-
-    notifyCreditsChanged()
-    return response.json()
-  }
-
-  /**
-   * Generate text from a prompt.
-   */
-  async generate(request: GenerateRequest): Promise<GenerateResponse> {
-    const response = await fetchWithTimeout(`${this.baseUrl}/generate`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...getAuthHeaders(),
-      },
-      body: JSON.stringify(request),
-    }, GPU_TIMEOUT_MS)
-
-    if (!response.ok) {
-      const error = await response.json()
-      if (response.status === 402) {
-        throw new Error('INSUFFICIENT_CREDITS')
-      }
-      throw new Error(error.detail || `Generation failed: ${response.statusText}`)
-    }
-
-    notifyCreditsChanged()
     return response.json()
   }
 

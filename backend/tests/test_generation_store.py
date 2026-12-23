@@ -112,6 +112,15 @@ def _stream(app, **body) -> list[dict]:
     return [json.loads(block[len("data: "):]) for block in response.text.split("\n\n") if block.startswith("data: ")]
 
 
+def _generate_at_once(app, **body) -> dict:
+    """A generation with visualizations without a stream, as the assistant's generate tool runs it: its result."""
+    from models.database import User
+
+    request = app.main.GenerateRequest(**{"prompt": PROMPT, "model": "nano", "max_tokens": 6, "temperature": 0.0, **body})
+    with app.Session() as db:
+        return asyncio.run(app.main.generate_with_activations_for(db, db.get(User, app.users[0]), request))
+
+
 def _generate(app, **body) -> tuple[str, dict]:
     """(the activation ID, the stream's last event) of a generation that was kept."""
     done = _stream(app, **body)[-1]
@@ -207,7 +216,7 @@ def test_each_endpoint_answers_from_the_store_what_the_capture_computed(gen):
 
     # What isn't stored isn't served
     assert gen.client.get(f"/activations/{activation_id}/tensor/logits").status_code == 400
-    assert gen.client.get(f"/activations/{activation_id}").status_code == 405 and gen.client.get("/activations").status_code in (404, 405)
+    assert gen.client.get(f"/activations/{activation_id}").status_code == 404 and gen.client.get("/activations").status_code == 404
 
 
 def test_the_run_is_the_generation_with_its_request_and_its_parts(gen):
@@ -352,18 +361,18 @@ def test_reading_starts_no_gpu_and_adds_no_transaction(gen):
     for path in ("summary", "flow", "tensor/top_k_logits", "layer/0"):
         assert gen.client.get(f"/activations/{activation_id}/{path}").status_code == 404
     assert gen.client.post("/export/logit-lens", json={"activation_id": activation_id}).status_code == 404
-    assert gen.client.delete(f"/activations/{activation_id}").status_code == 404
+    assert gen.client.delete(f"/runs/{activation_id}").status_code == 404
     gen.current["user"] = gen.users[0]
     assert _get(gen, f"/activations/{activation_id}/summary")["id"] == activation_id
 
 
-def test_the_route_that_charges_after_success_stores_and_charges_in_one_step(gen):
+def test_a_generation_charged_after_success_is_stored_and_charged_in_one_step(gen):
+    from fastapi import HTTPException
+
     from models.database import Run, TransactionType
     from services.credit_service import calculate_inference_cost
 
-    response = gen.client.post("/generate/with-activations", json={"prompt": PROMPT, "model": "nano", "max_tokens": 5, "temperature": 0.0})
-    assert response.status_code == 200, response.text
-    result = response.json()
+    result = _generate_at_once(gen, max_tokens=5)
     assert "capture" not in result and "activations" not in result and result["charged"]
     actual = calculate_inference_cost(result["prompt_tokens"], result["generated_tokens"], model_id="nano")
     charges = _transactions(gen)
@@ -374,8 +383,9 @@ def test_the_route_that_charges_after_success_stores_and_charges_in_one_step(gen
     assert _get(gen, f"/activations/{result['activation_id']}/summary")["num_tokens"] == result["total_tokens"]
 
     # A request the model can't visualize leaves nothing behind
-    refused = gen.client.post("/generate/with-activations", json={"prompt": PROMPT, "model": "nano", "max_tokens": 2000})
-    assert refused.status_code == 400 and gen.db.query(Run).count() == 1 and len(_transactions(gen)) == 1
+    with pytest.raises(HTTPException) as refused:
+        _generate_at_once(gen, max_tokens=2000)
+    assert refused.value.status_code == 400 and gen.db.query(Run).count() == 1 and len(_transactions(gen)) == 1
 
     # If the process dies mid-request nothing was charged: the sweeper only removes the row and what the worker wrote
     from services import maintenance
@@ -415,8 +425,6 @@ def test_a_failing_store_never_fails_or_refunds_a_paid_generation(gen):
     assert _get(gen, f"/activations/{activation_id}/tensor/logit_lens")["data"]["seq_len"] == summary["num_tokens"]
     assert gen.client.post("/export/attention-heatmap", json={"activation_id": activation_id, "layer": 0, "head": 0}).content[:4] == PNG
     assert _get(gen, "/runs")["total"] == 0
-    assert gen.client.delete(f"/activations/{activation_id}").status_code == 200
-    assert gen.client.get(f"/activations/{activation_id}/summary").status_code == 404
 
 
 def test_a_capture_over_what_its_charge_pays_to_write_is_not_kept(gen, monkeypatch):
@@ -427,7 +435,7 @@ def test_a_capture_over_what_its_charge_pays_to_write_is_not_kept(gen, monkeypat
     assert done["stored"] == {"kept": False, "reason": "too_large"} and not gen.blobs.objects
     assert _get(gen, f"/activations/{done['activation_id']}/summary")["num_layers"] == 6
 
-    result = gen.client.post("/generate/with-activations", json={"prompt": PROMPT, "model": "nano", "max_tokens": 4, "temperature": 0.0}).json()
+    result = _generate_at_once(gen, max_tokens=4)
     assert result["stored"] == {"kept": False, "reason": "too_large"} and result["charged"]
     assert _get(gen, f"/activations/{result['activation_id']}/summary")["num_tokens"] == result["total_tokens"]
     assert len(_transactions(gen)) >= 2 and _get(gen, "/runs")["total"] == 0

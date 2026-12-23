@@ -29,7 +29,7 @@ logger = logging.getLogger(__name__)
 
 from inference import ModelLoader
 from services.inference_router import get_inference_router
-from services.custom_models import list_custom_model_names, resolve_model
+from services.custom_models import resolve_model
 from services.model_specs import model_specs
 from services.blobstore import check_configured as check_blobstore
 from services.maintenance import run_maintenance
@@ -38,15 +38,12 @@ from core.activation_limits import ActivationLimitError, check_fits_context
 from core.open_source import OPEN_SOURCE_MODELS
 from services.credit_service import (
     calculate_inference_cost,
-    charge_flat,
-    charge_inference,
     charge_uncommitted,
-    min_gpu_request_charge,
     check_sufficient_balance,
     get_credit_balance,
     InsufficientBalanceError,
 )
-from services.runs import captures, kinds as run_kinds, store as run_store
+from services.runs import captures, store as run_store
 from api.datasets import router as datasets_router
 from api.training import router as training_router
 from api.auth import router as auth_router
@@ -237,21 +234,6 @@ class GenerateRequest(BaseModel):
     )
 
 
-class GenerateResponse(BaseModel):
-    text: str
-    prompt: str
-    model: str
-    prompt_tokens: int
-    generated_tokens: int
-    total_tokens: int
-    temperature: float
-    top_k: Optional[int]
-    top_p: Optional[float]
-    finish_reason: Optional[str] = None  # "eos", "length", or "stop"
-    run_id: Optional[str] = Field(default=None, description="Its ID in the user's stored runs")
-    stored: Optional[dict] = Field(default=None, description="Whether it was kept in the user's account: {kept: true, run_id, bytes, expires_at}, or {kept: false, reason}")
-
-
 class ModelInfo(BaseModel):
     # Specs are None only for an uploaded model whose file couldn't be read (see services.model_specs)
     name: str
@@ -303,123 +285,6 @@ async def health():
     }
 
 
-@app.get("/inference-mode")
-async def get_inference_mode():
-    """
-    Get current inference mode configuration.
-
-    Returns:
-        Current inference mode ('local' or 'modal')
-    """
-    return {
-        "mode": inference_router.get_inference_mode(),
-        "is_modal": inference_router.is_modal_mode(),
-    }
-
-
-@app.post("/generate", response_model=GenerateResponse)
-@limiter.limit("10/minute")
-async def generate(
-    request: Request,
-    body: GenerateRequest,
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    """
-    Generate text from a prompt.
-
-    Routes to local or Modal inference based on INFERENCE_MODE env var.
-    Requires authentication and charges user credits.
-
-    Args:
-        request: Generation request parameters
-        current_user: Authenticated user
-        db: Database session
-
-    Returns:
-        Generated text and metadata
-    """
-    model = resolve_model(db, current_user.id, body.model)
-
-    # Check if user has sufficient balance
-    estimated_cost = calculate_inference_cost(
-        prompt_tokens=len(body.prompt.split()) * 2,
-        generated_tokens=body.max_tokens,
-        model_id=body.model,
-    )
-    if not check_sufficient_balance(db, current_user.id, estimated_cost):
-        raise HTTPException(
-            status_code=402,
-            detail="Insufficient credits. Please add more credits to continue."
-        )
-
-    try:
-        result = await inference_router.generate(
-            model=model,
-            prompt=body.prompt,
-            max_tokens=body.max_tokens,
-            temperature=body.temperature,
-            top_k=body.top_k,
-            top_p=body.top_p,
-            stop_at_eos=body.stop_at_eos,
-        )
-
-        # Charge user — fail if charge fails
-        charged = charge_inference(
-            db=db,
-            user_id=current_user.id,
-            prompt_tokens=result['prompt_tokens'],
-            generated_tokens=result['generated_tokens'],
-            model_name=body.model,
-        )
-
-        response = GenerateResponse(
-            text=result['text'],
-            prompt=result['prompt'],
-            model=result.get('model', body.model),
-            prompt_tokens=result['prompt_tokens'],
-            generated_tokens=result['generated_tokens'],
-            total_tokens=result['total_tokens'],
-            temperature=result['temperature'],
-            top_k=result['top_k'],
-            top_p=result['top_p'],
-            finish_reason=result.get('finish_reason'),
-        )
-
-    except InsufficientBalanceError:
-        raise HTTPException(status_code=402, detail="Insufficient credits.")
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=safe_detail(e, "Invalid request"))
-    except FileNotFoundError as e:
-        raise HTTPException(status_code=404, detail=safe_detail(e, "Resource not found"))
-    except HTTPException:
-        raise
-    except Exception:
-        logger.exception("Unhandled error")
-        raise HTTPException(status_code=500, detail="Internal server error")
-
-    # Kept in the user's account, like a streamed one: its text, counts and settings
-    plan = run_store.text_plan(model, body)
-    doc = run_store.text_document(plan["inputs"], response.model, {
-        "text": response.text, "prompt": body.prompt, "prompt_tokens": response.prompt_tokens,
-        "generated_tokens": response.generated_tokens, "finish_reason": response.finish_reason,
-    })
-    stored = await run_store.record(
-        db, current_user.id, "generation", plan["inputs"], doc, models=plan["models"], cost=-float(charged.amount_usd), view=run_kinds.TEXT,
-    )
-    response.run_id, response.stored = doc["run_id"], stored
-    return response
-
-
-@app.get("/models", response_model=list[str])
-async def list_models(
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    """List the Ozera models the user can run: the base models and their own custom models."""
-    return model_loader.list_available_models() + list_custom_model_names(db, current_user.id)
-
-
 @app.get("/models/{model_name}", response_model=ModelInfo)
 async def get_model_info(
     model_name: str,
@@ -451,65 +316,6 @@ async def get_model_info(
         hidden_dim=specs.hidden_dim,
         vocab_size=specs.vocab_size,
     )
-
-
-@app.post("/models/{model_name}/prepare")
-async def prepare_model(
-    model_name: str,
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    """
-    Pre-load a model to ensure it's available for inference.
-
-    For local mode: Downloads from Modal volume if needed and caches locally.
-    For Modal mode: Warms up the Modal container with the model.
-
-    This is useful to trigger model loading before the first generation request.
-    Charged as a GPU request, since it starts a worker that Modal bills until it idles out.
-
-    Args:
-        model_name: Name of the model
-
-    Returns:
-        Status and model info
-    """
-    try:
-        model = resolve_model(db, current_user.id, model_name)
-        cost = min_gpu_request_charge(model_name)
-        if not check_sufficient_balance(db, current_user.id, cost):
-            raise HTTPException(status_code=402, detail="Insufficient credits.")
-
-        # Warmup using the inference router
-        success = await inference_router.warmup_model(model)
-
-        if not success:
-            raise HTTPException(status_code=500, detail=f"Failed to prepare model: {model_name}")
-
-        charge_flat(db, current_user.id, cost, TransactionType.INFERENCE_CHARGE,
-                    f"Model warmup ({model_name})")
-
-        specs = await model_specs(db, current_user.id, model_name)
-
-        return {
-            "status": "ready",
-            "model": model_name,
-            "parameters": specs.parameters,
-            "layers": specs.layers,
-            "inference_mode": inference_router.get_inference_mode(),
-        }
-
-    except InsufficientBalanceError:
-        raise HTTPException(status_code=402, detail="Insufficient credits.")
-    except HTTPException:
-        raise
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=safe_detail(e, "Invalid request"))
-    except FileNotFoundError as e:
-        raise HTTPException(status_code=404, detail=safe_detail(e, "Resource not found"))
-    except Exception:
-        logger.exception("Unhandled error")
-        raise HTTPException(status_code=500, detail="Failed to prepare model")
 
 
 def _charge_before_streaming(
@@ -625,23 +431,6 @@ async def _check_visualizable(db: Session, user_id: int, body: GenerateRequest) 
         raise HTTPException(status_code=400, detail=str(e))
 
 
-@app.post("/generate/with-activations")
-@limiter.limit("10/minute")
-async def generate_with_activations(
-    request: Request,
-    body: GenerateRequest,
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    """
-    Generate text and capture activations for visualization.
-
-    The capture is kept in the user's account under the activation_id in the response
-    (`stored` says whether it could be). Requires authentication and charges user credits.
-    """
-    return await generate_with_activations_for(db, current_user, body)
-
-
 def generation_estimate(body: GenerateRequest) -> float:
     """What a generation is checked against before it runs (its max_tokens, the prompt estimated from its words)."""
     return calculate_inference_cost(
@@ -676,8 +465,8 @@ async def _abandon(db: Session, user_id: int, run_id: str) -> None:
 
 async def generate_with_activations_for(db: Session, current_user: User, body: GenerateRequest) -> dict:
     """
-    Generate with activations as the user (the /generate/with-activations route, and the
-    assistant's generate tool): checked, run, stored and charged on the tokens it used.
+    Generate with activations as the user (the assistant's generate tool): checked, run,
+    stored and charged on the tokens it used.
 
     Charged after it succeeds: its pending row holds no charge, and the charge and the stored
     run are written in one transaction. If this process dies first, the sweeper removes the
@@ -688,7 +477,7 @@ async def generate_with_activations_for(db: Session, current_user: User, body: G
         stopped before generating anything) and "stored" (whether its capture was kept)
 
     Raises:
-        HTTPException: as the route reports it
+        HTTPException: as a route reports it
     """
     model = resolve_model(db, current_user.id, body.model)
     await _check_visualizable(db, current_user.id, body)
@@ -977,24 +766,6 @@ async def get_tensor_activation(
         )
 
     return await _tensor_json_response(request, result)
-
-
-@app.delete("/activations/{activation_id}")
-async def delete_activations(
-    activation_id: str,
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    """Delete a stored generation: its run and everything kept of it (as DELETE /runs/{id} does)."""
-    deleted = captures.forget(current_user.id, activation_id)
-    row = run_store._row(db, current_user.id, activation_id)
-    if row is not None and row.kind == "generation":
-        deleted = bool(await run_store.delete(db, current_user.id, [activation_id])) or deleted
-
-    if not deleted:
-        raise HTTPException(status_code=404, detail=f"Activations not found: {activation_id}")
-
-    return {"status": "deleted", "activation_id": activation_id}
 
 
 if __name__ == "__main__":
