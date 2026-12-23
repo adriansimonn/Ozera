@@ -28,8 +28,8 @@ MAX_UPLOAD_ROWS = 100_000
 _FALSE_LABELS = {"0", "false", "no", "negative", "neg"}
 _TRUE_LABELS = {"1", "true", "yes", "positive", "pos"}
 
-# The columns read from an uploaded file: a dataset's, and a prompt pair's (core/attribution/tasks.py)
-_COLUMNS = {"text", "label", "group", "clean", "corrupted", "correct", "incorrect"}
+# The columns read from an uploaded file
+_COLUMNS = {"text", "label", "group"}
 
 
 @lru_cache(maxsize=1)
@@ -81,9 +81,9 @@ def _label_mapping(raw_labels: list[str]) -> tuple[dict[str, int], list[str]]:
     return {a: 0, b: 1}, [a, b]
 
 
-def _read_records(filename: str, content: str, limit: str) -> list[dict]:
+def _read_records(filename: str, content: str, wanted: set[str], limit: str) -> list[dict]:
     """
-    A file's records as dicts of its _COLUMNS (their names in lowercase), from JSONL/JSON or CSV.
+    A file's records as dicts of the wanted columns (lowercase names), from JSONL/JSON or CSV.
     limit: how many a run takes, for the refusal of a file with over MAX_UPLOAD_ROWS.
     """
     too_many = f"The file has over {MAX_UPLOAD_ROWS:,} rows; {limit}"
@@ -110,9 +110,11 @@ def _read_records(filename: str, content: str, limit: str) -> list[dict]:
             raise DatasetParseError(too_many)
         if not all(isinstance(r, dict) for r in records):
             raise DatasetParseError("Each JSON record must be an object with \"text\" and \"label\"")
-        rows = [{name: value for key, value in r.items() if (name := str(key).lower()) in _COLUMNS} for r in records]
-        if any(isinstance(value, (list, dict)) for row in rows for value in row.values()):
-            raise DatasetParseError("Each field is a text or a number, not a list or an object")
+        rows = [{name: value for key, value in r.items() if (name := str(key).lower()) in wanted} for r in records]
+        for number, row in enumerate(rows, start=1):
+            for name, value in row.items():
+                if isinstance(value, (list, dict)):
+                    raise DatasetParseError(f"Record {number}'s \"{name}\" is a list or an object; it has to be a text or a number")
         return rows
 
     if name.endswith((".csv", ".tsv")):
@@ -123,7 +125,7 @@ def _read_records(filename: str, content: str, limit: str) -> list[dict]:
             raise DatasetParseError("The file is empty")
         # Where each column is, by its name (the last one of a name counts)
         places = {column.strip().lower(): i for i, column in enumerate(header)}
-        columns = {column: i for column, i in places.items() if column in _COLUMNS}
+        columns = {column: i for column, i in places.items() if column in wanted}
         records, empty, filled = [], dict.fromkeys(columns), 0
         for row in reader:
             if any(row):
@@ -162,7 +164,7 @@ def parse_upload(filename: str, data: bytes) -> dict:
     except UnicodeDecodeError:
         raise DatasetParseError("The file isn't UTF-8 text")
 
-    records = _read_records(filename, content, f"a dataset can have at most {MAX_EXAMPLES:,}")
+    records = _read_records(filename, content, _COLUMNS, f"a dataset can have at most {MAX_EXAMPLES:,}")
     if records and ("text" not in records[0] or "label" not in records[0]):
         raise DatasetParseError("The file needs \"text\" and \"label\" columns")
 

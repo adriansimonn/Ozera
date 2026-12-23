@@ -65,7 +65,7 @@ def test_an_ordinary_csv_file_gives_its_needed_columns(name):
     content = content.encode().decode("utf-8-sig")
     records = csv.DictReader(io.StringIO(content), dialect="excel-tab" if filename.endswith(".tsv") else "excel")
     whole = [{(column or "").strip().lower(): value for column, value in record.items()} for record in records]
-    assert _read_records(filename, content, "") == [{column: value for column, value in record.items() if column in NEEDED} for record in whole]
+    assert _read_records(filename, content, NEEDED, "") == [{column: value for column, value in record.items() if column in NEEDED} for record in whole]
     assert len(whole) >= 2
 
 
@@ -117,14 +117,14 @@ def test_a_json_field_is_a_text_or_a_number(name):
     def data(*records) -> bytes:
         return (json.dumps(records) if name == "rows.json" else "\n".join(map(json.dumps, records))).encode()
 
-    # Other fields may hold anything, and labels be numbers or true and false
-    parsed = parse_upload(name, data({"Text": "a", "label": True, "tags": [["x"]]}, {"text": 7, "label": False, "meta": {"of": ["b"]}}))
+    # Other fields may hold anything (the other kind of file's too), and labels be numbers or true and false
+    parsed = parse_upload(name, data({"Text": "a", "label": True, "tags": [["x"]]}, {"text": 7, "label": False, "correct": ["b"]}))
     assert [(row["text"], row["label"]) for row in parsed["rows"]] == [("a", 1), ("7", 0)]
-    pair = {"clean": "One two", "corrupted": "Two one"}
-    assert len(parse_pairs(name, data({**pair, "notes": [1]}))["rows"]) == 1
-    for parse, record in ((parse_upload, {"text": ["a"], "label": 1}), (parse_upload, {"text": "a", "label": {"is": 1}}), (parse_pairs, {**pair, "group": [["g"]]})):
-        with pytest.raises(DatasetParseError, match="Each field is a text or a number"):
-            parse(name, data(record))
+    row, pair = {"text": "a", "label": 1}, {"clean": "One two", "corrupted": "Two one"}
+    assert len(parse_pairs(name, data({**pair, "text": [1]}))["rows"]) == 1
+    for parse, whole, field in ((parse_upload, row, {"text": ["a"]}), (parse_upload, row, {"label": {"is": 1}}), (parse_pairs, pair, {"group": [["g"]]})):
+        with pytest.raises(DatasetParseError, match=f"Record 2's \"{[*field][0]}\" is a list or an object; it has to be a text or a number"):
+            parse(name, data(whole, {**whole, **field}))
 
 
 def test_a_spreadsheets_empty_rows_dont_count():
