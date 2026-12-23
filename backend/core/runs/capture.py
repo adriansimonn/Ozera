@@ -271,14 +271,17 @@ def deliver(parts: dict[str, bytes], capture: dict) -> dict:
     targets = capture.get("parts") or {}
     if capture.get("sink") == "put" and all(name in targets for name in parts):
         ends = time.monotonic() + deadline.left()
+        pool = ThreadPoolExecutor(max_workers=min(UPLOAD_THREADS, len(parts)))
         try:
-            with ThreadPoolExecutor(max_workers=min(UPLOAD_THREADS, len(parts))) as pool:
-                writes = [pool.submit(_put, targets[name]["url"], targets[name]["headers"], data, ends) for name, data in parts.items()]
-                for write in writes:
-                    write.result()
+            writes = [pool.submit(_put, targets[name]["url"], targets[name]["headers"], data, ends) for name, data in parts.items()]
+            for write in writes:
+                write.result(timeout=None if ends == float("inf") else max(ends - time.monotonic(), 0))
             return {"format": codec.FORMAT, "stored": True, "sizes": sizes}
         except Exception as e:
             print(f"Couldn't write the capture to its store ({type(e).__name__}: {e}); returning it inline")
+        finally:
+            # A write that is still under way isn't waited for: its own time limits are for each step of it, not for all
+            pool.shutdown(wait=False, cancel_futures=True)
     elif capture.get("sink") == "put":
         print("The capture has parts the backend signed no URL for; returning it inline")
     return {"format": codec.FORMAT, "stored": False, "sizes": sizes, "parts": parts}

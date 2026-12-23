@@ -22,12 +22,16 @@ _request = threading.local()
 @contextmanager
 def until(ends: float):
     """What this thread does inside belongs to a request that has to be done by then (time.monotonic())."""
+    before = getattr(_request, "ends", None)
     _request.ends = ends
     try:
         yield
     finally:
         # (threads are used again)
-        del _request.ends
+        if before is None:
+            _request.__dict__.pop("ends", None)
+        else:
+            _request.ends = before
 
 
 def left() -> float:
