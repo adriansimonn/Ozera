@@ -148,6 +148,9 @@ def test_the_text_of_a_form_is_utf8_whatever_its_request_says(app):
         assert taken.status_code == 409, (more, taken.text)
         refused = app.client.post("/training/models/upload", **_form((FILE, b"x" * 2000), (NAME, "für-東京".encode()), more=more))
         assert refused.status_code == 400 and refused.json()["detail"].startswith("Model name must be")
+        # A file's name comes back as it was sent
+        rows = app.client.post("/probes/datasets/parse", **_form((FILE.replace("safetensors", "csv"), b"text,label\na,0\nb,1\n"), more=more))
+        assert rows.status_code == 200 and rows.json()["filename"] == "für-東京.csv"
 
 
 def test_what_a_form_may_hold(app):
