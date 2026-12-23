@@ -667,6 +667,15 @@ def test_a_full_gpu_makes_room_for_the_model_asked_for(large, card):
     assert card.free() == card.size and large.get("smollm3-3b") is not None and len(large.loads) == 6
 
 
+def test_a_second_model_that_is_running_isnt_loaded_again(large, monkeypatch):
+    """A comparison asks for room for its second model only if that isn't on the GPU already, in the cache or in another run."""
+    running = large.get("qwen3-4b")
+    large.itself._forget_models()
+    monkeypatch.setattr(large.itself, "_probe_target", lambda model_id, *args: large.get(model_id))
+    monkeypatch.setattr(large.itself, "_gpu_room", lambda *args: pytest.fail("the second model is there already"))
+    assert large.itself._diff_targets("smollm3-3b", "qwen3-4b", None, None)[1] is running
+
+
 def test_a_model_that_doesnt_fit_beside_the_runs_is_refused(large, card):
     running = [large.get("qwen3-4b"), large.get("qwen3-4b-it")]
     for _ in range(3):
@@ -786,7 +795,8 @@ def test_room_is_made_for_what_comes_after_a_text(card):
         fits.loader.make_room, fits.loader._most_room = lambda: (made_room.append(True), others.clear()), (-float("inf"), float("inf"))
         assert fits.ask(100, new=new, captured=captured) and bool(made_room) == goes, (free, new, captured)
         others.clear()
-    # Beside a run that takes nearly all of it the answer is tried, all the same
+    # Beside a run that takes nearly all of it the answer is tried, all the same; and the idle models don't go for
+    # one that wouldn't fit without them either
     running = card.put(_Loader(), card.free() - 0.2 * GB)
     fits.loader.make_room = lambda: pytest.fail("nothing is won by it")
     fits.loader._most_room = (float("inf"), 0.2 * GB)
@@ -884,3 +894,33 @@ def test_a_model_is_on_the_gpu_once(large, card, monkeypatch):
     monkeypatch.setattr(gpu, "release", lambda: None)
     itself._forget_models()
     assert itself._diff_targets("qwen3-4b", "qwen3-4b", None, None) == (running, running)
+
+
+def test_a_visualized_text_asks_for_its_captures_room(small_open_model, monkeypatch):
+    asked, room = [], small_open_model._check_room
+    monkeypatch.setattr(small_open_model, "_check_room", lambda *args: (asked.append(args[-1]), room(*args)))
+    small_open_model.generate("ab", max_new_tokens=1)
+    small_open_model.generate_with_activations("ab", max_new_tokens=1)
+    assert asked == [False, True]
+
+
+def test_the_worker_loads_a_model_beside_others(worker, monkeypatch):
+    """While it does, what another request makes keeps its own precision (core.open_source.base.precision_of_its_own)."""
+    from core import open_source
+    from tests.test_shared_models import _in_another_thread
+
+    loader, others = _Loader(), []
+
+    def load(path):
+        before = torch.get_default_dtype()
+        torch.set_default_dtype(torch.bfloat16)
+        others.append(_in_another_thread(lambda: torch.zeros(1)).dtype)
+        torch.set_default_dtype(before)
+
+    loader.load, loader.model = load, SimpleNamespace(get_input_embeddings=lambda: torch.nn.Embedding(10, 4))
+    monkeypatch.setattr(open_source, "get_loader_for_model", lambda model_id: loader)
+    try:
+        worker.itself._get_open_source_loader("smollm-135m")
+    finally:
+        torch.set_default_dtype(torch.float32)
+    assert others == [torch.float32]

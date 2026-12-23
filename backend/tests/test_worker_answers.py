@@ -343,3 +343,14 @@ def test_an_unreadable_answer_ends_its_request(app, monkeypatch):  # noqa: F811
     probe = {"layer": 0, "pooling": "mean", "weights": [0.1] * 192, "bias": 0.0}
     response = app.client.post("/probes/score", json={"model": "nano", "texts": ["one two"], "probe": probe})
     assert response.status_code == 500 and _balance(app) == before
+
+
+def test_every_workers_answer_in_a_test_comes_this_way():
+    """(tests/conftest.py: without its fixture, a method that answers with something else would go unseen)"""
+    class Worker:
+        @modal.method()
+        def answer(self):
+            return np.float64(1)
+
+    with pytest.raises(modal.exception.DeserializationError):
+        Worker.__dict__["answer"]._get_raw_f()(Worker())

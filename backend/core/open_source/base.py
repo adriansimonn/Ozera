@@ -77,7 +77,8 @@ def precision_of_its_own():
     For loading a model on a worker that is running others: transformers sets torch's default
     precision to the model's while it builds one, and that is the whole process's, so whatever
     another request made in that moment without naming its precision was in half precision. Inside,
-    the thread that loads has the default it sets for itself.
+    the thread that loads has the default it sets for itself. One load at a time (the worker's load
+    lock sees to it).
     """
     set_for_all, thread, own = torch.set_default_dtype, threading.get_ident(), _Precision()
 
@@ -308,8 +309,7 @@ class OpenSourceModelLoader(ABC):
             room = f"has room for about {fits:,}" if fits > 0 else "has no room for it"
             again = ", or try again in a few minutes" if needed <= alone else ""
             raise RunRefused(
-                f"This text is {prompt_tokens:,} tokens long, and {c.display_name} {room} on its GPU right now. "
-                "Use a shorter one, or try again in a few minutes."
+                f"This text is {prompt_tokens:,} tokens long, and {c.display_name} {room} on its GPU right now. Use a shorter one{again}."
             )
 
     def _generate(
