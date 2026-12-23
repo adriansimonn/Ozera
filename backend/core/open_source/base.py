@@ -124,6 +124,7 @@ class OpenSourceModelLoader(ABC):
         # Forward hooks and self._activations are shared by every caller of this model,
         # so concurrent requests on one worker container must take turns
         self.lock = threading.RLock()
+        self._line: list[object] = []  # The generations that wait for it (see turn)
         # Gives GPU memory back for a long text (a worker lets go of the models nobody is running, too)
         self.make_room: Callable[[], None] = gpu.release
         # When that was last done for a text's sake, and what was free then
@@ -132,14 +133,23 @@ class OpenSourceModelLoader(ABC):
     @contextmanager
     def turn(self, should_stop: Optional[Callable[[], bool]] = None):
         """
-        Hold the model for a generation. One that is stopped (or out of time) while others hold it
-        gives up its place: should_stop() is then true, and it must not run the model.
+        Hold the model for a generation. One that has to end (see stop_reason) while others hold it
+        gives up its place: it gets the reason, and must not run the model. One that holds it gets None.
         """
-        held = self.lock.acquire(blocking=False)
-        while not held and not (should_stop is not None and should_stop()):
-            held = self.lock.acquire(timeout=0.25)
+        held, place, reason = self.lock.acquire(blocking=False), object(), None
+        if not held:
+            # In the order they came: only the first of those who wait asks for the lock
+            self._line.append(place)
+            try:
+                while not held and (reason := stop_reason(should_stop)) is None:
+                    if self._line[0] is place:
+                        held = self.lock.acquire(timeout=0.25)
+                    else:
+                        time.sleep(0.25)
+            finally:
+                self._line.remove(place)
         try:
-            yield
+            yield None if held else reason
         finally:
             if held:
                 self.lock.release()
@@ -445,8 +455,8 @@ class OpenSourceModelLoader(ABC):
         inputs = self.encode_prompt(prompt)
         prompt_tokens = inputs.input_ids.shape[1]
 
-        with self.turn(should_stop):
-            reason = stop_reason(should_stop)
+        with self.turn(should_stop) as given_up:
+            reason = given_up or stop_reason(should_stop)
             if reason is not None:
                 # Stopped before it started (e.g. while the worker was starting up)
                 generated_ids, finish_reason = inputs.input_ids[0], reason
@@ -538,8 +548,8 @@ class OpenSourceModelLoader(ABC):
             "prompt_tokens": prompt_tokens,
         }
 
-        with self.turn(should_stop):
-            reason = stop_reason(should_stop)
+        with self.turn(should_stop) as given_up:
+            reason = given_up or stop_reason(should_stop)
             if reason is not None:
                 # Stopped before it started: nothing generated, so nothing to capture
                 return {
