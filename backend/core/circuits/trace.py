@@ -52,6 +52,8 @@ def encode_prompt(model, config, prompt: str) -> torch.Tensor:
         raise CircuitInputError(f"The prompt is {tokens.numel()} tokens on this model; graphs are of at most {MAX_PROMPT_TOKENS}")
     if tokens.numel() < 2:
         raise CircuitInputError("Write a prompt to trace")
+    if int(tokens.max()) >= config.vocab_size:
+        raise CircuitInputError("The prompt has a token this model doesn't know")
     return tokens
 
 
@@ -93,6 +95,8 @@ def choose_target(tokenizer, logits: torch.Tensor, target: Optional[str]) -> int
     ids = tokenizer.encode(target, add_special_tokens=False)
     if not ids:
         raise CircuitInputError("The target has no tokens")
+    if not 0 <= int(ids[0]) < logits.shape[-1]:
+        raise CircuitInputError("The target starts with a token this model doesn't know")
     return int(ids[0])
 
 
