@@ -36,14 +36,15 @@ def top_tokens(logits: torch.Tensor, k: int) -> torch.Tensor:
     k = min(k, vocab)
     values, ids = torch.topk(logits, min(k + 1, vocab), dim=-1)
     ids = ids[:, :k]
-    # Rows with a tie among their top k, or between the k-th token and the next
-    tied = (values[:, :-1] == values[:, 1:]).any(dim=-1)
-    if tied.any():
+    # Rows with a tie among their top k, or between the k-th token and the next, a few at a time:
+    # what breaks their ties takes several times the memory of their logits
+    tied = (values[:, :-1] == values[:, 1:]).any(dim=-1).nonzero()[:, 0]
+    for rows in tied.split(max(1, CHUNK_VALUES // vocab)):
         # Their logits as integers in the same order, so the token ID can break ties exactly
-        bits = logits[tied].contiguous().view(torch.int32).long()
+        bits = logits[rows].contiguous().view(torch.int32).long()
         order = torch.where(bits >= 0, bits, -(2 ** 31) - bits)
         key = order * vocab + (vocab - 1 - torch.arange(vocab, device=logits.device))
-        ids[tied] = torch.topk(key, k, dim=-1).indices
+        ids[rows] = torch.topk(key, k, dim=-1).indices
     return ids
 
 

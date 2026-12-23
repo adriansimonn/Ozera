@@ -116,6 +116,16 @@ def test_top_tokens_break_ties_by_token_id():
     assert top_tokens(torch.tensor([[0.0, -0.0, 1.0, 1.0]]), 9).tolist() == [[2, 3, 0, 1]]
 
 
+def test_ties_are_broken_a_few_rows_at_a_time(monkeypatch):
+    logits = (torch.randn(64, 2000).to(torch.bfloat16).float() * 16)
+    logits[::7] = 0
+    whole, sizes, where = top_tokens(logits, 5), [], torch.where
+    # What breaks the ties takes several times the memory of the logits it's done for
+    monkeypatch.setattr("core.lens.logit_lens.CHUNK_VALUES", 10_000)
+    monkeypatch.setattr(torch, "where", lambda condition, *values: sizes.append(condition.numel()) or where(condition, *values))
+    assert torch.equal(top_tokens(logits, 5), whole) and len(sizes) > 2 and max(sizes) <= 10_000
+
+
 def test_frozen_norms():
     torch.manual_seed(0)
     x = torch.randn(5, 16) * 3
