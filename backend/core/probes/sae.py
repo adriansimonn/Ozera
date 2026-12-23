@@ -32,7 +32,9 @@ from typing import Optional, Sequence
 
 import torch
 
-from .budget import MAX_SAE_LATENTS, ProbeInputError
+from core import deadline
+
+from .budget import MAX_SAE_LATENTS, SAE_LOAD_BYTES_PER_SECOND, ProbeInputError
 from .capture import ResidualReader
 from .metrics import accuracy, auroc
 from .pooling import pool_hidden
@@ -483,6 +485,7 @@ def load_sae(directory: str, hidden_dim: int, device) -> tuple:
     if width > MAX_SAE_LATENTS:
         raise ProbeInputError(f"This SAE has {width:,} features; SAEs with up to {MAX_SAE_LATENTS:,} can be used here")
 
+    deadline.check(2 * hidden_dim * width * 4 / SAE_LOAD_BYTES_PER_SECOND)
     model, _, metadata = load_sae_checkpoint(directory, device=str(device))
     model.eval()
     return model, metadata

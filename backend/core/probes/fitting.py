@@ -10,6 +10,8 @@ from typing import Optional, Union
 import torch
 import torch.nn.functional as F
 
+from core import deadline
+
 # The bias is fit as the weight of a constant feature with this value, so the L2 penalty on
 # it is 1/INTERCEPT_SCALE**2 of a feature weight's (liblinear's intercept_scaling). A barely
 # penalized bias keeps the decision threshold right on imbalanced data.
@@ -108,6 +110,7 @@ def fit_logistic(
 
     f = objective(theta)
     for _ in range(max_iter):
+        deadline.check()
         z = (Za @ theta[..., None])[..., 0]
         p = torch.sigmoid(z)
         g = (Za.transpose(1, 2) @ ((p - y) / n)[..., None])[..., 0] + l2[:, None] * theta

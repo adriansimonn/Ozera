@@ -27,6 +27,8 @@ from typing import Optional, Sequence
 
 import torch
 
+from core import deadline
+
 
 def nuclear_norm(matrix: torch.Tensor) -> float:
     """The sum of a matrix's singular values."""
@@ -157,6 +159,7 @@ class StreamSimilarity:
         which = [halves] if halves is not None else [0, 1]
         out: dict[str, list[Optional[float]]] = {"cka": [], "cka_chance": [], "procrustes": []}
         for position in range(self.positions):
+            deadline.check()
             n = float(self.count[which, position].sum())
             mean_a = self.sum_a[which, position].sum(dim=0)
             mean_b = self.sum_b[which, position].sum(dim=0)

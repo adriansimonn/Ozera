@@ -26,6 +26,7 @@ from typing import Optional, Sequence
 
 import torch
 
+from core import deadline
 from core.probes.capture import ResidualReader
 from core.probes.runner import ProbeTarget, forward_batches
 
@@ -239,6 +240,7 @@ def run_directions(
                     finals[name] = read.pop("base")
                 edit.delta = None
             for start in range(0, len(index), KL_CHUNK):
+                deadline.check()
                 chunk = slice(start, start + KL_CHUNK)
                 log_other = torch.log_softmax(other.logits(read["other"][chunk]).float(), dim=-1)
                 top_other = log_other.argmax(dim=-1)

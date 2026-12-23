@@ -24,6 +24,8 @@ from typing import Optional, Sequence
 
 import torch
 
+from core import deadline
+
 from .capture import ResidualReader
 from .directions import DirectionAblation
 from .fitting import scores
@@ -132,6 +134,7 @@ def _prediction_shift(target: ProbeTarget, clean: torch.Tensor, ablated: torch.T
     kl, agree = 0.0, 0
     with torch.no_grad():
         for i in range(0, clean.shape[0], KL_CHUNK):
+            deadline.check()
             log_clean = torch.log_softmax(target.logits(clean[i:i + KL_CHUNK]).float(), dim=-1)
             log_ablated = torch.log_softmax(target.logits(ablated[i:i + KL_CHUNK]).float(), dim=-1)
             kl += float((log_clean.exp() * (log_clean - log_ablated)).sum())
