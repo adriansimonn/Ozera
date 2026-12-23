@@ -23,8 +23,8 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, Optional, Sequence, TypeVar
 
+from anyio import CapacityLimiter, to_thread
 from fastapi import HTTPException
-from fastapi.concurrency import run_in_threadpool
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -55,6 +55,10 @@ _longest = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tokenize-longes
 STACK_BYTES = 8 * 1024 * 1024
 threading.stack_size(STACK_BYTES)
 
+# How many sessions may be taking a connection in a thread (reconnect), or have one there and wait for the event
+# loop to go on with it. Runs that are priced or started together take turns
+_connecting = CapacityLimiter(2)
+
 T = TypeVar("T")
 
 
@@ -69,13 +73,14 @@ async def tokenize(db: Session, size: int, work: Callable[..., T], *args) -> T:
 async def reconnect(db: Session) -> None:
     """
     Take a connection for a session that gave its own back for a wait, before it's asked anything
-    again. In a thread: when none is free, those that have them need the event loop to go on.
+    again. In a thread: when none is free, those that have them need the event loop to go on. Only
+    a few do so at a time (_connecting).
 
     Raises:
         HTTPException: 503 when none comes free in time
     """
     try:
-        await run_in_threadpool(db.connection)
+        await to_thread.run_sync(db.connection, limiter=_connecting)
     except SQLAlchemyError:
         logger.exception("No database connection after a wait")
         raise HTTPException(status_code=503, detail="The server is busy, please try again")

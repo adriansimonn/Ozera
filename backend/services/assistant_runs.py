@@ -3509,7 +3509,8 @@ async def quote(name: str, ctx: ToolContext, args: dict) -> "RunQuote | ToolOutc
     if name not in RUNS:
         return ToolOutcome({"error": f"There's no run tool named {name}"}, error=True)
     db = SessionLocal()
-    # The run before it on a card may have waited to be priced (without a connection, the card stays)
+    # In a thread, a few at a time: several runs are priced together, or after one whose price had to wait.
+    # Outside the try: when no connection comes free, an Allow keeps its card
     await tokenization.reconnect(db)
     try:
         user = db.get(User, ctx.user_id)
@@ -3534,6 +3535,8 @@ async def run(name: str, ctx: ToolContext, args: dict) -> ToolOutcome:
     db = SessionLocal()
     with recording_charges() as charges:
         try:
+            # In a thread, a few at a time: approved runs start together
+            await tokenization.reconnect(db)
             user = db.get(User, ctx.user_id)
             if user is None:
                 outcome = ToolOutcome({"error": "Not signed in"}, error=True)

@@ -478,6 +478,51 @@ def test_without_a_connection_after_a_wait_nothing_is_charged(app):  # noqa: F81
     assert not _transactions(app) and app.db.query(Run).count() == 0
 
 
+@pytest.mark.parametrize("what", ["priced", "run"])
+def test_runs_that_start_together_leave_connections_to_others(app, tmp_path, what):  # noqa: F811
+    from sqlalchemy import create_engine, event
+    from sqlalchemy.orm import sessionmaker
+
+    import api.main as main
+    from models.database import Base, CreditBalance, User
+    from services import assistant_runs
+    from services.assistant_tools import ToolContext
+
+    engine = create_engine(os.getenv("RUNS_TEST_DATABASE_URL") or f"sqlite:///{tmp_path}/one.db")
+    Base.metadata.create_all(engine)
+    Session = sessionmaker(bind=engine, autoflush=False)
+    with Session() as db:
+        user = User(email="together@example.com", is_active=True)
+        db.add(user)
+        db.flush()
+        db.add(CreditBalance(user_id=user.id, balance_usd=100, reserved_usd=0))
+        context = ToolContext(user.id)
+        db.commit()
+
+    async def generated(model, prompt, **kwargs):
+        return {"text": prompt, "prompt": prompt, "model": model.name, "prompt_tokens": 4, "generated_tokens": 5, "total_tokens": 9, "finish_reason": "length"}
+
+    app.monkeypatch.setattr(assistant_runs, "SessionLocal", Session)
+    app.monkeypatch.setattr(main.inference_router, "generate_with_activations", generated)
+
+    async def together():
+        work = assistant_runs.quote if what == "priced" else assistant_runs.run
+        return await asyncio.gather(*(work("generate", context, {**CALL, "model": "nano"}) for _ in range(12)))
+
+    held, on_loop = [], []
+
+    def taken(connection, record, proxy):
+        held.append(engine.pool.checkedout())
+        on_loop.append(_on_the_event_loop())
+
+    event.listen(engine, "checkout", taken)
+    done = asyncio.run(together())
+    engine.dispose()
+    assert all((outcome.estimate if what == "priced" else outcome.charged) > 0 for outcome in done)
+    assert len(held) >= 12 and max(held) <= 3
+    assert sum(on_loop) <= (0 if what == "priced" else 12), "in a thread, but for a run's last, when its GPU is done"
+
+
 def test_a_tokenizer_is_fetched_with_the_connection_given_back(monkeypatch):
     from services import tokenization
 
