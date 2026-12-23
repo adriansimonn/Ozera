@@ -354,14 +354,14 @@ def test_the_site_answers_while_a_generation_waits_for_a_connection(app, tmp_pat
             counted.set()
             started = time.perf_counter()
             await asyncio.sleep(0.05)
-            assert (await client.get("/robots.txt")).status_code == 200
+            site = await client.get("/robots.txt")
             stood = time.perf_counter() - started
             go.set()
-            return stood, await generation, await other
+            return stood, site, *await asyncio.gather(generation, other, return_exceptions=True)
 
-    stood, generation, other = asyncio.run(run())
+    stood, site, generation, other = asyncio.run(run())
     engine.dispose()
-    assert stood < 1 and other.status_code == 200 and (generation is None or generation.status_code == 200)
+    assert stood < 1 and site.status_code == other.status_code == 200 and (generation is None or generation.status_code == 200)
 
 
 CALL = {"model": CUSTOM, "prompt": "Once upon a time", "max_tokens": 20, "temperature": 0.8, "top_k": 0, "until_eos": False}
