@@ -300,6 +300,7 @@ class _InferenceWorker:
         loader = get_loader_for_model(model_id)
         loader.load(cache_dir)
         check_model_input(loader.model.get_input_embeddings(), config.display_name)
+        loader.make_room = lambda: self._forget_models(keep=model_id)
 
         self._os_loaders[model_id] = loader
         print(f"Open-source model '{model_id}' loaded ({config.parameters:,} params)")
