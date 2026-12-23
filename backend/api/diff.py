@@ -46,7 +46,7 @@ from core.diff.budget import (
 from core.diff.texts import build_texts, builtin_samples, normalize_texts, sample_summary
 from core.open_source import OPEN_SOURCE_MODELS, get_gpu_tier
 from core.open_source.registry import instruct_sibling
-from core.probes.budget import CHAT_TEMPLATE_TOKENS, MAX_RUN_SECONDS
+from core.probes.budget import CHAT_TEMPLATE_TOKENS, MAX_RUN_SECONDS, ProbeInputError
 from db import get_db
 from middleware.auth_middleware import get_current_user, get_optional_current_user
 from middleware.rate_limit import limiter
@@ -377,7 +377,7 @@ def _run_errors(what: str):
             return e
         if isinstance(e, InsufficientBalanceError):
             return HTTPException(status_code=402, detail="INSUFFICIENT_CREDITS")
-        if isinstance(e, DiffInputError):
+        if isinstance(e, ProbeInputError):
             return HTTPException(status_code=400, detail=str(e))
         if isinstance(e, ValueError):
             return HTTPException(status_code=400, detail=safe_detail(e, f"Invalid {what} request"))

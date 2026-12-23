@@ -855,7 +855,7 @@ async def generation_test(
         charged = settle(claude_used, "failed")
         db.commit()
         logger.exception("A generation test's texts couldn't be read on %s feature %d", atlas.directory, feature)
-        shown = str(e) if e.__class__.__name__ in ("ProbeInputError", "GeometryInputError") else "The texts couldn't be read through the model"
+        shown = str(e) if e.__class__.__name__ in ("ProbeInputError", "GeometryInputError", "RunRefused") else "The texts couldn't be read through the model"
         raise AutointerpFailed(f"{shown}; you were charged ${charged:.3f} for the tokens Claude used", charged)
 
     # Each text's strongest activation; the rates and each text's "fired" come from the same comparison

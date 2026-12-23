@@ -46,7 +46,7 @@ from core.attribution.metric import spearman
 from core.attribution.pairs import prepare
 from core.attribution.tasks import INDUCTION_LENGTH, TASKS, build_pairs, normalize_rows, parse_upload, task_summary
 from core.open_source import OPEN_SOURCE_MODELS, get_gpu_tier
-from core.probes.budget import MAX_RUN_SECONDS
+from core.probes.budget import MAX_RUN_SECONDS, ProbeInputError
 from db import get_db
 from middleware.auth_middleware import get_current_user, get_optional_current_user
 from middleware.rate_limit import limiter
@@ -304,7 +304,7 @@ def _run_errors(what: str):
             return e
         if isinstance(e, InsufficientBalanceError):
             return HTTPException(status_code=402, detail="INSUFFICIENT_CREDITS")
-        if isinstance(e, AttributionInputError):
+        if isinstance(e, ProbeInputError):
             return HTTPException(status_code=400, detail=str(e))
         if isinstance(e, ValueError):
             return HTTPException(status_code=400, detail=safe_detail(e, f"Invalid {what} request"))
