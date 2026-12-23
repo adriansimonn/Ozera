@@ -121,6 +121,9 @@ RUNS = {
     "steering along a shape": lambda run: run(
         "steer_manifold", model_id="nano", concept=CONCEPT, position=1, dims=2, source=0, target_value=3, eval_template="The day after {x} is", steps=4,
     ),
+    "steering along the embeddings' shape": lambda run: run(
+        "steer_manifold", model_id="nano", concept=CONCEPT, position=0, dims=2, source=0, target_value=3, eval_template="The day after {x} is", steps=4,
+    ),
     "attribution": lambda run: run("attribution_sweep", model_id="nano", pairs=PAIRS),
     "exact patching": lambda run: run("attribution_verify", model_id="nano", pairs=PAIRS, cells=[
         {"kind": "head", "layer": 1, "head": 0}, {"kind": "resid", "layer": 0, "position": 3}, {"kind": "mlp", "layer": 1, "position": 3},
@@ -130,6 +133,7 @@ RUNS = {
     ),
     "two models' layers": _diff("diff_layers", texts=TEXTS),
     "two models' directions": _diff("diff_directions", texts=TEXTS, layer=1),
+    "two models' embeddings": _diff("diff_directions", texts=TEXTS, layer=0),
     "one model patched into the other": _diff("diff_patch", prompt="The train left the station", donor="base"),
 }
 
@@ -214,3 +218,67 @@ def test_a_steering_run_keeps_the_texts_its_seed_always_gave(shared):
     before, _ = model.generate_with_patches(ids, {}, max_new_tokens=12, temperature=0.8)
     assert result["generations"][0]["text"] == tokenizer.decode(before[0, ids.shape[1]:].tolist())
     assert result["generations"][1]["tokens_changed"] > 0
+
+
+# A model that is loaded beside other requests' runs
+
+def _as_transformers_does(precision, build):
+    """transformers sets torch's default precision, the whole process's, while it builds a model."""
+    before = torch.get_default_dtype()
+    torch.set_default_dtype(precision)
+    try:
+        return build()
+    finally:
+        torch.set_default_dtype(before)
+
+
+def test_a_load_leaves_everybody_elses_precision_alone():
+    from core.open_source.base import precision_of_its_own
+
+    made_by_others = []
+
+    def build():
+        made_by_others.append(_in_another_thread(lambda: torch.zeros(2)))
+        return [torch.ones(2), torch.tensor(1.5), torch.empty(2), torch.arange(3), torch.zeros(2, dtype=torch.float32), torch.nn.Linear(2, 2).weight, torch.tensor([1, 2])]
+
+    half, full, whole = torch.bfloat16, torch.float32, torch.int64
+    with precision_of_its_own():
+        made = _as_transformers_does(half, build)
+        after = torch.ones(2)
+    assert [t.dtype for t in made] == [half, half, half, whole, full, half, whole] and after.dtype == full
+    assert made_by_others[0].dtype == full and torch.get_default_dtype() == full
+    # What it is for: without it the others' values are the model's too, and afterwards all is as it was
+    assert _as_transformers_does(half, lambda: _in_another_thread(lambda: torch.zeros(2))).dtype == half
+    assert torch.zeros(2).dtype == full
+
+
+@pytest.mark.parametrize("family", ["llama", "qwen3", "gemma3", "smollm3"])
+def test_a_model_loaded_beside_others_is_the_same_model(family, tmp_path, monkeypatch):
+    """Every weight, buffer and prediction, and torch's own default isn't touched (needs transformers, which only the Modal images have)."""
+    transformers = pytest.importorskip("transformers")
+    from core.open_source.base import precision_of_its_own
+
+    sizes = dict(vocab_size=300, hidden_size=32, intermediate_size=64, num_hidden_layers=4, num_attention_heads=4, num_key_value_heads=2, max_position_embeddings=128,
+                 bos_token_id=1, eos_token_id=2, pad_token_id=0)
+    made, own = {
+        "llama": ("Llama", {}), "qwen3": ("Qwen3", {"head_dim": 8}), "gemma3": ("Gemma3", {"head_dim": 8}), "smollm3": ("SmolLM3", {}),
+    }[family]
+    config = getattr(transformers, "Gemma3TextConfig" if family == "gemma3" else f"{made}Config")(**sizes, **own)
+    torch.manual_seed(0)
+    getattr(transformers, f"{made}ForCausalLM")(config).save_pretrained(tmp_path)
+
+    load = lambda: transformers.AutoModelForCausalLM.from_pretrained(tmp_path, dtype=torch.bfloat16, attn_implementation="eager").eval()  # noqa: E731
+    before = load()
+    changed, set_for_all = [], torch.set_default_dtype
+    monkeypatch.setattr(torch, "set_default_dtype", lambda dtype: (changed.append(dtype), set_for_all(dtype)))
+    with precision_of_its_own():
+        after = load()
+    assert not changed, "transformers changes it another way now"
+    tensors = lambda model: {**dict(model.named_parameters()), **dict(model.named_buffers())}  # noqa: E731
+    old, new = tensors(before), tensors(after)
+    assert old.keys() == new.keys() and all(old[k].dtype == new[k].dtype and torch.equal(old[k], new[k]) for k in old)
+    ids = torch.randint(3, 300, (1, 20))
+    with torch.no_grad():
+        assert torch.equal(before(ids).logits, after(ids).logits)
+    load()
+    assert changed, "and it still does change it"

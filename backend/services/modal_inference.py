@@ -360,6 +360,7 @@ class _InferenceWorker:
         """Load an open-source model loader into the cache (caller holds _load_lock)."""
         from core.input_guard import check_model_input
         from core.open_source import OPEN_SOURCE_MODELS, get_loader_for_model
+        from core.open_source.base import precision_of_its_own
 
         if model_id not in OPEN_SOURCE_MODELS:
             raise ValueError(f"Unknown open-source model: {model_id}")
@@ -370,7 +371,8 @@ class _InferenceWorker:
         print(f"Loading open-source model '{model_id}' from {cache_dir}")
 
         loader = get_loader_for_model(model_id)
-        loader.load(cache_dir)
+        with precision_of_its_own():
+            loader.load(cache_dir)
         check_model_input(loader.model.get_input_embeddings(), config.display_name)
         loader.make_room = lambda: self._forget_models(keep=model_id)
 

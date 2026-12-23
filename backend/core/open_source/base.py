@@ -9,6 +9,7 @@ import math
 import os
 import threading
 import torch
+from torch.overrides import TorchFunctionMode
 
 from core import gpu
 from core.activation_limits import ActivationLimitError, max_capture_tokens
@@ -34,7 +35,7 @@ def get_hf_token() -> Optional[str]:
 
 def _stop_criteria(should_stop: Callable[[], bool]):
     """
-    A generate() stopping criterion that ends generation once should_stop() returns True.
+    A generate() stopping criterion that ends generation once should_stop() says so.
 
     Its `reason` attribute says why it did, if it did (see stop_reason). (Defined here because
     transformers is only installed on the GPU workers.)
@@ -49,6 +50,43 @@ def _stop_criteria(should_stop: Callable[[], bool]):
             return torch.full((input_ids.shape[0],), self.reason is not None, dtype=torch.bool, device=input_ids.device)
 
     return _ShouldStop()
+
+
+class _Precision(TorchFunctionMode):
+    """What this thread makes without saying in which precision is made in `dtype` (None: torch's default)."""
+
+    MAKERS = {torch.arange, torch.empty, torch.eye, torch.full, torch.linspace, torch.logspace, torch.normal, torch.ones, torch.rand, torch.randn, torch.tensor, torch.zeros}
+    dtype = None
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        made = func(*args, **(kwargs or {}))
+        if self.dtype is not None and func in self.MAKERS and (kwargs or {}).get("dtype") is None and made.dtype == torch.get_default_dtype():
+            made = made.to(self.dtype)
+        return made
+
+
+@contextmanager
+def precision_of_its_own():
+    """
+    For loading a model on a worker that is running others: transformers sets torch's default
+    precision to the model's while it builds one, and that is the whole process's, so whatever
+    another request made in that moment without naming its precision was in half precision. Inside,
+    the thread that loads has the default it sets for itself.
+    """
+    set_for_all, thread, own = torch.set_default_dtype, threading.get_ident(), _Precision()
+
+    def set_default_dtype(dtype):
+        if threading.get_ident() != thread:
+            set_for_all(dtype)
+        else:
+            own.dtype = dtype if dtype != torch.get_default_dtype() else None
+
+    torch.set_default_dtype = set_default_dtype
+    try:
+        with own:
+            yield
+    finally:
+        torch.set_default_dtype = set_for_all
 
 
 class OpenSourceModelLoader(ABC):
