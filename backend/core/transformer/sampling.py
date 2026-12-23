@@ -19,6 +19,12 @@ FINISH_STOP = "stop"  # Stopped on request
 FINISH_TIME = "time"  # The GPU worker's time for one request was up
 
 
+def stop_reason(should_stop: Optional[Callable]) -> Optional[str]:
+    """Why a generation has to end now (None: it doesn't): the reason should_stop() gives, or a stop on request where it only says True."""
+    told = should_stop() if should_stop is not None else False
+    return (told if isinstance(told, str) else FINISH_STOP) if told else None
+
+
 def sample_next_token(
     logits: torch.Tensor,
     temperature: float,
@@ -89,7 +95,8 @@ class TokenStream:
             temperature, top_k, top_p: Sampling parameters (see sample_next_token)
             vocab_size: Tokenizer vocabulary size; sampled IDs are clamped below it
             eos_token_id: Stop after generating this token (None = don't stop at EOS)
-            should_stop: Checked before each token; generation ends once it returns True
+            should_stop: Checked before each token; generation ends once it returns True, or why it
+                has to end (see stop_reason)
         """
         self.model = model
         self.input_ids = input_ids
@@ -106,8 +113,9 @@ class TokenStream:
         with torch.no_grad():
             max_len = self.model.config.max_seq_len
             for _ in range(self.max_new_tokens):
-                if self.should_stop is not None and self.should_stop():
-                    self.finish_reason = FINISH_STOP
+                reason = stop_reason(self.should_stop)
+                if reason is not None:
+                    self.finish_reason = reason
                     return
 
                 idx_cond = self.input_ids if self.input_ids.size(1) <= max_len else self.input_ids[:, -max_len:]

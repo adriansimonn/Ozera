@@ -16,7 +16,7 @@ from core.input_guard import RunRefused, finite_logits
 from core.lens import open_source_readouts, top_k_table
 from core.patching.hooks import add_input_hook
 from core.tensor_codec import encode_tensor
-from core.transformer.sampling import FINISH_EOS, FINISH_LENGTH, FINISH_STOP
+from core.transformer.sampling import FINISH_EOS, FINISH_LENGTH, stop_reason
 from .hooks import create_input_capture_hook
 from .registry import OPEN_SOURCE_MODELS, OpenSourceModelConfig
 
@@ -36,18 +36,17 @@ def _stop_criteria(should_stop: Callable[[], bool]):
     """
     A generate() stopping criterion that ends generation once should_stop() returns True.
 
-    Its `fired` attribute says whether it did. (Defined here because transformers is only
-    installed on the GPU workers.)
+    Its `reason` attribute says why it did, if it did (see stop_reason). (Defined here because
+    transformers is only installed on the GPU workers.)
     """
     from transformers import StoppingCriteria
 
     class _ShouldStop(StoppingCriteria):
-        fired = False
+        reason = None
 
         def __call__(self, input_ids, scores, **kwargs):
-            if should_stop():
-                self.fired = True
-            return torch.full((input_ids.shape[0],), self.fired, dtype=torch.bool, device=input_ids.device)
+            self.reason = self.reason or stop_reason(should_stop)
+            return torch.full((input_ids.shape[0],), self.reason is not None, dtype=torch.bool, device=input_ids.device)
 
     return _ShouldStop()
 
@@ -321,8 +320,8 @@ class OpenSourceModelLoader(ABC):
                 "Use a shorter one, or try again in a few minutes."
             )
 
-        if stop is not None and stop.fired:
-            finish_reason = FINISH_STOP
+        if stop is not None and stop.reason is not None:
+            finish_reason = stop.reason
         elif (
             stop_at_eos
             and generated_ids.shape[0] > prompt_tokens
@@ -380,9 +379,10 @@ class OpenSourceModelLoader(ABC):
         prompt_tokens = inputs.input_ids.shape[1]
 
         with self.turn(should_stop):
-            if should_stop is not None and should_stop():
+            reason = stop_reason(should_stop)
+            if reason is not None:
                 # Stopped before it started (e.g. while the worker was starting up)
-                generated_ids, finish_reason = inputs.input_ids[0], FINISH_STOP
+                generated_ids, finish_reason = inputs.input_ids[0], reason
             else:
                 generated_ids, finish_reason = self._generate(
                     inputs, max_new_tokens, temperature, top_k, top_p, do_sample,
@@ -472,14 +472,15 @@ class OpenSourceModelLoader(ABC):
         }
 
         with self.turn(should_stop):
-            if should_stop is not None and should_stop():
+            reason = stop_reason(should_stop)
+            if reason is not None:
                 # Stopped before it started: nothing generated, so nothing to capture
                 return {
                     **base_result,
                     "text": "",
                     "generated_tokens": 0,
                     "total_tokens": prompt_tokens,
-                    "finish_reason": FINISH_STOP,
+                    "finish_reason": reason,
                 }
 
             # Step 1: Generate tokens.

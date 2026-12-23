@@ -138,33 +138,26 @@ class _StopWatcher:
             if self._closed.wait(self.POLL_SECONDS):
                 return
 
-    def __call__(self) -> bool:
-        return self._stopped.is_set() or self.timed_out
-
-    @property
-    def timed_out(self) -> bool:
-        return time.monotonic() > self._ends
-
-    def finish_reason(self, reason: Optional[str], generated_tokens: int) -> Optional[str]:
-        """
-        Why the generation ended, given what its loop says: that it was told to, but not whether its
-        sender or the clock did.
-
-        Raises:
-            RunRefused: its turn never came. That is an error, and refunded, not an empty text to pay for
-        """
-        from core.deadline import BUSY
-        from core.input_guard import RunRefused
+    def __call__(self) -> Optional[str]:
+        """Why the generation has to end now, or None (core.transformer.sampling.stop_reason)."""
         from core.transformer.sampling import FINISH_STOP, FINISH_TIME
 
-        if reason != FINISH_STOP or self._stopped.is_set():
-            return reason
-        if generated_tokens == 0:
-            raise RunRefused(BUSY)
-        return FINISH_TIME
+        if self._stopped.is_set():
+            return FINISH_STOP
+        return FINISH_TIME if time.monotonic() > self._ends else None
 
     def close(self):
         self._closed.set()
+
+
+def _check_turn(finish_reason: Optional[str], generated_tokens: int) -> None:
+    """A generation whose time was up before its turn came is an error (RunRefused), and refunded, not an empty text to pay for."""
+    from core.deadline import BUSY
+    from core.input_guard import RunRefused
+    from core.transformer.sampling import FINISH_TIME
+
+    if finish_reason == FINISH_TIME and generated_tokens == 0:
+        raise RunRefused(BUSY)
 
 
 def _stream_open_source(run: Callable, tokenizer, skip_special_tokens: bool) -> Iterator[str | dict]:
@@ -733,13 +726,13 @@ class _InferenceWorker:
                         pieces.append(item)
                         yield item
                     elif "event" not in item:
-                        finish_reason = should_stop.finish_reason(item["finish_reason"], item["generated_tokens"])
+                        _check_turn(item["finish_reason"], item["generated_tokens"])
                         if not report_usage:
                             continue
                         yield {
                             "prompt_tokens": item["prompt_tokens"],
                             "generated_tokens": item["generated_tokens"],
-                            "finish_reason": finish_reason,
+                            "finish_reason": item["finish_reason"],
                             "text": "".join(pieces),
                             "probe": monitor.trace() if monitor is not None else None,
                         }
@@ -766,12 +759,12 @@ class _InferenceWorker:
                 yield from monitor.take_events()
 
             generated_tokens = stream.input_ids.size(1) - len(prompt_ids)
-            finish_reason = should_stop.finish_reason(stream.finish_reason, generated_tokens)
+            _check_turn(stream.finish_reason, generated_tokens)
             if report_usage:
                 yield {
                     "prompt_tokens": len(prompt_ids),
                     "generated_tokens": generated_tokens,
-                    "finish_reason": finish_reason,
+                    "finish_reason": stream.finish_reason,
                     "text": "".join(pieces),
                     "probe": monitor.trace() if monitor is not None else None,
                 }
@@ -904,7 +897,7 @@ class _InferenceWorker:
                     if monitor is not None:
                         yield from monitor.take_events()
                     if isinstance(item, dict) and "event" not in item:
-                        item["finish_reason"] = should_stop.finish_reason(item["finish_reason"], item["generated_tokens"])
+                        _check_turn(item["finish_reason"], item["generated_tokens"])
                         item["model"] = model_id
                         item["top_k"] = top_k
                         item["top_p"] = top_p
@@ -936,9 +929,9 @@ class _InferenceWorker:
 
             input_ids = stream.input_ids
             token_list = input_ids[0].cpu().tolist()
-            finish_reason = should_stop.finish_reason(stream.finish_reason, len(token_list) - len(prompt_ids))
+            _check_turn(stream.finish_reason, len(token_list) - len(prompt_ids))
             result = {
-                "text": self._tokenizer.decode(self._text_ids(token_list, finish_reason)),
+                "text": self._tokenizer.decode(self._text_ids(token_list, stream.finish_reason)),
                 "prompt": prompt,
                 "model": model_id,
                 "prompt_tokens": len(prompt_ids),
@@ -947,9 +940,9 @@ class _InferenceWorker:
                 "temperature": temperature,
                 "top_k": top_k,
                 "top_p": top_p,
-                "finish_reason": finish_reason,
+                "finish_reason": stream.finish_reason,
             }
-            if finish_reason == FINISH_STOP and len(token_list) == len(prompt_ids):
+            if stream.finish_reason == FINISH_STOP and len(token_list) == len(prompt_ids):
                 # Stopped before generating anything: nothing to capture
                 if packing:
                     self._deliver_capture(result, capture, settings, monitor)

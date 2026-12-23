@@ -313,3 +313,13 @@ def test_a_store_that_never_answers_doesnt_hold_a_request(monkeypatch):
     assert timeouts == [25] and result["stored"] is False and result["parts"] == {"core": b"data"}
     timeouts.clear()
     assert capture.deliver({"core": b"data"}, target)["stored"] is False and timeouts == [capture.UPLOAD_TIMEOUT_SECONDS] * capture.UPLOAD_ATTEMPTS
+
+
+def test_a_stored_visualization_says_why_its_text_ended(small_open_model):  # noqa: F811
+    """What is packed for the store, and read again on another day, as well as the answer itself."""
+    for reason in ("time", "stop"):
+        looks = []
+        result = small_open_model.generate_with_activations(
+            "ab", max_new_tokens=9, do_sample=False, stop_at_eos=False, pack=True, should_stop=lambda: (looks.append(1), reason if len(looks) > 3 else None)[1],
+        )
+        assert result["finish_reason"] == result["capture"].core["metadata"]["finish_reason"] == reason and 0 < result["generated_tokens"] < 9
