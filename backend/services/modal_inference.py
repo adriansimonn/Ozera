@@ -282,7 +282,8 @@ class _InferenceWorker:
         """Initialize on container start."""
         self._models = {}  # Ozera models cache, keyed by (model_id, owner_id, version)
         self._os_loaders = {}  # Open-source model loaders cache
-        # Models let go of to make room, by the same keys, for as long as a running request still holds them
+        # Every model that was loaded, by the same keys, for as long as something holds it: one that was let go of to
+        # make room is still on the GPU while a request runs it
         self._running = weakref.WeakValueDictionary()
         # Concurrent inputs on a cold container would otherwise each load the same model
         self._load_lock = threading.Lock()
@@ -311,11 +312,7 @@ class _InferenceWorker:
         from core import gpu
 
         kept = self._os_loaders.get(keep)
-        models, loaders = self._models, self._os_loaders
         self._models, self._os_loaders, self._probe_sae = {}, {} if kept is None else {keep: kept}, None
-        self._running.update({key: model for key, (model, _) in models.items()})
-        self._running.update({key: loader for key, loader in loaders.items() if key != keep})
-        del models, loaders
         gpu.release()
 
     def _with_room(self, load: Callable):
@@ -354,7 +351,9 @@ class _InferenceWorker:
             loader = self._os_loaders.get(model_id)
             if loader is None and (loader := self._running.get(model_id)) is not None:
                 self._os_loaders[model_id] = loader
-            return loader if loader is not None else self._with_room(lambda: self._load_open_source_model(model_id))
+            if loader is None:
+                loader = self._running[model_id] = self._with_room(lambda: self._load_open_source_model(model_id))
+            return loader
 
     def _load_open_source_model(self, model_id: str):
         """Load an open-source model loader into the cache (caller holds _load_lock)."""
@@ -405,7 +404,10 @@ class _InferenceWorker:
             cached = self._models.get(key)
             if cached is None and (model := self._running.get(key)) is not None:
                 cached = self._models[key] = (model, model.config)
-            return cached if cached is not None else self._with_room(lambda: self._load_model(model_id, owner_id, version))
+            if cached is None:
+                cached = self._with_room(lambda: self._load_model(model_id, owner_id, version))
+                self._running[key] = cached[0]
+            return cached
 
     def _load_model(self, model_id: str, owner_id: Optional[int], version: Optional[str]):
         """Load an Ozera model into the cache (caller holds _load_lock)."""
@@ -2041,7 +2043,7 @@ class _InferenceWorker:
         from core.open_source import OPEN_SOURCE_MODELS
 
         base = self._probe_target(base_id, None, None)
-        if self._is_open_source_model(other_id) and other_id not in self._os_loaders:
+        if self._is_open_source_model(other_id) and other_id not in self._os_loaders and self._running.get(other_id) is None:
             # Half-precision weights, and some room to run them
             self._gpu_room(OPEN_SOURCE_MODELS[other_id].parameters * 2 * 1.15, "the second model")
         return base, self._probe_target(other_id, owner_id, version)
