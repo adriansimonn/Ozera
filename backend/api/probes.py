@@ -96,6 +96,7 @@ from services.credit_service import (
     min_gpu_request_charge,
 )
 from services.custom_models import ModelRef, list_custom_model_names, resolve_model
+from services import tokenization
 from services.model_specs import BASE_MODEL_CONFIGS, ModelSpecs, model_specs
 from api.runs import parent_of
 from services.runs import inputs as run_inputs
@@ -143,17 +144,20 @@ def _check_chat_template(model_id: str, chat_template: bool) -> None:
         raise HTTPException(status_code=400, detail="Only instruct models have a chat template to read texts in")
 
 
-def _ozera_token_counts(texts: list[str], specs: ModelSpecs) -> list[int]:
+def _check_least(db: Session, user_id: int, model_id: str) -> None:
+    """Refuse (402) a user who couldn't pay for the smallest run on a model, before a run's texts are tokenized to price it."""
+    if not check_sufficient_balance(db, user_id, min_gpu_request_charge(model_id)):
+        raise HTTPException(status_code=402, detail="INSUFFICIENT_CREDITS")
+
+
+async def _ozera_token_counts(db: Session, texts: list[str], specs: ModelSpecs) -> list[int]:
     """
     Token counts of texts on an Ozera model, refusing any longer than the model can read.
 
     Ozera models share the GPT-2 tokenizer, so this is exact (and avoids starting a GPU for a
     run the worker would refuse).
     """
-    from core.tokenizer import get_tokenizer
-
-    tokenizer = get_tokenizer()
-    counts = [len(tokenizer.encode(text)) for text in texts]
+    counts = await tokenization.ozera_counts(db, texts)
     limit = min(MAX_SEQUENCE_TOKENS, specs.max_seq_len or MAX_SEQUENCE_TOKENS)
     too_long = [i for i, count in enumerate(counts) if count > limit]
     if too_long:
@@ -219,7 +223,7 @@ async def parse_dataset(
     Nothing is stored: the rows are sent back to be used in a training request.
     """
     try:
-        parsed = parse_upload(file.filename or "", await file.read())
+        parsed = await tokenization.read_file(parse_upload, file.filename or "", await file.read())
     except DatasetParseError as e:
         raise HTTPException(status_code=400, detail=str(e))
     if len(parsed["rows"]) > MAX_EXAMPLES:
@@ -421,7 +425,8 @@ async def train_probes_for(db: Session, current_user: User, body: TrainProbesReq
     if body.model in OPEN_SOURCE_MODELS:
         tokens = estimate_tokens(sum(len(t) for t in run_texts), len(run_texts), body.chat_template)
     else:
-        tokens = sum(_ozera_token_counts(run_texts, specs))
+        _check_least(db, current_user.id, body.model)
+        tokens = sum(await _ozera_token_counts(db, run_texts, specs))
     seconds, estimated_cost = _estimate(body.model, specs, len(run_texts), tokens)
     try:
         check_run_size(get_gpu_tier(body.model), body.model, seconds)
@@ -593,12 +598,11 @@ async def score_probe_for(db: Session, current_user: User, body: ScoreProbeReque
     model_id, probe = _resolve_probe(db, current_user.id, body.probe_id, body.probe, body.model)
     model, specs = await _probe_model(db, current_user.id, model_id, probe)
     parent = parent_of(db, current_user.id, body.parent_run_id, "probe_score", model_id)
-    if model_id not in OPEN_SOURCE_MODELS:
-        _ozera_token_counts(body.texts, specs)
-
     cost = min_gpu_request_charge(model_id)
     if not check_sufficient_balance(db, current_user.id, cost):
         raise HTTPException(status_code=402, detail="INSUFFICIENT_CREDITS")
+    if model_id not in OPEN_SOURCE_MODELS:
+        await _ozera_token_counts(db, body.texts, specs)
 
     try:
         results = await _get_inference_worker(model_id)().score_probe.remote.aio(
@@ -711,10 +715,9 @@ async def steer_probe_for(db: Session, current_user: User, body: SteerProbeReque
     if model_id in OPEN_SOURCE_MODELS:
         prompt_tokens = _steering_prompt_tokens(model_id, specs, len(body.prompt))
     else:
-        from core.tokenizer import get_tokenizer
-
+        _check_least(db, current_user.id, model_id)
         # Ozera models only steer within their context window (the patching engine's limit)
-        prompt_tokens = len(get_tokenizer().encode(body.prompt))
+        [prompt_tokens] = await tokenization.ozera_counts(db, [body.prompt])
         if specs.max_seq_len is not None and prompt_tokens + body.max_tokens > specs.max_seq_len:
             raise HTTPException(
                 status_code=400,
@@ -831,7 +834,8 @@ async def ablate_probe_for(db: Session, current_user: User, body: AblateProbeReq
     if model_id in OPEN_SOURCE_MODELS:
         tokens = estimate_tokens(sum(len(t) for t in run_texts), len(run_texts), probe.chat_template)
     else:
-        tokens = sum(_ozera_token_counts(run_texts, specs))
+        _check_least(db, current_user.id, model_id)
+        tokens = sum(await _ozera_token_counts(db, run_texts, specs))
     tier = get_gpu_tier(model_id)
     seconds = estimate_ablation_seconds(
         tier, specs.parameters, specs.layers, specs.hidden_dim, len(run_texts), tokens, probe.method,
@@ -981,10 +985,11 @@ def _matrix_dataset(spec: MatrixDatasetSpec, index: int) -> tuple[list[dict], di
     }
 
 
-def _matrix_tokens(models: list[str], specs: ModelSpecs, texts: list[str], chat_template: bool) -> int:
+async def _matrix_tokens(db: Session, user_id: int, models: list[str], specs: ModelSpecs, texts: list[str], chat_template: bool) -> int:
     """Tokens over every model's pass over the texts (exact for Ozera models, else estimated)."""
     if models[0] not in OPEN_SOURCE_MODELS:
-        return sum(_ozera_token_counts(texts, specs))
+        _check_least(db, user_id, models[0])
+        return sum(await _ozera_token_counts(db, texts, specs))
     chars = sum(len(text) for text in texts)
     return sum(estimate_tokens(chars, len(texts), chat_template and _is_instruct(m)) for m in models)
 
@@ -1095,7 +1100,7 @@ async def generalize_probes_for(db: Session, current_user: User, body: Generaliz
     tier = get_gpu_tier(body.model)
     train_sizes = [d["n_train"] for d in worker_datasets]
     sizes = (specs.parameters, specs.layers, specs.hidden_dim, train_sizes, len(models), len(texts))
-    tokens = _matrix_tokens(models, specs, texts, body.chat_template)
+    tokens = await _matrix_tokens(db, current_user.id, models, specs, texts, body.chat_template)
     try:
         check_run_size(tier, body.model, estimate_matrix_seconds(tier, *sizes, tokens))
     except ProbeInputError as e:
@@ -1319,7 +1324,8 @@ async def sae_probe_for(db: Session, current_user: User, body: SaeProbeRequest) 
     if model_id in OPEN_SOURCE_MODELS:
         tokens = estimate_tokens(sum(len(t) for t in run_texts), len(run_texts), probe.chat_template)
     else:
-        tokens = sum(_ozera_token_counts(run_texts, specs))
+        _check_least(db, current_user.id, model_id)
+        tokens = sum(await _ozera_token_counts(db, run_texts, specs))
     tier = get_gpu_tier(model_id)
     width = info.width or MAX_SAE_LATENTS
     sizes = (specs.parameters, specs.hidden_dim, len(run_texts))

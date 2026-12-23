@@ -24,7 +24,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from sqlalchemy.orm import Session
 
 from api.error_utils import safe_detail
-from api.probes import _check_chat_template, _model_specs, _ozera_token_counts, _resolve_sae, _wire
+from api.probes import _check_chat_template, _check_least, _model_specs, _ozera_token_counts, _resolve_sae, _wire
 from api.schemas.probes import ProbeSaeInfo
 from api.schemas.geometry import (
     MAX_COMPARE_POSITIONS,
@@ -181,11 +181,11 @@ def _concept(spec: ConceptSpec) -> tuple[dict, Optional[str]]:
         raise HTTPException(status_code=400, detail=str(e))
 
 
-def _tokens(model_id: str, specs: ModelSpecs, concept: dict, chat_template: bool) -> int:
+async def _tokens(db: Session, model_id: str, specs: ModelSpecs, concept: dict, chat_template: bool) -> int:
     """Tokens over a run's examples: exact for Ozera models (refusing any too long), else estimated."""
     if model_id in OPEN_SOURCE_MODELS:
         return estimate_tokens(total_chars(concept), len(concept_texts(concept)), chat_template)
-    return sum(_ozera_token_counts(concept_texts(concept), specs))
+    return sum(await _ozera_token_counts(db, concept_texts(concept), specs))
 
 
 def _estimate(model_id: str, specs: ModelSpecs, concept: dict, tokens: int) -> tuple[float, float]:
@@ -232,7 +232,7 @@ async def estimate_run(
     specs = await _model_specs(db, current_user.id, body.model)
     body.concept = await own_concept(db, current_user.id, body.concept)
     concept, _ = _concept(body.concept)
-    tokens = _tokens(body.model, specs, concept, body.chat_template)
+    tokens = await _tokens(db, body.model, specs, concept, body.chat_template)
     seconds, cost = _estimate(body.model, specs, concept, tokens)
     max_seconds = MAX_RUN_SECONDS[get_gpu_tier(body.model)]
     return {
@@ -279,7 +279,8 @@ async def run_geometry_for(db: Session, current_user: User, body: GeometryRunReq
     concept, builtin_id = _concept(body.concept)
     num_examples = len(concept_texts(concept))
 
-    tokens = _tokens(body.model, specs, concept, body.chat_template)
+    _check_least(db, current_user.id, body.model)
+    tokens = await _tokens(db, body.model, specs, concept, body.chat_template)
     seconds, estimated_cost = _estimate(body.model, specs, concept, tokens)
     try:
         check_run_size(get_gpu_tier(body.model), body.model, seconds)
@@ -420,7 +421,9 @@ def _check_steer(body: SteerRequest, concept: dict, specs: ModelSpecs) -> str:
         raise HTTPException(status_code=400, detail=str(e))
 
 
-def _steer_tokens(model_id: str, specs: ModelSpecs, concept: dict, body: SteerRequest, eval_template: str) -> tuple[int, int, int]:
+async def _steer_tokens(
+    db: Session, model_id: str, specs: ModelSpecs, concept: dict, body: SteerRequest, eval_template: str,
+) -> tuple[int, int, int]:
     """(concept tokens, eval passes, eval tokens) of a steering run: exact for Ozera models, else estimated."""
     k = len(concept["values"])
     passes = steer_passes(k, body.steps)
@@ -429,8 +432,8 @@ def _steer_tokens(model_id: str, specs: ModelSpecs, concept: dict, body: SteerRe
     if model_id in OPEN_SOURCE_MODELS:
         eval_tokens = estimate_tokens(sum(len(t) for t in texts), len(texts), body.chat_template)
     else:
-        eval_tokens = sum(_ozera_token_counts(texts, specs))
-    return _tokens(model_id, specs, concept, body.chat_template), passes, eval_tokens
+        eval_tokens = sum(await _ozera_token_counts(db, texts, specs))
+    return await _tokens(db, model_id, specs, concept, body.chat_template), passes, eval_tokens
 
 
 def _steer_estimate(model_id: str, specs: ModelSpecs, concept: dict, concept_tokens: int, passes: int, eval_tokens: int) -> tuple[float, float]:
@@ -451,7 +454,7 @@ async def estimate_steer(
     body.concept = await own_concept(db, current_user.id, body.concept)
     concept, _ = _concept(body.concept)
     eval_template = _check_steer(body, concept, specs)
-    concept_tokens, passes, eval_tokens = _steer_tokens(body.model, specs, concept, body, eval_template)
+    concept_tokens, passes, eval_tokens = await _steer_tokens(db, body.model, specs, concept, body, eval_template)
     seconds, cost = _steer_estimate(body.model, specs, concept, concept_tokens, passes, eval_tokens)
     max_seconds = MAX_RUN_SECONDS[get_gpu_tier(body.model)]
     return {
@@ -499,7 +502,8 @@ async def steer_for(db: Session, current_user: User, body: SteerRequest) -> dict
     eval_template = _check_steer(body, concept, specs)
     parent = parent_of(db, current_user.id, body.parent_run_id, "geometry_steer", body.model)
 
-    concept_tokens, passes, eval_tokens = _steer_tokens(body.model, specs, concept, body, eval_template)
+    _check_least(db, current_user.id, body.model)
+    concept_tokens, passes, eval_tokens = await _steer_tokens(db, body.model, specs, concept, body, eval_template)
     seconds, estimated_cost = _steer_estimate(body.model, specs, concept, concept_tokens, passes, eval_tokens)
     try:
         check_run_size(get_gpu_tier(body.model), body.model, seconds)
@@ -591,7 +595,7 @@ async def estimate_sae(
     body.concept = await own_concept(db, current_user.id, body.concept)
     concept, _ = _concept(body.concept)
     info = _resolve_sae(db, current_user.id, body.model, specs, body.sae, None)
-    tokens = _tokens(body.model, specs, concept, body.chat_template)
+    tokens = await _tokens(db, body.model, specs, concept, body.chat_template)
     span = estimate_span_tokens(concept["values"], len(concept["templates"]), body.read)
     seconds, cost = _sae_estimate(body.model, specs, concept, tokens, span, info.width or MAX_SAE_LATENTS)
     max_seconds = MAX_RUN_SECONDS[get_gpu_tier(body.model)]
@@ -643,7 +647,8 @@ async def sae_geometry_for(db: Session, current_user: User, body: GeometrySaeReq
     parent = parent_of(db, current_user.id, body.parent_run_id, "geometry_sae", body.model)
     num_examples = len(concept_texts(concept))
 
-    tokens = _tokens(body.model, specs, concept, body.chat_template)
+    _check_least(db, current_user.id, body.model)
+    tokens = await _tokens(db, body.model, specs, concept, body.chat_template)
     span = estimate_span_tokens(concept["values"], len(concept["templates"]), body.read)
     seconds, estimated_cost = _sae_estimate(body.model, specs, concept, tokens, span, info.width or MAX_SAE_LATENTS)
     try:

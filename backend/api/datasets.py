@@ -8,7 +8,7 @@ import json
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import BinaryIO, Optional
 
 from fastapi import APIRouter, HTTPException, UploadFile, File, Depends, Request
 from sqlalchemy.orm import Session
@@ -20,6 +20,7 @@ from middleware.auth_middleware import get_current_user
 from middleware.rate_limit import limiter
 from db import get_db
 from models.database import StorageUsage, User
+from services import tokenization
 from services.runs import usage as storage_usage
 
 from api.schemas.training import DatasetMetadata
@@ -71,6 +72,35 @@ def _sync_dataset_slot(db: Session, user_id: int, size_bytes: int) -> None:
         logger.exception("Couldn't count the dataset of user %s", user_id)
 
 
+def _read_text(file: BinaryIO) -> tuple[bytes, int]:
+    """
+    An uploaded file's content and how many tokens its text has.
+
+    Raises:
+        HTTPException: 400 when it isn't text
+    """
+    content = file.read()
+
+    # Decode as UTF-8
+    try:
+        text = content.decode("utf-8")
+    except UnicodeDecodeError:
+        raise HTTPException(
+            status_code=400,
+            detail="File must be UTF-8 encoded text"
+        )
+
+    # Check for binary content
+    if "\x00" in text:
+        raise HTTPException(
+            status_code=400,
+            detail="File appears to be binary, not text"
+        )
+
+    # Count tokens using BPE tokenizer
+    return content, get_tokenizer().count(text)
+
+
 @router.post("/upload", response_model=DatasetMetadata)
 @limiter.limit("10/hour")
 async def upload_dataset(
@@ -97,11 +127,8 @@ async def upload_dataset(
             detail="Only .txt files are accepted"
         )
 
-    # Read file content
-    content = await file.read()
-
     # Validate file size
-    size_bytes = len(content)
+    size_bytes = file.size or 0
     if size_bytes > MAX_FILE_SIZE:
         raise HTTPException(
             status_code=400,
@@ -121,26 +148,8 @@ async def upload_dataset(
         raise refusal
     db.commit()
 
-    # Decode as UTF-8
-    try:
-        text = content.decode("utf-8")
-    except UnicodeDecodeError:
-        raise HTTPException(
-            status_code=400,
-            detail="File must be UTF-8 encoded text"
-        )
-
-    # Check for binary content
-    if "\x00" in text:
-        raise HTTPException(
-            status_code=400,
-            detail="File appears to be binary, not text"
-        )
-
-    # Count tokens using BPE tokenizer
-    tokenizer = get_tokenizer()
-    tokens = tokenizer.encode(text)
-    num_tokens = len(tokens)
+    # In its turn: until then a large file is only on disk, where it was received
+    content, num_tokens = await tokenization.read_file(_read_text, file.file)
 
     # Generate dataset ID
     dataset_id = str(uuid.uuid4())[:8]

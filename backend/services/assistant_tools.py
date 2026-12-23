@@ -1354,31 +1354,38 @@ async def count_tokens(db: Session, user: User, ctx: ToolContext, args: dict) ->
                                      "counted when a run starts (the run reports the pairs it drops, and charges only for the rest)"},
                            error=True, chip=chip)
     vocabulary = tokenization.vocabulary(model, specs.max_seq_len, specs.vocab_size)
-    out: dict[str, Any] = {"model": model}
-    prefix = len(vocabulary.prefix_ids())
-    if texts:
-        counted = []
-        for text in texts:
-            ids = vocabulary.encode_ids(text)
-            pieces = [vocabulary.token_text(i) for i in ids[:PIECES_SHOWN]]
-            counted.append({"text": text if len(text) <= 120 else text[:119] + "…", "tokens": len(ids), "pieces": pieces,
-                            **({"pieces_cut": True} if len(ids) > PIECES_SHOWN else {})})
-        out["texts"] = counted
+    rows: list[dict] = []
     if pairs:
         rows, problem = check_pairs(pairs)
         if problem:
             return ToolOutcome({"error": problem}, error=True, chip=chip)
-        usable, dropped = _text_pairs(vocabulary, rows)
-        why = {d["index"]: d["reason"] for d in dropped}
-        listed = []
-        for index, row in enumerate(rows):
-            entry = {"pair": index + 1, "clean_tokens": len(vocabulary.encode_ids(row["clean"])),
-                     "corrupted_tokens": len(vocabulary.encode_ids(row["corrupted"])), "usable": index not in why}
-            if index in why:
-                entry["why_not"] = why[index]
-            listed.append(entry)
-        out["pairs"] = listed
-        out["usable_pairs"] = f"{len(usable)} of {len(rows)}"
+
+    def count() -> tuple[int, dict[str, Any]]:
+        out: dict[str, Any] = {"model": model}
+        if texts:
+            counted = []
+            for text in texts:
+                ids = vocabulary.encode_ids(text)
+                pieces = [vocabulary.token_text(i) for i in ids[:PIECES_SHOWN]]
+                counted.append({"text": text if len(text) <= 120 else text[:119] + "…", "tokens": len(ids), "pieces": pieces,
+                                **({"pieces_cut": True} if len(ids) > PIECES_SHOWN else {})})
+            out["texts"] = counted
+        if rows:
+            usable, dropped = _text_pairs(vocabulary, rows)
+            why = {d["index"]: d["reason"] for d in dropped}
+            listed = []
+            for index, row in enumerate(rows):
+                entry = {"pair": index + 1, "clean_tokens": len(vocabulary.encode_ids(row["clean"])),
+                         "corrupted_tokens": len(vocabulary.encode_ids(row["corrupted"])), "usable": index not in why}
+                if index in why:
+                    entry["why_not"] = why[index]
+                listed.append(entry)
+            out["pairs"] = listed
+            out["usable_pairs"] = f"{len(usable)} of {len(rows)}"
+        return len(vocabulary.prefix_ids()), out
+
+    chars = sum(map(len, texts)) + sum(len(row["clean"]) + len(row["corrupted"]) for row in rows)
+    prefix, out = await tokenization.tokenize(db, chars, count)
     out["note"] = (
         "Token counts as this model's tokenizer gives them for plain text"
         + (f", each with the {prefix} special token(s) it puts first" if prefix else "")

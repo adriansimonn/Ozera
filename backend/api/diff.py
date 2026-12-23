@@ -17,7 +17,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy.orm import Session
 
 from api.error_utils import safe_detail
-from api.probes import _model_specs, _wire
+from api.probes import _check_least, _model_specs, _wire
 from api.schemas.diff import (
     DiffEstimate,
     DirectionsRequest,
@@ -50,6 +50,7 @@ from db import get_db
 from middleware.auth_middleware import get_current_user, get_optional_current_user
 from middleware.rate_limit import limiter
 from models.database import TransactionType, User
+from services import tokenization
 from services.credit_service import (
     InsufficientBalanceError,
     calculate_diff_cost,
@@ -264,7 +265,7 @@ def _ozera_limit(pair: Pair, cap: int) -> int:
     return min(cap, pair.specs.max_seq_len or cap, pair.other_specs.max_seq_len or cap)
 
 
-def _text_tokens(pair: Pair, texts: list[str], chat_template: bool) -> tuple[int, bool]:
+async def _text_tokens(db: Session, pair: Pair, texts: list[str], chat_template: bool) -> tuple[int, bool]:
     """
     (tokens one model reads over the texts, whether that's exact). Ozera models share the
     GPT-2 tokenizer, so their texts are tokenized here, before any GPU starts; open-weight
@@ -275,11 +276,8 @@ def _text_tokens(pair: Pair, texts: list[str], chat_template: bool) -> tuple[int
     """
     if pair.kind == "instruct":
         return estimate_tokens(sum(len(text) for text in texts), len(texts), chat_template), False
-    from core.tokenizer import get_tokenizer
-
-    tokenizer = get_tokenizer()
     limit = _ozera_limit(pair, MAX_TEXT_TOKENS)
-    total = sum(min(len(tokenizer.encode(text)), limit) for text in texts)
+    total = sum(min(count, limit) for count in await tokenization.ozera_counts(db, texts))
     if total > MAX_TOTAL_TOKENS:
         raise HTTPException(
             status_code=400,
@@ -288,7 +286,7 @@ def _text_tokens(pair: Pair, texts: list[str], chat_template: bool) -> tuple[int
     return total, True
 
 
-def _prompt_tokens(pair: Pair, prompt: str, chat_template: bool) -> tuple[int, bool]:
+async def _prompt_tokens(db: Session, pair: Pair, prompt: str, chat_template: bool) -> tuple[int, bool]:
     """
     (tokens of a Patch run's prompt, whether that's exact).
 
@@ -298,9 +296,7 @@ def _prompt_tokens(pair: Pair, prompt: str, chat_template: bool) -> tuple[int, b
     if pair.kind == "instruct":
         tokens = len(prompt) // 4 + 2 + (CHAT_TEMPLATE_TOKENS if chat_template else 0)
         return min(tokens, MAX_PROMPT_TOKENS), False
-    from core.tokenizer import get_tokenizer
-
-    tokens = len(get_tokenizer().encode(prompt))
+    [tokens] = await tokenization.ozera_counts(db, [prompt])
     limit = _ozera_limit(pair, MAX_PROMPT_TOKENS)
     if tokens > limit:
         raise HTTPException(status_code=400, detail=f"The prompt has more than {limit} tokens")
@@ -352,14 +348,14 @@ async def estimate_for(db: Session, current_user: User, body: EstimateRequest) -
     if body.kind == "patch":
         if not (body.prompt or "").strip():
             raise HTTPException(status_code=400, detail="Give a prompt")
-        tokens, checked = _prompt_tokens(pair, body.prompt, body.chat_template)
+        tokens, checked = await _prompt_tokens(db, pair, body.prompt, body.chat_template)
         num_texts, seconds = 1, _patch_seconds(pair, tokens)
     else:
         if body.texts is None:
             raise HTTPException(status_code=400, detail="Choose a built-in sample or give texts")
         body.texts = await own_texts(db, current_user.id, body.texts)
         texts, _ = _texts(body.texts)
-        tokens, checked = _text_tokens(pair, texts, body.chat_template)
+        tokens, checked = await _text_tokens(db, pair, texts, body.chat_template)
         num_texts = len(texts)
         seconds = (_directions_seconds if body.kind == "directions" else _layers_seconds)(pair, num_texts, tokens)
     return {
@@ -431,7 +427,8 @@ async def run_layers_for(db: Session, current_user: User, body: LayersRequest) -
     _check_template(pair, body.chat_template)
     body.texts = await own_texts(db, current_user.id, body.texts)
     texts, name = _texts(body.texts)
-    tokens, _ = _text_tokens(pair, texts, body.chat_template)
+    _check_least(db, current_user.id, pair.base)
+    tokens, _ = await _text_tokens(db, pair, texts, body.chat_template)
     _check_run(db, current_user.id, pair, _layers_seconds(pair, len(texts), tokens))
 
     try:
@@ -489,7 +486,8 @@ async def run_directions_for(db: Session, current_user: User, body: DirectionsRe
         raise HTTPException(status_code=400, detail=f"{pair.base} has residual stream positions 0-{pair.specs.layers}")
     body.texts = await own_texts(db, current_user.id, body.texts)
     texts, name = _texts(body.texts)
-    tokens, _ = _text_tokens(pair, texts, body.chat_template)
+    _check_least(db, current_user.id, pair.base)
+    tokens, _ = await _text_tokens(db, pair, texts, body.chat_template)
     _check_run(db, current_user.id, pair, _directions_seconds(pair, len(texts), tokens))
 
     try:
@@ -548,7 +546,8 @@ async def run_patch_for(db: Session, current_user: User, body: PatchRequest) -> 
     prompt = body.prompt.rstrip()
     if not prompt.strip():
         raise HTTPException(status_code=400, detail="Give a prompt")
-    tokens, _ = _prompt_tokens(pair, prompt, body.chat_template)
+    _check_least(db, current_user.id, pair.base)
+    tokens, _ = await _prompt_tokens(db, pair, prompt, body.chat_template)
     _check_run(db, current_user.id, pair, _patch_seconds(pair, tokens))
 
     try:

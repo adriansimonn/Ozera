@@ -9,17 +9,24 @@ transformers, so plain text tokenizes the same on both. Where the library isn't 
 the file can't be fetched (no network, a gated model without HF_TOKEN), there's no vocabulary
 for that model and callers fall back to what they did before: estimating from characters, and
 letting the worker check.
+
+Every route tokenizes in the threads kept for it here (tokenize, ozera_counts), and reads an
+uploaded file in one of its own (read_file).
 """
 
 import asyncio
 import logging
 import os
 import time
-from typing import Optional
+from concurrent.futures import ThreadPoolExecutor
+from typing import Callable, Optional, Sequence, TypeVar
+
+from sqlalchemy.orm import Session
 
 from core.attribution.budget import MAX_PROMPT_TOKENS
 from core.attribution.pairs import OzeraVocabulary
 from core.open_source import OPEN_SOURCE_MODELS
+from core.tokenizer import get_tokenizer
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +36,34 @@ RETRY_SECONDS = 600
 _tokenizers: dict[str, object] = {}
 _failed: dict[str, float] = {}
 _lock = asyncio.Lock()
+
+# The threads texts are read in: neither the event loop's nor those that others share (FastAPI's,
+# where a sign-in is checked, and asyncio's, where runs are stored)
+_threads = ThreadPoolExecutor(max_workers=2, thread_name_prefix="tokenize")
+# Uploaded files are read one at a time: a file takes seconds, and many times its size in memory
+_file_thread = ThreadPoolExecutor(max_workers=1, thread_name_prefix="read-file")
+# Characters from which on a request gives its database connection back while they are tokenized
+LONG_CHARS = 20_000
+
+T = TypeVar("T")
+
+
+async def tokenize(db: Session, chars: int, work: Callable[..., T], *args) -> T:
+    """What work(*args) returns, which tokenizes `chars` characters in all: when they are many, with no database connection held."""
+    if chars > LONG_CHARS:
+        db.commit()
+    return await asyncio.get_running_loop().run_in_executor(_threads, work, *args)
+
+
+async def read_file(work: Callable[..., T], *args) -> T:
+    """What work(*args) returns, which reads (parses, counts) an uploaded file."""
+    return await asyncio.get_running_loop().run_in_executor(_file_thread, work, *args)
+
+
+async def ozera_counts(db: Session, texts: Sequence[str]) -> list[int]:
+    """How many tokens each text has on an Ozera model (they share the GPT-2 tokenizer)."""
+    tokenizer = get_tokenizer()
+    return await tokenize(db, sum(map(len, texts)), lambda: [tokenizer.count(text) for text in texts])
 
 
 class HubVocabulary:
@@ -87,6 +122,4 @@ def vocabulary(model_id: str, max_seq_len: Optional[int] = None, vocab_size: Opt
     if model_id in OPEN_SOURCE_MODELS:
         tokenizer = _tokenizers.get(model_id)
         return HubVocabulary(tokenizer, MAX_PROMPT_TOKENS) if tokenizer is not None else None
-    from core.tokenizer import get_tokenizer
-
     return OzeraVocabulary(get_tokenizer(), min(MAX_PROMPT_TOKENS, max_seq_len or MAX_PROMPT_TOKENS), vocab_size)
