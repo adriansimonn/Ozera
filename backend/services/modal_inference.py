@@ -68,6 +68,15 @@ SCALEDOWN_WINDOW_SECONDS = {
     "a10g": 120,
 }
 
+# How long Modal lets a request run, waiting for others included, and how much earlier its own code ends it: one that
+# reached Modal's limit would end the container, with everyone's requests in it (see core.deadline). The margin holds the
+# longest a run goes on without looking at the clock, about seven seconds, on a GPU that others use as well
+TIME_LIMIT_SECONDS = {"l4": 300, "a10g": 600}
+DEADLINE_MARGIN_SECONDS = 20
+# A text ends earlier still, so that what it was written for is kept: its capture is made and stored after it
+TEXT_MARGIN_SECONDS = 10
+CAPTURED_TEXT_MARGIN_SECONDS = 30
+
 # Stop requests for running generations. The backend puts a generation's stop key here
 # (services.generation_control); the worker generating it polls for the key and ends early.
 # Entries expire after 7 days without reads or writes.
@@ -90,10 +99,10 @@ BASE_MODEL_PATHS = {
 
 class _StopWatcher:
     """
-    Whether a generation has been asked to stop, for checking between tokens.
+    Whether a generation has to end, for checking between tokens: it was asked to stop, or its time is up.
 
     A background thread polls the stop-signal Dict for the generation's key, so checking
-    is free for the generation loop. Without a key, it never says stop.
+    is free for the generation loop. Without a key, only the time can end it.
     """
 
     POLL_SECONDS = 0.25
@@ -101,8 +110,15 @@ class _StopWatcher:
     # closed doesn't poll forever
     MAX_WATCH_SECONDS = 600
 
-    def __init__(self, stop_key: Optional[str]):
+    def __init__(self, stop_key: Optional[str], margin: float):
+        """
+        Args:
+            margin: How long before its request's deadline (core.deadline) the generation ends
+        """
+        from core import deadline
+
         self._key = stop_key
+        self._ends = time.monotonic() + deadline.left() - margin
         self._stopped = threading.Event()
         self._closed = threading.Event()
         if stop_key:
@@ -123,7 +139,29 @@ class _StopWatcher:
                 return
 
     def __call__(self) -> bool:
-        return self._stopped.is_set()
+        return self._stopped.is_set() or self.timed_out
+
+    @property
+    def timed_out(self) -> bool:
+        return time.monotonic() > self._ends
+
+    def finish_reason(self, reason: Optional[str], generated_tokens: int) -> Optional[str]:
+        """
+        Why the generation ended, given what its loop says: that it was told to, but not whether its
+        sender or the clock did.
+
+        Raises:
+            RunRefused: its turn never came. That is an error, and refunded, not an empty text to pay for
+        """
+        from core.deadline import BUSY
+        from core.input_guard import RunRefused
+        from core.transformer.sampling import FINISH_STOP, FINISH_TIME
+
+        if reason != FINISH_STOP or self._stopped.is_set():
+            return reason
+        if generated_tokens == 0:
+            raise RunRefused(BUSY)
+        return FINISH_TIME
 
     def close(self):
         self._closed.set()
@@ -173,26 +211,40 @@ def _stream_open_source(run: Callable, tokenizer, skip_special_tokens: bool) -> 
 
 def _method(method: Callable):
     """
-    @modal.method(), with what every request of a worker needs around it: when one fails, a look at
-    whether the container's GPU still answers (see core.gpu); when it ran out of memory, room for the
-    next one (which the models the container keeps would otherwise take until it is idle).
+    @modal.method(), with what every request of a worker needs around it: a deadline (see
+    core.deadline); when it fails, a look at whether the container's GPU still answers (see
+    core.gpu); when it ran out of memory, room for the next one (which the models the container
+    keeps would otherwise take until it is idle).
     """
     if inspect.isgeneratorfunction(method):
         @functools.wraps(method)
         def run(self, *args, **kwargs):
+            from core import deadline
+
+            ends, over = _deadline(self), object()
+            items = method(self, *args, **kwargs)
             try:
-                yield from method(self, *args, **kwargs)
-                return
+                while True:
+                    with deadline.until(ends):
+                        item = next(items, over)
+                    if item is over:
+                        return
+                    yield item
             except Exception as e:
                 if not _ran_out_of_memory(e):
                     raise
+            finally:
+                items.close()
             self._forget_models()
             raise _no_memory()
     else:
         @functools.wraps(method)
         def run(self, *args, **kwargs):
+            from core import deadline
+
             try:
-                return method(self, *args, **kwargs)
+                with deadline.until(_deadline(self)):
+                    return method(self, *args, **kwargs)
             except Exception as e:
                 if not _ran_out_of_memory(e):
                     raise
@@ -200,6 +252,11 @@ def _method(method: Callable):
             self._forget_models()
             raise _no_memory()
     return modal.method()(run)
+
+
+def _deadline(worker) -> float:
+    """When a request that starts now has to be done (time.monotonic())."""
+    return time.monotonic() + TIME_LIMIT_SECONDS[worker.gpu_tier] - DEADLINE_MARGIN_SECONDS
 
 
 def _ran_out_of_memory(error: Exception) -> bool:
@@ -292,12 +349,14 @@ class _InferenceWorker:
 
     def _get_open_source_loader(self, model_id: str):
         """Get or load an open-source model loader."""
+        from core import deadline
+
         # Each cache is read once: another request may let go of its models in between (_forget_models)
         loader = self._os_loaders.get(model_id)
         if loader is not None:
             return loader
 
-        with self._load_lock:
+        with deadline.held(self._load_lock):
             loader = self._os_loaders.get(model_id)
             if loader is None and (loader := self._running.get(model_id)) is not None:
                 self._os_loaders[model_id] = loader
@@ -334,6 +393,8 @@ class _InferenceWorker:
         backend resolves which user's model a request may run, and the version changes
         whenever the model is retrained or re-uploaded under the same name.
         """
+        from core import deadline
+
         # Check if it's an open-source model
         if self._is_open_source_model(model_id):
             # Return None for model/config - caller should use _get_open_source_loader
@@ -344,7 +405,7 @@ class _InferenceWorker:
         if cached is not None:
             return cached
 
-        with self._load_lock:
+        with deadline.held(self._load_lock):
             cached = self._models.get(key)
             if cached is None and (model := self._running.get(key)) is not None:
                 cached = self._models[key] = (model, model.config)
@@ -552,14 +613,20 @@ class _InferenceWorker:
         )
         return ProbeMonitor(probe["layer"], probe["weights"], probe["bias"], lambda i: tokenizer.decode([i]))
 
+    def _lab(self):
+        """The container's one lab run at a time (waiting for it no longer than the request has)."""
+        from core import deadline
+
+        return deadline.held(self._probe_lock)
+
     @staticmethod
     @contextmanager
-    def _watching(loader, monitor):
+    def _watching(loader, monitor, should_stop):
         """Hold an open-source model while a monitor reads its generation (nothing without a monitor)."""
         if monitor is None:
             yield
             return
-        with loader.lock, monitor.watch_open_source(loader):
+        with loader.turn(should_stop), monitor.watch_open_source(loader):
             yield
 
     @staticmethod
@@ -636,7 +703,7 @@ class _InferenceWorker:
         generate_stream's items; with report_usage the last one is the generation's usage, with
         the text that was streamed ("text") and a monitoring probe's trace ("probe").
         """
-        should_stop = _StopWatcher(stop_key)
+        should_stop = _StopWatcher(stop_key, TEXT_MARGIN_SECONDS)
         monitor = self._probe_monitor(model_id, probe)
         pieces: list[str] = []
         try:
@@ -645,7 +712,7 @@ class _InferenceWorker:
                 loader = self._get_open_source_loader(model_id)
 
                 def run(streamer):
-                    with self._watching(loader, monitor):
+                    with self._watching(loader, monitor, should_stop):
                         return loader.generate(
                             prompt=prompt,
                             max_new_tokens=max_tokens,
@@ -664,11 +731,14 @@ class _InferenceWorker:
                     if isinstance(item, str):
                         pieces.append(item)
                         yield item
-                    elif "event" not in item and report_usage:
+                    elif "event" not in item:
+                        finish_reason = should_stop.finish_reason(item["finish_reason"], item["generated_tokens"])
+                        if not report_usage:
+                            continue
                         yield {
                             "prompt_tokens": item["prompt_tokens"],
                             "generated_tokens": item["generated_tokens"],
-                            "finish_reason": item["finish_reason"],
+                            "finish_reason": finish_reason,
                             "text": "".join(pieces),
                             "probe": monitor.trace() if monitor is not None else None,
                         }
@@ -694,11 +764,13 @@ class _InferenceWorker:
             if monitor is not None:
                 yield from monitor.take_events()
 
+            generated_tokens = stream.input_ids.size(1) - len(prompt_ids)
+            finish_reason = should_stop.finish_reason(stream.finish_reason, generated_tokens)
             if report_usage:
                 yield {
                     "prompt_tokens": len(prompt_ids),
-                    "generated_tokens": stream.input_ids.size(1) - len(prompt_ids),
-                    "finish_reason": stream.finish_reason,
+                    "generated_tokens": generated_tokens,
+                    "finish_reason": finish_reason,
                     "text": "".join(pieces),
                     "probe": monitor.trace() if monitor is not None else None,
                 }
@@ -804,7 +876,7 @@ class _InferenceWorker:
             "temperature": temperature, "top_k": top_k, "top_p": top_p,
             "max_tokens": max_tokens, "stop_at_eos": stop_at_eos,
         }
-        should_stop = _StopWatcher(stop_key)
+        should_stop = _StopWatcher(stop_key, CAPTURED_TEXT_MARGIN_SECONDS)
         monitor = self._probe_monitor(model_id, probe)
         try:
             # Handle open-source models
@@ -812,7 +884,7 @@ class _InferenceWorker:
                 loader = self._get_open_source_loader(model_id)
 
                 def run(streamer):
-                    with self._watching(loader, monitor):
+                    with self._watching(loader, monitor, should_stop):
                         return loader.generate_with_activations(
                             prompt=prompt,
                             max_new_tokens=max_tokens,
@@ -831,6 +903,7 @@ class _InferenceWorker:
                     if monitor is not None:
                         yield from monitor.take_events()
                     if isinstance(item, dict) and "event" not in item:
+                        item["finish_reason"] = should_stop.finish_reason(item["finish_reason"], item["generated_tokens"])
                         item["model"] = model_id
                         item["top_k"] = top_k
                         item["top_p"] = top_p
@@ -862,8 +935,9 @@ class _InferenceWorker:
 
             input_ids = stream.input_ids
             token_list = input_ids[0].cpu().tolist()
+            finish_reason = should_stop.finish_reason(stream.finish_reason, len(token_list) - len(prompt_ids))
             result = {
-                "text": self._tokenizer.decode(self._text_ids(token_list, stream.finish_reason)),
+                "text": self._tokenizer.decode(self._text_ids(token_list, finish_reason)),
                 "prompt": prompt,
                 "model": model_id,
                 "prompt_tokens": len(prompt_ids),
@@ -872,9 +946,9 @@ class _InferenceWorker:
                 "temperature": temperature,
                 "top_k": top_k,
                 "top_p": top_p,
-                "finish_reason": stream.finish_reason,
+                "finish_reason": finish_reason,
             }
-            if stream.finish_reason == FINISH_STOP and len(token_list) == len(prompt_ids):
+            if finish_reason == FINISH_STOP and len(token_list) == len(prompt_ids):
                 # Stopped before generating anything: nothing to capture
                 if packing:
                     self._deliver_capture(result, capture, settings, monitor)
@@ -1072,6 +1146,7 @@ class _InferenceWorker:
         Returns:
             Dict with baseline and patched outputs
         """
+        from core import deadline
         from core.patching import get_patching_engine, PatchConfig
 
         engine = get_patching_engine()
@@ -1102,7 +1177,7 @@ class _InferenceWorker:
 
                 # Hold the model for the whole experiment: capture reads the loader's hook
                 # state, and patch hooks must not fire in other requests' generations
-                with loader.lock:
+                with deadline.held(loader.lock):
                     # Only capture source activations if needed
                     if source_prompt and requires_source:
                         captured = engine.capture_source_activations(
@@ -1215,7 +1290,7 @@ class _InferenceWorker:
         from core.probes.sweep import run_sweep
 
         target = self._probe_target(model_id, owner_id, version)
-        with self._probe_lock:
+        with self._lab():
             with target.lock():
                 encoded = encode_texts(target, texts, chat_template, read_span)
                 total_tokens = sum(len(e.ids) for e in encoded)
@@ -1356,7 +1431,7 @@ class _InferenceWorker:
             raise ProbeInputError(f"The direction has {len(direction)} values; this model's activations have {target.hidden_dim}")
         unit = unit_vector(direction, device=target.device)
 
-        with self._probe_lock:
+        with self._lab():
             with target.lock():
                 encoded = encode_texts(target, texts, chat_template, read_span)
                 total_tokens = sum(len(e.ids) for e in encoded)
@@ -1441,7 +1516,7 @@ class _InferenceWorker:
         if start != len(texts) or len(labels) != len(texts):
             raise ProbeInputError("The datasets don't cover the examples")
 
-        with self._probe_lock:
+        with self._lab():
             features = []
             total_tokens = 0
             try:
@@ -1541,7 +1616,7 @@ class _InferenceWorker:
         if len(direction) != target.hidden_dim:
             raise ProbeInputError(f"The direction has {len(direction)} values; this model's activations have {target.hidden_dim}")
 
-        with self._probe_lock:
+        with self._lab():
             sae_model, _ = self._load_probe_sae(sae, target.hidden_dim, target.device)
             with target.lock():
                 encoded = encode_texts(target, texts, chat_template, read_span)
@@ -1604,7 +1679,7 @@ class _InferenceWorker:
 
         concept = validate_concept(concept)
         target = self._probe_target(model_id, owner_id, version)
-        with self._probe_lock:
+        with self._lab():
             with target.lock():
                 encoded, value_tokens = encode_concept(
                     target, concept["values"], concept["templates"], read, chat_template,
@@ -1742,7 +1817,7 @@ class _InferenceWorker:
         if not 0 <= layer < len(target.layers):
             raise GeometryInputError(f"Layer {layer} is out of range for this model ({len(target.layers)} layers)")
 
-        with self._probe_lock:
+        with self._lab():
             sae_model, _ = self._load_probe_sae(sae, target.hidden_dim, target.device)
             with target.lock():
                 encoded, _ = encode_concept(target, concept["values"], concept["templates"], read, chat_template)
@@ -1797,7 +1872,7 @@ class _InferenceWorker:
         if not 0 <= layer < len(target.layers):
             raise ProbeInputError(f"Layer {layer} is out of range for this model ({len(target.layers)} layers)")
 
-        with self._probe_lock:
+        with self._lab():
             sae_model, _ = self._load_probe_sae(sae, target.hidden_dim, target.device)
             if not 0 <= feature < sae_model.d_hidden:
                 raise ProbeInputError(f"This SAE has {sae_model.d_hidden} features")
@@ -1862,7 +1937,7 @@ class _InferenceWorker:
         from core import attribution
 
         target = self._probe_target(model_id, owner_id, version)
-        with self._probe_lock:
+        with self._lab():
             with target.lock():
                 result = attribution.sweep(target, self.gpu_tier, model_id, pairs, metric)
         result["hidden_dim"] = target.hidden_dim
@@ -1898,7 +1973,7 @@ class _InferenceWorker:
         from core import attribution
 
         target = self._probe_target(model_id, owner_id, version)
-        with self._probe_lock:
+        with self._lab():
             with target.lock():
                 result = attribution.verify(target, self.gpu_tier, model_id, pairs, cells, metric, expected_key=pairs_key)
         result.update(num_layers=len(target.layers), num_heads=target.num_heads)
@@ -1937,7 +2012,7 @@ class _InferenceWorker:
         from core import attribution
 
         target = self._probe_target(model_id, owner_id, version)
-        with self._probe_lock:
+        with self._lab():
             with target.lock():
                 result = attribution.ablate(
                     target, self.gpu_tier, model_id, pairs, components, methods, metric, seed=seed, expected_key=pairs_key,
@@ -2011,7 +2086,7 @@ class _InferenceWorker:
 
         base, other = self._diff_targets(base_id, other_id, owner_id, version)
         layers, width = len(base.layers), base.hidden_dim
-        with self._probe_lock:
+        with self._lab():
             self._gpu_room(similarity_bytes(layers, width, similarity_halves(layers, width)) * 1.25, "this comparison")
             with base.lock(), other.lock():
                 result = diff.layers(base, other, self.gpu_tier, (base_id, other_id), texts, chat_template)
@@ -2048,7 +2123,7 @@ class _InferenceWorker:
         from core import diff
 
         base, other = self._diff_targets(base_id, other_id, owner_id, version)
-        with self._probe_lock:
+        with self._lab():
             with base.lock(), other.lock():
                 return diff.directions(base, other, self.gpu_tier, (base_id, other_id), texts, layer, chat_template, seed)
 
@@ -2084,7 +2159,7 @@ class _InferenceWorker:
         from core import diff
 
         base, other = self._diff_targets(base_id, other_id, owner_id, version)
-        with self._probe_lock:
+        with self._lab():
             with base.lock(), other.lock():
                 return diff.patch(base, other, self.gpu_tier, (base_id, other_id), prompt, donor, kind, chat_template)
 
@@ -2094,7 +2169,7 @@ class _InferenceWorker:
     volumes={"/models": models_volume, "/hf_cache": hf_volume, "/saes": saes_volume},
     secrets=[hf_secret],
     gpu="L4",
-    timeout=300,
+    timeout=TIME_LIMIT_SECONDS["l4"],
     scaledown_window=SCALEDOWN_WINDOW_SECONDS["l4"],  # Keep warm for 5 minutes
 )
 @modal.concurrent(max_inputs=10)
@@ -2109,7 +2184,7 @@ class InferenceWorkerL4(_InferenceWorker):
     volumes={"/models": models_volume, "/hf_cache": hf_volume, "/saes": saes_volume},
     secrets=[hf_secret],
     gpu="A10G",
-    timeout=600,
+    timeout=TIME_LIMIT_SECONDS["a10g"],
     scaledown_window=SCALEDOWN_WINDOW_SECONDS["a10g"],
 )
 @modal.concurrent(max_inputs=5)

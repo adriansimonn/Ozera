@@ -3,6 +3,7 @@ Abstract base class for open-source model loaders.
 """
 
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
 from typing import Callable, Optional
 import math
 import os
@@ -82,6 +83,21 @@ class OpenSourceModelLoader(ABC):
         self.lock = threading.RLock()
         # Gives GPU memory back for a long text (a worker lets go of the models nobody is running, too)
         self.make_room: Callable[[], None] = gpu.release
+
+    @contextmanager
+    def turn(self, should_stop: Optional[Callable[[], bool]] = None):
+        """
+        Hold the model for a generation. One that is stopped (or out of time) while others hold it
+        gives up its place: should_stop() is then true, and it must not run the model.
+        """
+        held = self.lock.acquire(blocking=False)
+        while not held and not (should_stop is not None and should_stop()):
+            held = self.lock.acquire(timeout=0.25)
+        try:
+            yield
+        finally:
+            if held:
+                self.lock.release()
 
     @abstractmethod
     def load(self, cache_dir: str, token: Optional[str] = None) -> None:
@@ -361,7 +377,7 @@ class OpenSourceModelLoader(ABC):
         inputs = self.encode_prompt(prompt)
         prompt_tokens = inputs.input_ids.shape[1]
 
-        with self.lock:
+        with self.turn(should_stop):
             if should_stop is not None and should_stop():
                 # Stopped before it started (e.g. while the worker was starting up)
                 generated_ids, finish_reason = inputs.input_ids[0], FINISH_STOP
@@ -453,7 +469,7 @@ class OpenSourceModelLoader(ABC):
             "prompt_tokens": prompt_tokens,
         }
 
-        with self.lock:
+        with self.turn(should_stop):
             if should_stop is not None and should_stop():
                 # Stopped before it started: nothing generated, so nothing to capture
                 return {

@@ -466,7 +466,9 @@ def test_a_generation_stopped_before_it_starts_has_nothing_to_keep(gen, monkeypa
     import services.modal_inference as mi
 
     monkeypatch.setattr(mi, "stop_signals", Stopped())
-    monkeypatch.setattr(mi._StopWatcher, "__call__", lambda self: True)
+    # (its first look at the signals is over before the first token)
+    init = mi._StopWatcher.__init__
+    monkeypatch.setattr(mi._StopWatcher, "__init__", lambda self, *args: (init(self, *args), self._stopped.wait(5))[0])
     done = _stream(gen)[-1]
     assert done["type"] == "done" and done["finish_reason"] == "stop" and done["generated_tokens"] == 0
     assert done["activation_id"] is None and "stored" not in done
