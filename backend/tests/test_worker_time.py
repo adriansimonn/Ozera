@@ -1,7 +1,7 @@
 """
-A GPU worker's requests end before Modal's time limit, which would end the container and everyone's
-requests in it: they wait for each other only as long as they have time, runs look at the clock
-before every pass through a model, and a text that has to end keeps what it has.
+A GPU worker's requests end before Modal's time limit: they wait for each other only as long as they
+have time, runs look at the clock before every pass through a model, and a text that has to end
+keeps what it has.
 Run from backend/: python -m pytest tests/test_worker_time.py
 """
 
@@ -184,7 +184,9 @@ def test_nobody_waits_for_others_past_their_time(hurried):
     assert itself._probe_lock.acquire(blocking=False) and itself._load_lock.acquire(blocking=False), "nothing is left held behind them"
 
 
-def test_nobody_waits_for_an_open_weight_model_past_their_time(hurried, small_open_model):  # noqa: F811
+def test_nobody_waits_for_an_open_weight_model_past_their_time(hurried, small_open_model, monkeypatch):  # noqa: F811
+    import services.modal_inference as mi
+
     hurried.itself._os_loaders["smollm-135m"] = small_open_model
     probe = {"layer": 0, "weights": [0.1] * 32, "bias": 0.0}
     for name, more in (
@@ -195,6 +197,7 @@ def test_nobody_waits_for_an_open_weight_model_past_their_time(hurried, small_op
         _, waited = _while_held(small_open_model.lock, lambda: hurried.run(name, model_id="smollm-135m", **request))
         assert 0.3 < waited < 3, name
     # Nothing is left held behind them, and their turn comes when the others are done
+    monkeypatch.setitem(mi.TIME_LIMIT_SECONDS, "l4", 300)
     assert hurried.run("generate_with_activations", model_id="smollm-135m", prompt="ab", max_tokens=1)["generated_tokens"] == 1
 
 
@@ -232,6 +235,7 @@ def test_texts_have_their_turn_in_the_order_they_came():
         thread.start()
         thread.join()
         assert gave_up[0]["generated_tokens"] == 0
+        time.sleep(0.7)  # each has looked at the clock meanwhile, at a moment of its own
     for thread in threads:
         thread.join()
     assert order == list(range(8)) and not loader._line
@@ -274,10 +278,43 @@ def test_a_text_whose_time_is_up_keeps_what_it_has(clocked, monkeypatch):
     # One whose time was up before its first word (its model took that long to load) is an error, not an empty text,
     # and so is one with a few of the words it was to write
     get = mi._InferenceWorker._get_model
-    monkeypatch.setattr(mi._InferenceWorker, "_get_model", lambda self, *args: (get(self, *args), setattr(clock, "now", clock.now + 95))[0])
+    for name, margin in (("generate_stream", mi.TEXT_MARGIN_SECONDS), ("generate_with_activations", mi.CAPTURED_TEXT_MARGIN_SECONDS)):
+        for before, tokens, refused in ((95, 5, True), (100 - margin - 25, 40, True), (100 - margin - 25, 30, False)):
+            monkeypatch.setattr(mi._InferenceWorker, "_get_model", lambda self, *args: (get(self, *args), setattr(clock, "now", clock.now + before))[0])
+            ask = lambda: list(run(name, model_id="nano", prompt="The weather is", max_tokens=tokens))  # noqa: B023, E731
+            if refused:
+                with pytest.raises(RunRefused, match="busy"):
+                    ask()
+            else:
+                assert ask()
+
+
+def test_an_open_weight_text_knows_its_deadline_too(worker, small_open_model, monkeypatch):  # noqa: F811
+    """It is made on a thread of its own, beside the one that streams it."""
+    worker.itself._os_loaders["smollm-135m"], left = small_open_model, []
+    small_open_model.model.get_input_embeddings().register_forward_pre_hook(lambda *args: left.append(deadline.left()))
     for name in ("generate_stream", "generate_with_activations"):
-        with pytest.raises(RunRefused, match="busy"):
-            list(run(name, model_id="nano", prompt="The weather is", max_tokens=5))
+        worker.run(name, model_id="smollm-135m", prompt="ab", max_tokens=2)
+    assert len(left) >= 5 and all(200 < seconds < 281 for seconds in left)
+
+
+def test_nothing_watches_for_a_text_that_was_refused(worker, monkeypatch):  # noqa: F811
+    """Also one whose model wasn't there yet when a probe was to read along."""
+    import services.modal_inference as mi
+
+    closed, close = [], mi._StopWatcher.close
+    monkeypatch.setattr(mi, "stop_signals", SimpleNamespace(contains=lambda key: False, pop=lambda key, default: None))
+    monkeypatch.setattr(mi._StopWatcher, "close", lambda self: (closed.append(self._key), close(self)))
+
+    def full(model_id):
+        raise RunRefused("no room")
+
+    monkeypatch.setattr(worker.itself, "_get_open_source_loader", full)
+    for name in ("generate_stream", "generate_with_activations_stream"):
+        for probe in (None, {"layer": 0, "weights": [0.0], "bias": 0.0}):
+            with pytest.raises(RunRefused, match="no room"):
+                worker.run(name, model_id="smollm-135m", prompt="ab", stop_key=name, probe=probe)
+    assert closed == ["generate_stream"] * 2 + ["generate_with_activations_stream"] * 2
 
 
 def test_a_stopped_text_still_says_so(clocked, monkeypatch):

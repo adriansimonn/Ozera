@@ -177,14 +177,18 @@ def _stream_open_source(run: Callable, tokenizer, skip_special_tokens: bool) -> 
         Text chunks, then {"event": "generated"} once generation is done (run may still be
         working, e.g. capturing activations), then run's result
     """
+    from core import deadline
     from transformers import TextIteratorStreamer
 
     streamer = TextIteratorStreamer(tokenizer, skip_prompt=True, skip_special_tokens=skip_special_tokens)
     outcome = {}
+    ends = time.monotonic() + deadline.left()
 
     def run_and_end():
         try:
-            outcome["result"] = run(streamer)
+            # (a deadline belongs to a thread)
+            with deadline.until(ends):
+                outcome["result"] = run(streamer)
         except BaseException as e:
             outcome["error"] = e
         finally:
