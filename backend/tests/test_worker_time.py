@@ -297,10 +297,10 @@ def test_an_open_weight_text_is_measured_by_what_can_be_captured(worker, small_o
     import services.modal_inference as mi
 
     worker.itself._os_loaders["smollm-135m"], looks = small_open_model, []
-    monkeypatch.setattr(small_open_model, "_capture_token_limit", lambda: 30)
-    monkeypatch.setattr(mi._StopWatcher, "__call__", lambda self: (looks.append(1), "time" if len(looks) % 5 == 0 else None)[1])
-    asked = {"model_id": "smollm-135m", "prompt": "ab", "max_tokens": 1500, "temperature": 0.0}
-    assert 0 < worker.run("generate_with_activations", fit_to_limit=True, **asked)["generated_tokens"] < 9
+    monkeypatch.setattr(small_open_model, "_capture_token_limit", lambda: 60)
+    monkeypatch.setattr(mi._StopWatcher, "__call__", lambda self: (looks.append(1), "time" if len(looks) % 4 == 0 else None)[1])
+    asked = {"model_id": "smollm-135m", "prompt": "ab" * 15, "max_tokens": 1500, "temperature": 0.0}
+    assert worker.run("generate_with_activations", fit_to_limit=True, **asked)["generated_tokens"] == 3  # of 30
     with pytest.raises(RunRefused, match="busy"):
         worker.run("generate_stream", **asked)
 

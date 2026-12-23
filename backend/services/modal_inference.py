@@ -912,7 +912,7 @@ class _InferenceWorker:
                     if monitor is not None:
                         yield from monitor.take_events()
                     if isinstance(item, dict) and "event" not in item:
-                        _check_turn(item["finish_reason"], item["generated_tokens"], min(max_tokens, loader._capture_token_limit()))
+                        _check_turn(item["finish_reason"], item["generated_tokens"], min(max_tokens, loader._capture_token_limit() - item["prompt_tokens"]))
                         item["model"] = model_id
                         item["top_k"] = top_k
                         item["top_p"] = top_p
