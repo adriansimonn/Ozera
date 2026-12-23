@@ -103,7 +103,7 @@ You type a prompt, pick a model and read its internals in the browser, without w
 
 ### How it works
 
-Choose a model, write a prompt, and set the number of tokens (1 to 300, or until the model ends the text, up to 1,000), the temperature (0 to 2) and top-k (1 to 100). A prompt can have 20,000 characters, and more on a model with a longer context window (16 for each of its tokens); to visualize an Ozera or custom model, prompt and output together have to fit its window, 512 tokens for nano and mini. The completion streams as it is generated and can be stopped. In Visualize mode the run also captures the model’s activations and opens them in four views; in Tokens mode it generates text only.
+Choose a model, write a prompt, and set the number of tokens (1 to 300, or until the model ends the text, up to 1,000), the temperature (0 to 2) and top-k (1 to 100). A prompt can have 20,000 characters, and more on an open-weight model with a longer context window, as far as its GPU has room; to visualize an Ozera or custom model, prompt and output together have to fit its window, 512 tokens for nano and mini. The completion streams as it is generated and can be stopped. In Visualize mode the run also captures the model’s activations and opens them in four views; in Tokens mode it generates text only.
 
 Every generation is kept in your account for 30 days, or until you delete it once you save it, and can be reopened from its address without running the model again.
 
