@@ -106,7 +106,7 @@ class HubVocabulary:
     def __init__(self, tokenizer, max_tokens: int, vocab_size: int):
         self.tokenizer = tokenizer
         self.max_tokens = max_tokens
-        # Tokens the model has embeddings for (Gemma 3's tokenizer has one more, for images)
+        # Tokens the model has a row for (a tokenizer can have more)
         self.vocab_size = vocab_size
 
     def encode_ids(self, text: str) -> list[int]:

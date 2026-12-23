@@ -34,10 +34,7 @@ def ran_out(error: BaseException) -> bool:
 
 
 def answers() -> bool:
-    """
-    Whether this process can still use its GPU. After an assertion inside it (an index past a table,
-    a probability that isn't a number: see core.input_guard) it can't, until the process ends.
-    """
+    """Whether this process can still use its GPU."""
     if not torch.cuda.is_available():
         import modal
 
@@ -51,9 +48,8 @@ def answers() -> bool:
 
 def retire_if_broken() -> None:
     """
-    After a request that failed: a container whose GPU is gone fails whatever it is sent, and would
-    stay up as long as it is sent something. It takes no more requests (but for one that is on its
-    way already), and ends when those it has are done.
+    After a request that failed: a container that can't use its GPU any more takes no more requests
+    (but for one that is on its way already), and ends when those it has are done.
     """
     if answers():
         return

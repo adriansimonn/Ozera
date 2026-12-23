@@ -311,7 +311,7 @@ class OpenSourceTarget(ProbeTarget):
         return list(self.tokenizer("")["input_ids"])
 
     def vocab(self) -> tuple[int, set[int]]:
-        # Gemma 3's tokenizer has an image token its text models have no row for
+        # A tokenizer can have tokens the model has no row for
         rows = self.loader.model.get_input_embeddings().num_embeddings
         return min(len(self.tokenizer), rows), set(self.tokenizer.all_special_ids)
 

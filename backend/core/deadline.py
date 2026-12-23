@@ -1,12 +1,11 @@
 """
 When a GPU worker's request has to be done.
 
-Modal ends a request at the worker's time limit, and on a synchronous class that takes several at
-once it can only do so by ending the container, with everyone's requests in it. So none may get
-there. The thread that runs a request knows its deadline (none outside the inference workers): it
-waits for others only until then, a run whose own estimate no longer fits isn't started, and one
-that is under way looks before every pass through a model (core.input_guard) and between the steps
-of what else takes long.
+A request ends some seconds before Modal's own limit, so that it says why and keeps what it has.
+The thread that runs a request knows its deadline (none outside the inference workers): it waits
+for others only until then, a run whose own estimate no longer fits isn't started, and one that is
+under way looks before every pass through a model (core.input_guard) and between the steps of what
+else takes long.
 """
 
 import threading

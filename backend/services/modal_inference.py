@@ -68,9 +68,9 @@ SCALEDOWN_WINDOW_SECONDS = {
     "a10g": 120,
 }
 
-# How long Modal lets a request run, waiting for others included, and how much earlier its own code ends it: one that
-# reached Modal's limit would end the container, with everyone's requests in it (see core.deadline). The margin holds the
-# longest a run goes on without looking at the clock, about seven seconds, on a GPU that others use as well
+# How long Modal lets a request run, waiting for others included, and how much earlier its own code ends it (see
+# core.deadline). The margin holds the longest a run goes on without looking at the clock, about seven seconds, on a GPU
+# that others use as well
 TIME_LIMIT_SECONDS = {"l4": 300, "a10g": 600}
 DEADLINE_MARGIN_SECONDS = 20
 # A text ends earlier still, so that what it was written for is kept: its capture is made and stored after it

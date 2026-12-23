@@ -56,7 +56,7 @@ def top_k_table(logits: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tenso
     probabilities, [n, min(k, vocab)] each.
 
     A few rows at a time: over a whole sequence of a large vocabulary the softmax and the ties take
-    gigabytes, which no capture limit counts.
+    gigabytes.
     """
     parts = []
     for rows in logits.split(max(1, TABLE_CHUNK_VALUES // logits.shape[-1])):

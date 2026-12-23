@@ -1,10 +1,6 @@
 """
-What must be true of a request before a GPU worker's kernels see it.
-
-An index past a model's table, or a probability that isn't a number, is an assertion inside the
-GPU: afterwards the process can't use the GPU at all, and every other request on the container
-fails with the one that caused it. So both are checked here, where they are an ordinary error of
-their own request.
+What must be true of a request before a model reads it: tokens the model has a row for, and
+predictions that are numbers. What isn't is refused with a sentence of its own.
 """
 
 from typing import Optional

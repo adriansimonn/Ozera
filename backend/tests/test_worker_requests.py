@@ -1,7 +1,6 @@
 """
-What a GPU worker does with a request its GPU couldn't take, on the worker's own methods run on the
-CPU: words and numbers that would end the container's GPU for everyone are refused before it sees
-them, and a container whose GPU is gone takes no more requests.
+What a GPU worker refuses, on the worker's own methods run on the CPU: tokens a model has no row
+for, predictions that aren't numbers, and what there is no room for.
 Run from backend/: python -m pytest tests/test_worker_requests.py
 """
 
@@ -104,7 +103,7 @@ def _runs(text: str) -> dict:
 
 @pytest.mark.parametrize("name", _runs(UNKNOWN))
 def test_a_word_a_model_doesnt_know_never_reaches_its_table(worker, name):
-    """A customer's model can have fewer tokens than the tokenizer: such a text is an error of its own request, with a sentence for the sender."""
+    """A model can have fewer tokens than the tokenizer: such a text is refused, with a sentence for the sender."""
     from core.tokenizer import get_tokenizer
 
     assert max(get_tokenizer().encode(UNKNOWN)) >= SMALL.vocab_size > max(get_tokenizer().encode(KNOWN))
@@ -207,7 +206,7 @@ def test_labs_say_which_words_a_model_doesnt_know():
     with pytest.raises(ProbeInputError, match=r"1 example\(s\) have a token this model doesn't know, its vocabulary has 5,000 \(the first is example 2\)"):
         encode_texts(target, ["The water", f"in{UNKNOWN}"], False, "text")
 
-    # Gemma 3's tokenizer has a token for images, which its text models have no row for
+    # A tokenizer can have tokens the model has no row for
     tokenizer = SimpleNamespace(get_added_tokens_decoder=lambda: {}, get_vocab_size=lambda with_added_tokens: 262145)
     assert HubVocabulary(tokenizer, 64, 262144).vocab() == (262144, set())
 
@@ -289,7 +288,7 @@ def small_open_model():
         to = lambda self, device: self  # noqa: E731
 
     class Letters:
-        """A letter a token (its code), and '#' one the model has no row for, as Gemma 3's tokenizer has for images."""
+        """A letter a token (its code), and '#' one the model has no row for."""
         eos_token_id = pad_token_id = 0
         unk_token_id = None
         all_special_ids = [0]
@@ -410,7 +409,7 @@ def test_every_model_a_container_loads_is_checked(monkeypatch, tmp_path):
         monkeypatch.setitem(module.BASE_MODEL_PATHS, "nano", str(path))
         refuses(load().token_embedding, [SMALL.vocab_size], [1] * (SMALL.max_seq_len + 1))
 
-    # The SAE service's, which a customer's SAE names
+    # The SAE service's
     table = torch.nn.Embedding(10, 4)
     model = SimpleNamespace(eval=lambda: None, get_input_embeddings=lambda: table)
     monkeypatch.setitem(sys.modules, "transformers", SimpleNamespace(
@@ -425,7 +424,7 @@ def test_every_model_a_container_loads_is_checked(monkeypatch, tmp_path):
 
 
 class _BaseModel(torch.nn.Module):
-    """A base model with 8 positions, as a customer's SAE can name one, whose layers are found where the SAE says (or not)."""
+    """A base model with 8 positions, whose layers are found where the SAE says (or not)."""
 
     def __init__(self, layers: bool):
         super().__init__()
