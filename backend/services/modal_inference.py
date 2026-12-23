@@ -11,6 +11,7 @@ import inspect
 import os
 import threading
 import time
+import weakref
 from contextlib import contextmanager
 from typing import Callable, Iterator, Optional
 
@@ -214,6 +215,8 @@ class _InferenceWorker:
         """Initialize on container start."""
         self._models = {}  # Ozera models cache, keyed by (model_id, owner_id, version)
         self._os_loaders = {}  # Open-source model loaders cache
+        # Models let go of to make room, by the same keys, for as long as a running request still holds them
+        self._running = weakref.WeakValueDictionary()
         # Concurrent inputs on a cold container would otherwise each load the same model
         self._load_lock = threading.Lock()
         # One probe training run per container at a time: a large run's pooled features take
@@ -233,15 +236,53 @@ class _InferenceWorker:
         from core.open_source import OPEN_SOURCE_MODELS
         return model_id in OPEN_SOURCE_MODELS
 
+    def _forget_models(self, keep: Optional[str] = None) -> None:
+        """
+        Let go of every cached model but one (keep: an open-source model's ID) and give their memory
+        back. A request that runs one holds it itself until it ends, so nobody's run loses its model.
+        """
+        from core import gpu
+
+        kept = self._os_loaders.get(keep)
+        models, loaders = self._models, self._os_loaders
+        self._models, self._os_loaders, self._probe_sae = {}, {} if kept is None else {keep: kept}, None
+        self._running.update({key: model for key, (model, _) in models.items()})
+        self._running.update({key: loader for key, loader in loaders.items() if key != keep})
+        del models, loaders
+        gpu.release()
+
+    def _with_room(self, load: Callable):
+        """
+        load(), and once more without the cached models if the GPU is too full for it.
+
+        Raises:
+            RunRefused: what other requests are running leaves no room for it
+        """
+        import torch
+
+        from core import gpu
+        from core.input_guard import RunRefused
+
+        for make_room in (self._forget_models, gpu.release):
+            try:
+                return load()
+            except torch.cuda.OutOfMemoryError:
+                pass  # Leaving this block lets go of what the failed load had already put on the GPU
+            make_room()
+        raise RunRefused("The GPU worker has no room for this model beside the runs it's busy with; try again in a few minutes")
+
     def _get_open_source_loader(self, model_id: str):
         """Get or load an open-source model loader."""
-        if model_id in self._os_loaders:
-            return self._os_loaders[model_id]
+        # Each cache is read once: another request may let go of its models in between (_forget_models)
+        loader = self._os_loaders.get(model_id)
+        if loader is not None:
+            return loader
 
         with self._load_lock:
-            if model_id in self._os_loaders:
-                return self._os_loaders[model_id]
-            return self._load_open_source_model(model_id)
+            loader = self._os_loaders.get(model_id)
+            if loader is None and (loader := self._running.get(model_id)) is not None:
+                self._os_loaders[model_id] = loader
+            return loader if loader is not None else self._with_room(lambda: self._load_open_source_model(model_id))
 
     def _load_open_source_model(self, model_id: str):
         """Load an open-source model loader into the cache (caller holds _load_lock)."""
@@ -279,13 +320,15 @@ class _InferenceWorker:
             raise ValueError(f"Use _get_open_source_loader for open-source model: {model_id}")
 
         key = (model_id, owner_id, version)
-        if key in self._models:
-            return self._models[key]
+        cached = self._models.get(key)
+        if cached is not None:
+            return cached
 
         with self._load_lock:
-            if key in self._models:
-                return self._models[key]
-            return self._load_model(model_id, owner_id, version)
+            cached = self._models.get(key)
+            if cached is None and (model := self._running.get(key)) is not None:
+                cached = self._models[key] = (model, model.config)
+            return cached if cached is not None else self._with_room(lambda: self._load_model(model_id, owner_id, version))
 
     def _load_model(self, model_id: str, owner_id: Optional[int], version: Optional[str]):
         """Load an Ozera model into the cache (caller holds _load_lock)."""
@@ -322,7 +365,7 @@ class _InferenceWorker:
 
         # Drop older versions of the same model; requests still using one keep their reference
         for key in [k for k in self._models if k[:2] == (model_id, owner_id)]:
-            del self._models[key]
+            self._models.pop(key, None)
         self._models[(model_id, owner_id, version)] = (model, config)
         print(f"Model '{model_id}' loaded ({config.count_parameters():,} params)")
 
@@ -1418,9 +1461,10 @@ class _InferenceWorker:
         from core.probes.sae import load_sae, sae_directory
 
         directory = sae_directory(ref)
-        if self._probe_sae is not None and self._probe_sae[0] == directory:
-            return self._probe_sae[1], self._probe_sae[2]
-        self._probe_sae = None
+        cached = self._probe_sae
+        if cached is not None and cached[0] == directory:
+            return cached[1], cached[2]
+        self._probe_sae = cached = None
 
         if not os.path.exists(os.path.join(directory, "config.json")):
             # Loaded by the SAE service since this container started
@@ -1428,7 +1472,7 @@ class _InferenceWorker:
             if not os.path.exists(os.path.join(directory, "config.json")):
                 raise ProbeInputError("This SAE isn't on the SAE volume; load it again from the SAE page")
 
-        model, metadata = load_sae(directory, hidden_dim, device)
+        model, metadata = self._with_room(lambda: load_sae(directory, hidden_dim, device))
         self._probe_sae = (directory, model, metadata)
         return model, metadata
 
@@ -1883,24 +1927,21 @@ class _InferenceWorker:
         result.update(num_layers=len(target.layers), num_heads=target.num_heads)
         return result
 
-    @staticmethod
-    def _gpu_room(needed_bytes: float, what: str) -> None:
+    def _gpu_room(self, needed_bytes: float, what: str) -> None:
         """
         Raise DiffInputError if the GPU can't hold what a Model Diff run is about to put on it.
 
         A container keeps every model it has served, and a diff needs two at once: running
         out of memory would fail every request the container is serving, not just this one.
         """
-        import torch
-
+        from core import gpu
         from core.diff.budget import DiffInputError
 
-        if not torch.cuda.is_available():
-            return
-        free, _ = torch.cuda.mem_get_info()
-        # What torch holds but isn't using can be reused
-        free += torch.cuda.memory_reserved() - torch.cuda.memory_allocated()
-        if free < needed_bytes:
+        free = gpu.free_bytes()
+        if free is not None and free < needed_bytes <= gpu.total_bytes():
+            self._forget_models()  # The run holds its own models
+            free = gpu.free_bytes()
+        if free is not None and free < needed_bytes:
             raise DiffInputError(f"This worker's GPU has no room for {what} right now; try again in a few minutes")
 
     def _diff_targets(self, base_id: str, other_id: str, owner_id: Optional[int], version: Optional[str]):

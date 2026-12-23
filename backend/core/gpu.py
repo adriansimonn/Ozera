@@ -1,8 +1,31 @@
 """
-The GPU a worker container shares between requests.
+The GPU a worker container shares between requests: the room on it, and whether it still answers.
 """
 
+import gc
+from typing import Optional
+
 import torch
+
+
+def free_bytes() -> Optional[float]:
+    """What can still be put on the GPU (None without one): what its driver has free, and what torch holds but isn't using."""
+    if not torch.cuda.is_available():
+        return None
+    free, _ = torch.cuda.mem_get_info()
+    return free + torch.cuda.memory_reserved() - torch.cuda.memory_allocated()
+
+
+def total_bytes() -> float:
+    """The GPU's memory (where there is one)."""
+    return torch.cuda.mem_get_info()[1]
+
+
+def release() -> None:
+    """Give back what nothing uses any more (what a failed request put there can wait for Python's collector)."""
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
 
 def answers() -> bool:
