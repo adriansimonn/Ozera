@@ -38,7 +38,7 @@ from sqlalchemy.orm import Session
 from api.error_utils import safe_detail
 from core.activation_limits import ActivationLimitError
 from db import SessionLocal
-from core.transformer.sampling import FINISH_STOP
+from core.transformer.sampling import FINISH_STOP, FINISH_TIME
 from models.database import TransactionType
 from services.credit_service import (
     InsufficientBalanceError,
@@ -339,7 +339,7 @@ async def _consume(
         prompt_tokens, generated_tokens = result["prompt_tokens"], result["generated_tokens"]
         actual_usd = calculate_inference_cost(prompt_tokens, generated_tokens, model_id=model_id)
         finish_reason = result.get("finish_reason")
-        stopped = " (stopped)" if finish_reason == FINISH_STOP else ""
+        stopped = {FINISH_STOP: " (stopped)", FINISH_TIME: " (time limit)"}.get(finish_reason, "")
         description = f"Inference ({model_id}) settled{stopped}: {prompt_tokens} input + {generated_tokens} output tokens"
         if kept.outcome is not None:
             refunded, stored = await _finalize_or_keep_charge(capture, kept.outcome, charged_usd, actual_usd, description)

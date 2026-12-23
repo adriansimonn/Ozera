@@ -64,6 +64,7 @@ const FINISH_REASON_LABELS: Record<FinishReason, string> = {
   eos: 'EOS token',
   length: 'Token limit',
   stop: 'Stopped',
+  time: 'Time limit',
 }
 
 const STREAM_PHASE_MESSAGES: Record<GenerationStreamState['phase'], string> = {

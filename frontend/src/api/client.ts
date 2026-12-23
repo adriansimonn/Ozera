@@ -424,8 +424,8 @@ export interface ModelInfo {
   vocab_size: number | null
 }
 
-// Why a generation ended: its end-of-sequence token, max_tokens, or a stop request
-export type FinishReason = 'eos' | 'length' | 'stop'
+// Why a generation ended: its end-of-sequence token, max_tokens, a stop request, or the GPU worker's time limit
+export type FinishReason = 'eos' | 'length' | 'stop' | 'time'
 
 export interface GenerationDone {
   prompt_tokens?: number

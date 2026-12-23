@@ -776,6 +776,27 @@ def test_a_stream_that_ends_is_settled_once_and_never_taken_while_alive(app):
     assert app.db.get(Run, hold_id) is None and _balance(app) == before
 
 
+def test_the_ledger_says_why_a_text_ended_early(app):
+    """Its sender stopped it, or the GPU worker's time for one request was up."""
+    import api.streaming as streaming
+
+    user_id = app.users[0]
+
+    async def ended(reason: str):
+        yield "Once"
+        yield {"prompt_tokens": 4, "generated_tokens": 10, "finish_reason": reason}
+
+    async def last(reason: str) -> dict:
+        charged, hold_id = streaming.charge_up_front(app.db, user_id, "nano", "Once upon a time", 2000)
+        events = [event async for event in streaming.billed_generation_stream(ended(reason), "Once upon a time", user_id, "nano", charged, "gen-1", hold_id=hold_id)]
+        return json.loads(events[-1].decode()[len("data: "):])
+
+    for reason, says in (("stop", " (stopped)"), ("time", " (time limit)"), ("length", "settled:")):
+        assert asyncio.run(last(reason))["finish_reason"] == reason
+        app.db.expire_all()
+        assert says in _transactions(app)[-1].description
+
+
 # The pieces underneath
 
 def test_the_cache_keeps_unkept_runs_longest_and_one_users_share(monkeypatch):
