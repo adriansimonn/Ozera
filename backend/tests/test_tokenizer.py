@@ -572,6 +572,30 @@ def test_a_file_of_rows_is_read_in_its_turn_and_no_further_than_its_limit(app, p
     assert read == [(len(data), len(data)), (MAX_UPLOAD_BYTES, MAX_UPLOAD_BYTES + 1)]
 
 
+def test_a_dataset_stored_when_no_connection_is_free_is_answered_as_stored(app, file_volumes):  # noqa: F811
+    from sqlalchemy.exc import TimeoutError as NoneFree
+    from sqlalchemy.orm.session import SessionTransaction
+
+    from services import modal_volumes
+
+    delete, connect, stored = modal_volumes.delete_user_datasets, SessionTransaction._connection_for_bind, []
+
+    async def the_last_step(*args, **kwargs):
+        done = await delete(*args, **kwargs)
+        stored.append(True)
+        return done
+
+    def none_free(self, *args, **kwargs):
+        if stored:
+            raise NoneFree("every connection is taken")
+        return connect(self, *args, **kwargs)
+
+    app.monkeypatch.setattr(modal_volumes, "delete_user_datasets", the_last_step)
+    app.monkeypatch.setattr(SessionTransaction, "_connection_for_bind", none_free)
+    answer = app.client.post("/datasets/upload", files={"file": ("words.txt", b"Some words. " * 2000, "text/plain")})
+    assert stored and answer.status_code == 200 and answer.json()["size_bytes"] == 24_000 and file_volumes.datasets.files
+
+
 def test_an_uploaded_dataset_neednt_be_prose(app, file_volumes):  # noqa: F811
     text = "ACGTTGCA" * 12_000
     answer = app.client.post("/datasets/upload", files={"file": ("genome.txt", text.encode(), "text/plain")})

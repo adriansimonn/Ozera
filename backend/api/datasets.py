@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import BinaryIO, Optional
 
 from fastapi import APIRouter, HTTPException, UploadFile, File, Depends, Request
+from fastapi.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
@@ -184,8 +185,8 @@ async def upload_dataset(
     if not await delete_user_datasets(user_id, keep=dataset_id):
         logger.error("Couldn't remove the dataset(s) of user %s that %s replaces", user_id, dataset_id)
 
-    await tokenization.reconnect(db)
-    _sync_dataset_slot(db, user_id, size_bytes)
+    # In a thread, since it has to wait for a connection again; the dataset is stored whether or not it's counted
+    await run_in_threadpool(_sync_dataset_slot, db, user_id, size_bytes)
     return DatasetMetadata(**metadata)
 
 
