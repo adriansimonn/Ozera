@@ -185,19 +185,18 @@ REFUSED = {
 }
 
 
-@pytest.mark.parametrize("case", list(REFUSED))
-def test_a_file_whose_sizes_arent_taken_is_refused_before_the_fee(app, file_volumes, case):  # noqa: F811
+@pytest.mark.parametrize("balance", [10, 0])
+def test_a_file_whose_sizes_arent_taken_is_refused_before_the_fee(app, file_volumes, balance):  # noqa: F811
     from models.database import CreditBalance, TrainingJob, UploadedModel
 
-    header, reason = REFUSED[case]
     user = app.users[0]
-    for balance in (10, 0):
-        app.db.query(CreditBalance).filter(CreditBalance.user_id == user).update({"balance_usd": balance})
-        app.db.commit()
+    app.db.query(CreditBalance).filter(CreditBalance.user_id == user).update({"balance_usd": balance})
+    app.db.commit()
+    for case, (header, reason) in REFUSED.items():
         response = _upload(app, _file(header), replace=True)
-        assert response.status_code == 400, response.text
-        assert response.json()["detail"].startswith("Invalid model file: ") and reason in response.json()["detail"]
-        assert _transactions(app, user) == [] and _balance(app, user) == balance
+        assert response.status_code == 400 and response.json()["detail"].startswith("Invalid model file: "), (case, response.text)
+        assert reason in response.json()["detail"], case
+        assert _transactions(app, user) == [] and _balance(app, user) == balance, case
     assert file_volumes.models.files == {} and app.db.query(UploadedModel).count() == 0
     assert app.db.query(TrainingJob).filter(TrainingJob.user_id == user).count() == 1, "the model it would have replaced is still there"
 
