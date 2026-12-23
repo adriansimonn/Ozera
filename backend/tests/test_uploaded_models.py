@@ -222,7 +222,7 @@ def test_a_context_window_is_as_long_as_the_models_other_sizes_let_it():
         # nano's and mini's shapes, with a longer window than training gives them
         shape = {"d_model": width, "num_layers": layers, "num_heads": layers, "d_ff": 4 * width}
         assert _sized(**shape, max_seq_len=longest)["max_seq_len"] == longest
-        with pytest.raises(InvalidCheckpointError, match=f"max_seq_len has to be {longest:,} at most"):
+        with pytest.raises(InvalidCheckpointError, match=f"max_seq_len can be {longest:,} at most"):
             _sized(**shape, max_seq_len=longest + 1)
     assert _sized(max_seq_len=4096)["max_seq_len"] == 4096
 
@@ -232,12 +232,19 @@ def test_a_model_has_parameters_for_the_layers_heads_and_neurons_it_names():
     from core.transformer.checkpoint import LONGEST_TEXT
 
     assert LONGEST_TEXT == MAX_SEQUENCE_TOKENS
-    # The largest numbers of layers and heads, in a model with the parameters for them; then in others
+    # The largest numbers of layers and heads, in a model with the parameters for them; then nano with more of either
     assert _sized(num_layers=64, num_heads=64, d_model=640, d_ff=2560, max_seq_len=128)["num_layers"] == 64
     assert _sized(num_layers=12, num_heads=12, d_model=768, d_ff=3072, max_seq_len=1024)["num_heads"] == 12
-    for sizes in ({"num_layers": 64, "num_heads": 64, "max_seq_len": 128}, {"num_layers": 64, "d_ff": 32_768}, {"num_layers": 7, "num_heads": 64, "max_seq_len": 1024}):
-        with pytest.raises(InvalidCheckpointError, match=r"too many layers, heads or neurons for a model of [\d,]+ parameters"):
-            _sized(**sizes)
+    for layers, heads in ((12, 6), (6, 12)):
+        assert _sized(num_layers=layers, num_heads=heads, d_model=192, d_ff=768, max_seq_len=1024)["num_layers"] == layers
+    # Others have them for a shorter window only, or for none
+    small = {"num_layers": 8, "num_heads": 8, "d_model": 64, "d_ff": 256}
+    with pytest.raises(InvalidCheckpointError, match="max_seq_len can be 404 at most for a model with these layers, heads and neurons and 3,647,168 parameters"):
+        _sized(**small, max_seq_len=512)
+    assert _sized(**small, max_seq_len=404)["max_seq_len"] == 404
+    for sizes, longest in (({"num_layers": 64, "num_heads": 64}, 7), ({"num_layers": 7, "num_heads": 64}, 57), ({"num_layers": 64, "d_ff": 32_768, "d_model": 2}, 0)):
+        with pytest.raises(InvalidCheckpointError, match=f"max_seq_len can be {longest} at most"):
+            _sized(**sizes, max_seq_len=128)
 
 
 def test_layer_numbers_in_names_are_read_or_passed_over():
@@ -284,10 +291,10 @@ def test_the_worker_refuses_such_a_file_before_it_builds_a_model(monkeypatch, tm
     monkeypatch.setattr("core.transformer.model_torch.TransformerLM", build)
     worker = object.__new__(mi._InferenceWorker)
     path = tmp_path / "model.safetensors"
-    for sizes in ({"num_layers": "65"}, {"num_layers": "-1"}, {"max_seq_len": "4097"}, {}):
+    for sizes, reason in (({"num_layers": "65"}, "num_layers"), ({"num_layers": "-1"}, "num_layers"), ({"max_seq_len": "4097"}, "max_seq_len"), ({"vocab_size": "50257"}, "too small")):
         path.write_bytes(_file({"__metadata__": {**SIZES, **sizes}, "w": _tensor([256])}))
         for load in (worker._load_safetensors_model, ModelLoader()._load_config_for_safetensors):
-            with pytest.raises(InvalidCheckpointError):
+            with pytest.raises(InvalidCheckpointError, match=reason):
                 load(str(path))
 
 
@@ -320,7 +327,7 @@ def test_missing_specs_are_read_from_the_file_by_the_same_rule(app, file_volumes
     from services.model_specs import model_specs
 
     user = app.users[1]
-    files = {"good": _saved(TransformerLM(SMALL), _metadata(SMALL)), "bad": _file({"__metadata__": SIZES, "w": _tensor([256])})}
+    files = {"good": _saved(TransformerLM(SMALL), _metadata(SMALL)), "bad": _file({"__metadata__": {**SIZES, "vocab_size": "50257"}, "w": _tensor([256])})}
     for name, data in files.items():
         file_volumes.models.put(get_uploaded_model_path(user, name), data)
         app.db.add(UploadedModel(user_id=user, name=name, model_id=name, file_size_bytes=len(data)))

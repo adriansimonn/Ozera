@@ -22,7 +22,7 @@ MAX_SIZES = {"vocab_size": 300_000, "d_model": 8192, "num_layers": 64, "num_head
 MAX_PASS_VALUES = 2**29
 # Parameters a model has at least for each value its layers compute for one token of a text (nano 290, mini 600). The
 # labs price and limit a run by the parameters alone, and with fewer the values would take most of the GPU's time.
-PARAMETERS_PER_VALUE = 200
+PARAMETERS_PER_VALUE = 128
 # The longest text the labs read (core/probes/budget.py), in tokens
 LONGEST_TEXT = 1024
 
@@ -193,19 +193,24 @@ def config_from_checkpoint(
         if not 1 <= getattr(config, name) <= most:
             raise InvalidCheckpointError(f"{name} has to be from 1 to {most:,}")
     # Every value takes at least a byte of the file
-    if config.count_parameters() > file_bytes:
+    parameters = config.count_parameters()
+    if parameters > file_bytes:
         raise InvalidCheckpointError("the file is too small for the model it describes")
 
     def per_token(tokens: int) -> int:
         """Values the layers compute for one of this many tokens: attention weights, neurons and the residual stream."""
         return config.num_layers * (config.num_heads * tokens + config.d_ff + config.d_model)
 
-    def per_pass(tokens: int) -> int:
-        return tokens * (config.vocab_size + per_token(tokens))
+    def fits(positions: int) -> bool:
+        """Whether a model of these sizes may have this long a context window."""
+        if positions * (config.vocab_size + per_token(positions)) > MAX_PASS_VALUES:
+            return False
+        of_these = parameters - (config.max_seq_len - positions) * config.d_model
+        return PARAMETERS_PER_VALUE * per_token(min(positions, LONGEST_TEXT)) <= of_these
 
-    if per_pass(config.max_seq_len) > MAX_PASS_VALUES:
-        longest = next(tokens for tokens in range(config.max_seq_len, 0, -1) if per_pass(tokens) <= MAX_PASS_VALUES)
-        raise InvalidCheckpointError(f"max_seq_len has to be {longest:,} at most for a model of its other sizes")
-    if PARAMETERS_PER_VALUE * per_token(min(config.max_seq_len, LONGEST_TEXT)) > config.count_parameters():
-        raise InvalidCheckpointError(f"too many layers, heads or neurons for a model of {config.count_parameters():,} parameters")
+    longest = next((positions for positions in range(config.max_seq_len, 0, -1) if fits(positions)), 0)
+    if longest < config.max_seq_len:
+        raise InvalidCheckpointError(
+            f"max_seq_len can be {longest:,} at most for a model with these layers, heads and neurons and {parameters:,} parameters"
+        )
     return config
