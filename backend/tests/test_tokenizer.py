@@ -531,6 +531,36 @@ def test_runs_that_start_together_leave_connections_to_others(app, tmp_path, wha
     assert sum(on_loop) <= (0 if what == "priced" else 12), "in a thread, but for a run's last, when its GPU is done"
 
 
+def test_a_wait_for_a_connection_has_an_end(monkeypatch):
+    from anyio import CapacityLimiter
+    from fastapi import HTTPException
+
+    from services import tokenization
+
+    free, connected = threading.Event(), []
+
+    class Waiting:
+        def connection(self):
+            free.wait(20)
+            connected.append(self)
+
+    async def run():
+        places = CapacityLimiter(1)
+        first = asyncio.create_task(tokenization.reconnect(Waiting(), places))
+        await asyncio.sleep(0.05)
+        with pytest.raises(HTTPException) as busy:
+            await asyncio.wait_for(tokenization.reconnect(Waiting(), places), 10)
+        assert busy.value.status_code == 503 and not first.done() and not connected
+        free.set()
+        # A connection that comes late is used, and its place is the next one's
+        await first
+        await tokenization.reconnect(Waiting(), places)
+
+    monkeypatch.setattr(tokenization, "TURN_SECONDS", 0.2)
+    asyncio.run(run())
+    assert len(connected) == 2
+
+
 def test_a_generation_on_the_page_doesnt_queue_behind_runs(app):  # noqa: F811
     import httpx
 

@@ -23,7 +23,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, Optional, Sequence, TypeVar
 
-from anyio import CapacityLimiter, to_thread
+from anyio import CapacityLimiter, fail_after, to_thread
 from fastapi import HTTPException
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
@@ -60,6 +60,8 @@ threading.stack_size(STACK_BYTES)
 # doesn't queue behind them
 _connecting = CapacityLimiter(2)
 GENERATIONS = CapacityLimiter(2)
+# Seconds a session waits for its turn there; the pool's own wait for a free connection comes on top
+TURN_SECONDS = 60
 
 T = TypeVar("T")
 
@@ -82,8 +84,9 @@ async def reconnect(db: Session, places: CapacityLimiter = _connecting) -> None:
         HTTPException: 503 when none comes free in time
     """
     try:
-        await to_thread.run_sync(db.connection, limiter=places)
-    except SQLAlchemyError:
+        with fail_after(TURN_SECONDS):
+            await to_thread.run_sync(db.connection, limiter=places)
+    except (SQLAlchemyError, TimeoutError):
         logger.exception("No database connection after a wait")
         raise HTTPException(status_code=503, detail="The server is busy, please try again")
 
