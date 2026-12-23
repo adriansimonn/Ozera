@@ -69,7 +69,7 @@ from middleware.auth_middleware import get_current_user
 from middleware.rate_limit import limiter, rate_limit_exceeded_handler
 from models.database import TransactionType, User
 from core.tokenizer import get_tokenizer
-from db import get_db, SessionLocal
+from db import get_db
 from api.account import router as account_router
 from api.error_utils import CodedError, safe_detail
 
@@ -267,18 +267,7 @@ async def robots_txt():
 
 @app.get("/health", response_model=HealthResponse)
 async def health():
-    # Health check endpoint — verifies DB connectivity.
-    from sqlalchemy import text
-    try:
-        db = SessionLocal()
-        try:
-            db.execute(text("SELECT 1"))
-        finally:
-            db.close()
-    except Exception:
-        logger.exception("Health check: database unreachable")
-        raise HTTPException(status_code=503, detail="Database unreachable")
-
+    # Health check endpoint: the server is up. It asks the database nothing, so it says nothing about it.
     return {
         "status": "healthy",
         "available_models": model_loader.list_available_models()
