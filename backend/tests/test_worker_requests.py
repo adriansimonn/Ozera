@@ -152,6 +152,9 @@ def test_a_model_whose_numbers_are_broken_samples_nothing(worker):
         with pytest.raises(RunRefused, match="aren't numbers"):
             worker.run(name, **request, **_runs(KNOWN)[name])
         assert not worker.reached, name
+    # Steering, whose texts are made with patches, says so at any temperature: random words would look like an effect
+    with pytest.raises(RunRefused, match="aren't numbers"):
+        worker.run("steer_probe", **{**request, "temperature": 0.0}, **_runs(KNOWN)["steer_probe"])
     assert finite(torch.tensor([[0.5, 0.5, 0.0]])).tolist() == [[0.5, 0.5, 0.0]]
 
 
@@ -178,7 +181,8 @@ def test_a_generation_checks_a_steering_vector_in_its_models_precision():
 
     patch = steering_patch(0, torch.full((WIDTH,), 3.4e38))
     steer = lambda model: PatchingEngine().run_generation("The", [patch], model, "ozera", get_tokenizer(), max_new_tokens=1)  # noqa: E731
-    steer(TransformerLM(SMALL).eval())
+    with pytest.raises(RunRefused, match="aren't numbers"):  # one that float32 holds, but the model can't go on with: no random words
+        steer(TransformerLM(SMALL).eval())
     with pytest.raises(PatchError, match="too large for this model"):
         steer(TransformerLM(SMALL).to(torch.bfloat16).eval())
 

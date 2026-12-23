@@ -16,6 +16,9 @@ from core.activation_limits import ActivationLimitError
 from core.probes.budget import ProbeInputError
 
 
+NOT_NUMBERS = "The model's predictions aren't numbers, so no token can be chosen from them"
+
+
 class RunRefused(ActivationLimitError, ProbeInputError):
     """
     A GPU worker won't run a request, or can't finish it now. Every route shows the message, and
@@ -56,7 +59,7 @@ def check_model_input(embedding: torch.nn.Embedding, model_name: str, max_tokens
 def finite(probabilities: torch.Tensor) -> torch.Tensor:
     """The probabilities to sample a token from, checked to be numbers."""
     if not bool(torch.isfinite(probabilities).all()):
-        raise RunRefused("This model's predictions aren't numbers, so no token can be sampled from them")
+        raise RunRefused(NOT_NUMBERS)
     return probabilities
 
 

@@ -15,7 +15,7 @@ import sys
 import os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../..'))
 
-from core.input_guard import finite
+from core.input_guard import NOT_NUMBERS, RunRefused, finite
 from core.transformer.config import TransformerConfig
 
 
@@ -766,12 +766,9 @@ class TransformerLM(nn.Module):
             # Get logits for last position
             logits = logits[:, -1, :]
 
-            # Check for NaN/inf in logits (can happen with incompatible patches)
+            # A patch, or the model itself, can make predictions that aren't numbers: any token would be a random one
             if torch.isnan(logits).any() or torch.isinf(logits).all():
-                # Fall back to uniform sampling if logits are completely invalid
-                next_token = torch.randint(0, self.config.vocab_size, (logits.shape[0], 1), device=logits.device, generator=generator)
-                input_ids = torch.cat([input_ids, next_token], dim=1)
-                continue
+                raise RunRefused(NOT_NUMBERS)
 
             # Clamp logits for numerical stability
             logits = torch.clamp(logits, min=-100, max=100)
