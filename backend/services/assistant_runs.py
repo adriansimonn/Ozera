@@ -24,6 +24,7 @@ from core.assistant.pages import PAGES, check_labels, check_pairs, check_patches
 from core.assistant.tools import ATLAS_CORPORA, ATLAS_TOKENS, GEOMETRY_READS, METHODS, POOLINGS, STRUCTURES
 from db import SessionLocal
 from models.database import FeatureHypothesis, User, UserExternalSAE
+from services import tokenization
 from services.assistant_tools import ToolContext, _atlas, _explanation_brief, _parse_sae, _round, _short, feature_link
 
 logger = logging.getLogger(__name__)
@@ -3508,6 +3509,8 @@ async def quote(name: str, ctx: ToolContext, args: dict) -> "RunQuote | ToolOutc
     if name not in RUNS:
         return ToolOutcome({"error": f"There's no run tool named {name}"}, error=True)
     db = SessionLocal()
+    # The run before it on a card may have waited to be priced (without a connection, the card stays)
+    await tokenization.reconnect(db)
     try:
         user = db.get(User, ctx.user_id)
         if user is None:

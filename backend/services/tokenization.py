@@ -11,7 +11,8 @@ for that model and callers fall back to what they did before: estimating from ch
 letting the worker check.
 
 Every route reads its texts, and an uploaded file of them, in the threads kept for that here
-(tokenize, ozera_counts), and takes its database connection again afterwards with reconnect.
+(tokenize, ozera_counts). One that asks the database something after such a wait takes its
+connection again with reconnect.
 """
 
 import asyncio

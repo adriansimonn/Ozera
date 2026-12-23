@@ -367,8 +367,8 @@ def test_the_site_answers_while_a_generation_waits_for_a_connection(app, tmp_pat
 CALL = {"model": CUSTOM, "prompt": "Once upon a time", "max_tokens": 20, "temperature": 0.8, "top_k": 0, "until_eos": False}
 
 
-def _waiting_run(app):  # noqa: F811
-    """A chat whose assistant waits for an Allow to generate, priced as it was asked."""
+def _waiting_run(app, runs: str = "a"):  # noqa: F811
+    """A chat whose assistant waits for an Allow to generate (once for each letter of runs), priced as it was asked."""
     from core.assistant.loop import quote_dict
     from models.database import AssistantChat
     from services import assistant_runs
@@ -376,8 +376,8 @@ def _waiting_run(app):  # noqa: F811
 
     quote = asyncio.run(assistant_runs.quote("generate", ToolContext(app.users[0]), CALL))
     chat = AssistantChat(user_id=app.users[0], title="A chat", model="claude-haiku-5-5", status="awaiting_approval", pending={
-        "calls": 1, "order": ["a"], "answered": {}, "chips": {"a": {}}, "turn": 0, "page": None, "last_call": False,
-        "runs": [{"id": "a", "name": "generate", "args": CALL, "quote": quote_dict(quote)}],
+        "calls": 1, "order": list(runs), "answered": {}, "chips": {i: {} for i in runs}, "turn": 0, "page": None, "last_call": False,
+        "runs": [{"id": i, "name": "generate", "args": CALL, "quote": quote_dict(quote)} for i in runs],
     })
     app.db.add(chat)
     app.db.commit()
@@ -390,7 +390,7 @@ def test_an_allow_holds_no_connection_while_its_run_is_priced(app):  # noqa: F81
 
     from services import assistant, tokenization
 
-    chat, quote = _waiting_run(app)
+    chat, quote = _waiting_run(app, "ab")
     held, waited, again, count = [], [], [], tokenization.ozera_counts
 
     def taken(connection, record, proxy):
@@ -412,12 +412,13 @@ def test_an_allow_holds_no_connection_while_its_run_is_priced(app):  # noqa: F81
     event.listen(Pool, "checkout", taken)
     event.listen(Pool, "checkin", returned)
     try:
-        pending, decisions, errors, skipped = asyncio.run(assistant.check_approval(app.db, chat, app.users[0], {"a": "run"}))
+        pending, decisions, errors, skipped = asyncio.run(assistant.check_approval(app.db, chat, app.users[0], {"a": "run", "b": "run"}))
     finally:
         event.remove(Pool, "checkout", taken)
         event.remove(Pool, "checkin", returned)
-    assert decisions == {"a": "run"} and not errors and not skipped and pending["runs"][0]["quote"]["estimate"] == pytest.approx(quote.estimate)
-    assert [on_loop for after, on_loop in again if after] == [False], "its connection is taken again in a thread"
+    assert decisions == {"a": "run", "b": "run"} and not errors and not skipped and len(waited) == 2
+    assert [run["quote"]["estimate"] for run in pending["runs"]] == [pytest.approx(quote.estimate)] * 2
+    assert [on_loop for after, on_loop in again if after] == [False] * 2, "for the second run and at the end, taken again in a thread"
 
 
 def test_an_allow_whose_balance_falls_meanwhile_keeps_its_card(app):  # noqa: F811
